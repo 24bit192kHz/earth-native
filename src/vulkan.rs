@@ -27,7 +27,7 @@ use crate::{
         LAYER_FLAG_CLAMP_Y, LAYER_FLAG_SRGB, LAYER_FLAG_WRAP_X,
     },
     vt_feedback::{Feedback, OutputDescriptor},
-    vt_streamer::{StreamKind, UploadJob, VirtualTextureStreamer},
+    vt_streamer::{StreamError, StreamKind, UploadJob, VirtualTextureStreamer},
     star_panorama::{
         load_optional_star_panorama, StarPanorama, StarPanoramaFormat, StarPanoramaMip,
     },
@@ -38,6 +38,56 @@ mod post;
 use post::{HdrTarget, PostFrame, PostPipeline, HDR_FORMAT};
 
 pub type RendererResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+/// The Vulkan result behind `error` (or any error in its source chain).
+/// Vulkan calls propagate with `?`, which boxes the `vk::Result` itself.
+fn vk_result(error: &(dyn std::error::Error + 'static)) -> Option<vk::Result> {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if let Some(&result) = error.downcast_ref::<vk::Result>() {
+            return Some(result);
+        }
+        current = error.source();
+    }
+    None
+}
+
+/// Runs its cleanup when dropped unless `disarm`ed: releases a partially
+/// built Vulkan object on every early return of a constructor.
+struct OnError<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> OnError<F> {
+    fn new(cleanup: F) -> Self {
+        Self(Some(cleanup))
+    }
+
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl<F: FnOnce()> Drop for OnError<F> {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.0.take() {
+            cleanup();
+        }
+    }
+}
+
+fn is_device_lost(error: &(dyn std::error::Error + 'static)) -> bool {
+    vk_result(error) == Some(vk::Result::ERROR_DEVICE_LOST)
+}
+
+/// The Vulkan result of a render error the process cannot recover from: a
+/// lost device invalidates every Vulkan object, and a lost surface needs the
+/// window-system side recreated. Retrying would leave a frozen background
+/// forever, so the caller exits non-zero and the service manager (or the
+/// autostart wrapper) starts a fresh renderer.
+pub fn unrecoverable_render_error(error: &(dyn std::error::Error + 'static)) -> Option<vk::Result> {
+    vk_result(error).filter(|result| {
+        matches!(*result, vk::Result::ERROR_DEVICE_LOST | vk::Result::ERROR_SURFACE_LOST_KHR)
+    })
+}
 
 // The reference actor's bounds are wider than its visible Earth shell. These
 // normalized radii are calibrated against the 5.5x main capture on the active
@@ -83,7 +133,6 @@ const STATIC_VT_DEFAULT_BUDGET_MB: u64 = 24;
 const STATIC_VT_ENV: &str = "EARTH_NATIVE_STATIC_VT";
 const STATIC_VT_BUDGET_ENV: &str = "EARTH_NATIVE_STATIC_VT_BUDGET_MB";
 const VT_ATLAS_SIZE: u32 = PADDED_TILE_SIZE;
-const VT_DEFAULT_SLOT_BUDGET: u32 = 64;
 const DEBUG_CAPTURE_INTERVAL: Duration = Duration::from_secs(1);
 // GPU frame timing: three timestamp queries per output (frame top, after the
 // star draw, after the Earth draw), addressed by output id in a shared pool.
@@ -92,6 +141,33 @@ const TIMESTAMP_OUTPUT_SLOTS: u32 = 32;
 // GPU timing is a diagnostics side channel for the status line, sampled once
 // every N presented frames per output instead of every frame.
 const TIMESTAMP_SAMPLE_EVERY: u32 = 30;
+
+/// Free list of the timestamp pool's per-output slots. Output ids are
+/// Wayland global names, which keep growing across hotplugs, so
+/// `id % TIMESTAMP_OUTPUT_SLOTS` let two live outputs share (and corrupt)
+/// one slot; a slot now belongs to one output until it is destroyed.
+#[derive(Debug)]
+struct TimestampSlots {
+    free: Vec<u32>,
+}
+
+impl TimestampSlots {
+    fn new() -> Self {
+        Self { free: (0..TIMESTAMP_OUTPUT_SLOTS).rev().collect() }
+    }
+
+    /// The first query index of a free slot.
+    fn acquire(&mut self) -> Option<u32> {
+        self.free.pop().map(|slot| slot * TIMESTAMP_QUERIES_PER_OUTPUT)
+    }
+
+    fn release(&mut self, query_base: u32) {
+        let slot = query_base / TIMESTAMP_QUERIES_PER_OUTPUT;
+        if slot < TIMESTAMP_OUTPUT_SLOTS && !self.free.contains(&slot) {
+            self.free.push(slot);
+        }
+    }
+}
 const _: () = assert!(REFERENCE_SURFACE_RADIUS > 0.0);
 const _: () = assert!(REFERENCE_SURFACE_RADIUS < REFERENCE_ATMOSPHERE_RADIUS);
 
@@ -559,6 +635,9 @@ pub struct Renderer {
     /// Frame and view of the last CPU feedback pass (see `VT_FEEDBACK_INTERVAL`).
     vt_feedback_frame: u64,
     vt_feedback_view: Option<[f32; 7]>,
+    /// Last logged streaming error of the day and static VT, so a repeating
+    /// one is reported once.
+    vt_errors: [Option<String>; 2],
     debug_screenshots: bool,
     debug_scene_name: String,
     weather: Option<crate::weather::WeatherState>,
@@ -799,8 +878,9 @@ struct DeviceState {
     queue: vk::Queue,
     command_pool: vk::CommandPool,
     // Shared GPU timing pool; each OutputTarget owns TIMESTAMP_QUERIES_PER_OUTPUT
-    // slots at (output_id % TIMESTAMP_OUTPUT_SLOTS) * TIMESTAMP_QUERIES_PER_OUTPUT.
+    // queries from a slot handed out by `timestamp_slots`.
     timestamp_pool: vk::QueryPool,
+    timestamp_slots: TimestampSlots,
     timestamp_period_ns: f32,
     swapchain_loader: ash::khr::swapchain::Device,
     pipeline: Option<Pipeline>,
@@ -837,15 +917,6 @@ struct Pipeline {
 struct VtParams {
     base_dimensions_mip_count_enabled: [u32; 4],
     page_table_dimensions_slots_tile_size: [u32; 4],
-}
-
-impl VtParams {
-    fn disabled() -> Self {
-        Self {
-            base_dimensions_mip_count_enabled: [1, 1, 1, 0],
-            page_table_dimensions_slots_tile_size: [1, 1, 1, VT_ATLAS_SIZE],
-        }
-    }
 }
 
 /// A native-resolution equirectangular panorama kept resident for the entire
@@ -952,8 +1023,6 @@ impl VtSlotAllocator {
         })
     }
 
-    pub fn states(&self) -> &[VtSlotState] { &self.slots }
-
     /// Whether `key` already owns a slot (uploaded, or upload in flight).
     pub fn holds(&self, key: TileKey) -> bool {
         self.slots.iter().any(|state| matches!(state, VtSlotState::Resident(k) | VtSlotState::Pending(k) if *k == key))
@@ -986,7 +1055,7 @@ impl VtSlotAllocator {
             self.last_used[slot] = self.clock;
             return None;
         }
-        if self.slots.iter().any(|state| *state == VtSlotState::Pending(key)) {
+        if self.slots.contains(&VtSlotState::Pending(key)) {
             return None;
         }
         let slot = self.slots.iter().position(|state| *state == VtSlotState::Free)
@@ -1012,16 +1081,6 @@ impl VtSlotAllocator {
         if *state != VtSlotState::Pending(key) && *state != VtSlotState::Evicting(key) { return false; }
         *state = VtSlotState::Resident(key);
         true
-    }
-
-    pub fn evict(&mut self, slot: u32) -> Option<TileKey> {
-        let state = self.slots.get_mut(slot as usize)?;
-        let old = match *state {
-            VtSlotState::Resident(key) | VtSlotState::Evicting(key) => key,
-            _ => return None,
-        };
-        *state = VtSlotState::Free;
-        Some(old)
     }
 
     fn cancel_pending(&mut self, slot: u32, key: TileKey, evicted: Option<TileKey>) {
@@ -1111,7 +1170,6 @@ struct VirtualTexture {
     layer: Option<LayerDescriptor>,
     allocator: VtSlotAllocator,
     staging: Option<VtUploadStaging>,
-    memory_properties: vk::PhysicalDeviceMemoryProperties,
     /// Staging bytes per tile: all layers' payloads, then the page-table
     /// words (eviction marker, new slot), 16-byte aligned.
     tile_stride: u64,
@@ -1121,7 +1179,6 @@ struct VtUploadStaging {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     mapped: *mut u8,
-    capacity: vk::DeviceSize,
     command_buffer: vk::CommandBuffer,
     fence: vk::Fence,
     /// Tiles of the batch in flight (empty when the staging is free).
@@ -1196,7 +1253,6 @@ impl VirtualTexture {
             layer,
             allocator: VtSlotAllocator::new(slot_budget)?,
             staging: None,
-            memory_properties,
             tile_stride,
         };
         let built = (|| -> RendererResult<()> {
@@ -1420,19 +1476,35 @@ fn pump_vt_uploads(
             return Err("VT upload batch completed for the wrong tiles".into());
         }
         let now = Instant::now();
+        // Commit the whole batch even if one record fails: it is on the GPU.
+        let mut first_error = None;
         for (job, upload) in jobs.iter().zip(&completed) {
             if let Some(evicted) = upload.evicted {
                 streamer.residency_mut().remove(evicted);
             }
-            streamer.mark_uploaded(job, frame, now)?;
+            if let Err(error) = streamer.mark_uploaded(job, frame, now) {
+                first_error.get_or_insert(error);
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error.into());
         }
     }
+    let mut closed = None;
     if pending.is_empty() {
         // A tile can be requested again while its first upload is still
         // on the GPU; drop such duplicates instead of failing the frame.
+        // A closed worker still lets the tiles already read upload.
         let mut batch: Vec<UploadJob> = Vec::new();
         while batch.len() < VT_UPLOAD_BATCH {
-            let Some(job) = streamer.poll_one()? else { break };
+            let job = match streamer.poll_one() {
+                Ok(Some(job)) => job,
+                Ok(None) => break,
+                Err(error) => {
+                    closed = Some(error);
+                    break;
+                }
+            };
             if !texture.allocator.holds(job.key) && !batch.iter().any(|queued| queued.key == job.key) {
                 batch.push(job);
             }
@@ -1447,7 +1519,10 @@ fn pump_vt_uploads(
                 .collect();
         }
     }
-    Ok(())
+    match closed {
+        Some(error) => Err(error.into()),
+        None => Ok(()),
+    }
 }
 
 fn key_page(layer: LayerDescriptor, key: TileKey) -> (u32, u32) {
@@ -1490,7 +1565,7 @@ unsafe fn create_vt_staging(
         Ok(fence) => fence,
         Err(error) => { device.unmap_memory(memory); device.free_command_buffers(command_pool, &[command_buffer]); device.free_memory(memory, None); device.destroy_buffer(buffer, None); return Err(error.into()); }
     };
-    Ok(VtUploadStaging { buffer, memory, mapped, capacity, command_buffer, fence, pending: Vec::new() })
+    Ok(VtUploadStaging { buffer, memory, mapped, command_buffer, fence, pending: Vec::new() })
 }
 
 fn create_image_view(device: &Device, image: vk::Image, format: vk::Format, view_type: vk::ImageViewType, layers: u32) -> RendererResult<vk::ImageView> {
@@ -1620,8 +1695,9 @@ struct OutputTarget {
     debug_capture: Option<DebugCapture>,
     output_name: String,
     capture_supported: bool,
-    // Slot in DeviceState::timestamp_pool owned by this output.
-    query_base: u32,
+    // First query of this output's slot in DeviceState::timestamp_pool
+    // (None once every slot is taken: the output is then not timed).
+    query_base: Option<u32>,
     // Raw ticks from the last completed frame: [frame top, after star draw,
     // after Earth draw]. Multiply by DeviceState::timestamp_period_ns.
     /// Frame top, after stars, after the Earth, after the camera stage.
@@ -1635,7 +1711,17 @@ struct OutputTarget {
     hdr: Option<HdrTarget>,
     /// Exposure metering of the last completed frame.
     last_meter: Option<post::MeterReading>,
+    /// The failure last logged for this output, so a persistent error is
+    /// reported once per change instead of every frame.
+    failure: Option<String>,
+    /// The last failure was VK_ERROR_SURFACE_LOST_KHR.
+    surface_lost: bool,
+    /// Earliest next swapchain rebuild after a failed one.
+    retry_at: Option<Instant>,
 }
+
+/// Back-off between swapchain rebuild attempts of a failing output.
+const OUTPUT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Per-frame camera state shared by every output.
 #[derive(Clone, Copy)]
@@ -1792,7 +1878,7 @@ impl Renderer {
         let device = self.device.as_ref().ok_or("no Vulkan device")?;
         if self.outputs.is_empty() { return Err("no configured outputs".into()); }
         if self.all_outputs_suspended() { return Err("all outputs are asleep".into()); }
-        if self.outputs.iter().filter(|(id, _)| !self.suspended_outputs.contains(id)).any(|(_, target)| !target.capture_supported
+        if self.outputs.iter().filter(|(id, _)| !self.suspended_outputs.contains(id)).any(|(_, target)| !target.capture_supported || !target.is_live()
             || target.debug_capture.as_ref().is_some_and(|capture| !capture.periodic)) {
             return Err("capture unavailable or already pending".into());
         }
@@ -1961,6 +2047,7 @@ impl Renderer {
             vt_pending_jobs: Vec::new(),
             vt_feedback_frame: 0,
             vt_feedback_view: None,
+            vt_errors: [None, None],
             star_panorama,
             day_color,
             surface_normals,
@@ -2076,6 +2163,11 @@ impl Renderer {
                 loader.create_xcb_surface(&create_info, None)?
             }
         };
+        // Until the output is stored, an early return must release the
+        // surface (and the swapchain once it exists): a leaked one makes the
+        // retry on the same window fail with NATIVE_WINDOW_IN_USE.
+        let surface_loader = self.surface_loader.clone();
+        let surface_guard = OnError::new(move || unsafe { surface_loader.destroy_surface(surface, None) });
         self.ensure_device(surface)?;
         let device = self
             .device
@@ -2092,46 +2184,15 @@ impl Renderer {
             &self.debug_scene_name,
         )?;
         target.output_name = output_name.to_owned();
-        target.query_base =
-            (output_id % TIMESTAMP_OUTPUT_SLOTS) * TIMESTAMP_QUERIES_PER_OUTPUT;
-        self.ensure_pipeline(target.format)?;
+        if let Err(error) = self.ensure_pipeline(target.format) {
+            let device = self.device.as_ref().expect("device initialized for a Vulkan surface");
+            target.destroy(&device.device, device.command_pool, &device.swapchain_loader);
+            return Err(error);
+        }
+        let device = self.device.as_mut().expect("device initialized for a Vulkan surface");
+        target.query_base = device.timestamp_slots.acquire();
         self.outputs.insert(output_id, target);
-        Ok(())
-    }
-
-    /// Queue one encoded BC7 tile for the configured day-colour VT.
-    pub fn submit_day_color_tile(&mut self, key: TileKey, payload: &[u8]) -> RendererResult<bool> {
-        let device = self.device.as_mut().ok_or("Vulkan device is not initialized")?;
-        let virtual_texture = device.virtual_texture.as_mut().ok_or("VT resources are not initialized")?;
-        unsafe { Ok(!virtual_texture.submit_tiles(&device.device, device.queue, &[(key, payload)])?.is_empty()) }
-    }
-
-    /// Poll the asynchronous VT upload fence and commit the ready tiles.
-    pub fn poll_day_color_upload(&mut self) -> RendererResult<Vec<TileKey>> {
-        let device = self.device.as_mut().ok_or("Vulkan device is not initialized")?;
-        let virtual_texture = device.virtual_texture.as_mut().ok_or("VT resources are not initialized")?;
-        unsafe {
-            Ok(virtual_texture
-                .poll_upload(&device.device)?
-                .map(|uploads| uploads.iter().map(|upload| upload.key).collect())
-                .unwrap_or_default())
-        }
-    }
-
-    /// Configure the day-colour VT layer before the first output is created.
-    /// The descriptor and GPU resources are still created when no layer is
-    /// supplied, keeping the Earth textured path available with fallbacks.
-    pub fn initialize_day_color_vt(&mut self, layer: LayerDescriptor, slot_budget: u32) -> RendererResult<()> {
-        if layer.channel != TextureChannel::DayColor || layer.format != PixelFormat::Bc7 {
-            return Err("day-colour VT requires a BC7 layer".into());
-        }
-        if slot_budget == 0 {
-            return Err("day-colour VT slot budget must be non-zero".into());
-        }
-        if self.device.is_some() {
-            return Err("day-colour VT must be configured before Vulkan device creation".into());
-        }
-        self.vt_config = Some((layer, slot_budget));
+        surface_guard.disarm();
         Ok(())
     }
 
@@ -2143,12 +2204,15 @@ impl Renderer {
 
     pub fn destroy_output(&mut self, output_id: u32) {
         self.suspended_outputs.remove(&output_id);
-        let Some(device) = self.device.as_ref() else {
+        let Some(device) = self.device.as_mut() else {
             return;
         };
         let Some(target) = self.outputs.remove(&output_id) else {
             return;
         };
+        if let Some(query_base) = target.query_base {
+            device.timestamp_slots.release(query_base);
+        }
         unsafe {
             let _ = device.device.device_wait_idle();
             let surface = target.surface;
@@ -2203,7 +2267,7 @@ impl Renderer {
         let Some(state) = self.pending_weather.as_ref() else { return Ok(()); };
         let Some(device) = self.device.as_mut() else { return Ok(()); };
         // Descriptor updates cannot race any output's submitted command buffer.
-        for target in self.outputs.values() {
+        for target in self.outputs.values().filter(|target| target.is_live()) {
             if !unsafe { device.device.get_fence_status(target.in_flight)? } { return Ok(()); }
         }
         let Some(textures) = device.day_color_textures.as_mut() else { return Ok(()); };
@@ -2342,17 +2406,23 @@ impl Renderer {
         // Fast path: outputs almost never need recreation, so skip the
         // per-frame heap allocation unless one actually does.
         if self.outputs.values().any(|target| target.needs_recreate) {
+            let now = Instant::now();
             let recreations: Vec<_> = self
                 .outputs
                 .iter()
                 .filter_map(|(output_id, target)| {
-                    target
-                        .needs_recreate
+                    (target.needs_recreate && target.retry_at.map_or(true, |at| now >= at))
                         .then_some((*output_id, target.extent, target.viewport))
                 })
                 .collect();
+            // One output failing to rebuild must not stop the others: log
+            // it, retry it later, carry on. Only a lost device propagates.
             for (output_id, extent, viewport) in recreations {
-                self.recreate_output(output_id, extent, viewport)?;
+                if let Err(error) = self.recreate_output(output_id, extent, viewport) {
+                    let Some(target) = self.outputs.get_mut(&output_id) else { return Err(error) };
+                    target.retry_at = Some(now + OUTPUT_RETRY_INTERVAL);
+                    target.record_failure(output_id, "swapchain rebuild failed", error)?;
+                }
             }
         }
         // Swap the resident planet texture when the body changed: only the
@@ -2402,15 +2472,41 @@ impl Renderer {
             if self.suspended_outputs.contains(id) {
                 continue;
             }
+            // Waiting for a rebuild: keep frames coming so it is retried.
+            if !target.is_live() {
+                needs_redraw = true;
+                continue;
+            }
             if target.format != pipeline.color_format {
                 continue;
             }
-            target.render(device, pipeline, uniforms, body_selector, &camera)?;
-            needs_redraw |= target.needs_recreate
-                || target
-                    .debug_capture
-                    .as_ref()
-                    .is_some_and(|capture| capture.pending);
+            // A skipped frame (starved acquire, fence timeout) is not on
+            // screen: keep the caller's frame dirty so it is retried.
+            match target.render(device, pipeline, uniforms, body_selector, &camera) {
+                Ok(presented) => {
+                    if presented {
+                        target.record_recovery(*id);
+                    }
+                    needs_redraw |= !presented
+                        || target.needs_recreate
+                        || target
+                            .debug_capture
+                            .as_ref()
+                            .is_some_and(|capture| capture.pending);
+                }
+                Err(error) => {
+                    // The frame may have stopped between fence reset and
+                    // submit; a rebuild restores consistent sync objects.
+                    target.record_failure(*id, "render failed", error)?;
+                    needs_redraw = true;
+                }
+            }
+        }
+        // A surface is lost for good; once every output has lost its own,
+        // nothing can render again in this process (see main.rs).
+        let mut awake = self.outputs.iter().filter(|(id, _)| !self.suspended_outputs.contains(id)).peekable();
+        if awake.peek().is_some() && awake.all(|(_, target)| target.surface_lost) {
+            return Err(vk::Result::ERROR_SURFACE_LOST_KHR.into());
         }
         Ok(needs_redraw)
     }
@@ -2443,24 +2539,46 @@ impl Renderer {
     }
 
     fn process_virtual_texture(&mut self, uniforms: FrameUniforms) -> RendererResult<()> {
-        let Self { device, vt_streamer, vt_pending_jobs, static_streamer, static_pending_jobs, vt_frame, .. } = self;
+        let Self { device, vt_streamer, vt_pending_jobs, static_streamer, static_pending_jobs, vt_frame, vt_errors, .. } = self;
         let Some(device) = device.as_mut() else {
             return Ok(());
         };
         let frame = *vt_frame;
-        let pairs = [
-            (vt_streamer.as_mut(), device.virtual_texture.as_mut(), vt_pending_jobs),
-            (static_streamer.as_mut(), device.static_texture.as_mut(), static_pending_jobs),
-        ];
         let mut day_layer = None;
         let mut static_layer = None;
-        for (streamer, texture, pending) in pairs {
-            let (Some(streamer), Some(texture)) = (streamer, texture) else { continue };
+        // A streaming error costs that VT's uploads this frame, never the
+        // frame itself; only a lost device propagates.
+        let [day_error, static_error] = vt_errors;
+        for (streamer, texture, pending, last_error) in [
+            (vt_streamer, device.virtual_texture.as_mut(), vt_pending_jobs, day_error),
+            (static_streamer, device.static_texture.as_mut(), static_pending_jobs, static_error),
+        ] {
+            let (Some(stream), Some(texture)) = (streamer.as_mut(), texture) else { continue };
             if texture.layer.is_none() {
                 continue;
             }
-            streamer.dispatch_feedback(frame)?;
-            pump_vt_uploads(streamer, texture, pending, &device.device, device.queue, frame)?;
+            let streamed = stream.dispatch_feedback(frame).map_err(Into::into)
+                .and_then(|_| pump_vt_uploads(stream, texture, pending, &device.device, device.queue, frame));
+            match streamed {
+                Ok(()) => *last_error = None,
+                Err(error) if is_device_lost(error.as_ref()) => return Err(error),
+                Err(error) if matches!(error.downcast_ref::<StreamError>(), Some(StreamError::Closed)) => {
+                    // The I/O worker is gone: stop streaming. Resident tiles
+                    // stay valid; every other page samples the resident
+                    // fallback textures.
+                    eprintln!("earth-native: {:?} virtual texture disabled: {error}; rendering with the fallback textures", texture.kind);
+                    *streamer = None;
+                    pending.clear();
+                    continue;
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    if last_error.as_deref() != Some(message.as_str()) {
+                        eprintln!("earth-native: {:?} virtual-texture streaming error: {message}", texture.kind);
+                        *last_error = Some(message);
+                    }
+                }
+            }
             match texture.kind {
                 VtKind::Day => day_layer = texture.layer,
                 VtKind::Static => static_layer = texture.layer,
@@ -2476,7 +2594,7 @@ impl Renderer {
         // `VT_FEEDBACK_INTERVAL` frames, and at once when the view jumps.
         let view = [uniforms.camera_position[0], uniforms.camera_position[1], uniforms.camera_position[2],
             uniforms.forward[0], uniforms.forward[1], uniforms.forward[2], uniforms.tan_half_fov_x];
-        let jumped = self.vt_feedback_view.is_none_or(|last| {
+        let jumped = self.vt_feedback_view.map_or(true, |last| {
             let distance = |v: &[f32]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
             let moved = distance(&[view[0] - last[0], view[1] - last[1], view[2] - last[2]]);
             let altitude = (distance(&view[..3]) - crate::camera::SCENE_EARTH_RADIUS).max(1.0e-3);
@@ -2493,8 +2611,7 @@ impl Renderer {
             .outputs
             .iter()
             .filter(|(id, _)| !self.suspended_outputs.contains(id))
-            .map(|(output_id, target)| OutputDescriptor {
-                output_id: *output_id,
+            .map(|(_, target)| OutputDescriptor {
                 viewport: target.viewport,
                 physical_extent: [target.extent.width, target.extent.height],
             })
@@ -2629,11 +2746,26 @@ impl Renderer {
         let command_pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(queue_family)
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
-        let command_pool = unsafe { device.create_command_pool(&command_pool_info, None)? };
+        let command_pool = match unsafe { device.create_command_pool(&command_pool_info, None) } {
+            Ok(pool) => pool,
+            Err(error) => {
+                unsafe { device.destroy_device(None) };
+                return Err(error.into());
+            }
+        };
         let timestamp_pool_info = vk::QueryPoolCreateInfo::default()
             .query_type(vk::QueryType::TIMESTAMP)
             .query_count(TIMESTAMP_OUTPUT_SLOTS * TIMESTAMP_QUERIES_PER_OUTPUT);
-        let timestamp_pool = unsafe { device.create_query_pool(&timestamp_pool_info, None)? };
+        let timestamp_pool = match unsafe { device.create_query_pool(&timestamp_pool_info, None) } {
+            Ok(pool) => pool,
+            Err(error) => {
+                unsafe {
+                    device.destroy_command_pool(command_pool, None);
+                    device.destroy_device(None);
+                }
+                return Err(error.into());
+            }
+        };
         let timestamp_period_ns = unsafe {
             self.instance
                 .get_physical_device_properties(physical_device)
@@ -2649,6 +2781,7 @@ impl Renderer {
             queue,
             command_pool,
             timestamp_pool,
+            timestamp_slots: TimestampSlots::new(),
             timestamp_period_ns,
             swapchain_loader,
             pipeline: None,
@@ -2769,32 +2902,27 @@ impl Renderer {
             descriptor_pool: pipeline.star_descriptor_pool,
             descriptor_set_layout: pipeline.star_descriptor_set_layout,
         };
-        let star_texture = if uses_textured_celestial_pass(
-            star_panorama.is_some(),
-            moon_preview.is_some(),
-        ) || planet_previews.any()
-        {
-            match PinnedStarTexture::create(
-                &device.device,
-                &star_resources,
-                star_panorama,
-                moon_preview,
-                self.current_body,
-                planet_previews,
-                saturn_ring_preview,
-            ) {
-                Ok(texture) => Some(texture),
-                Err(error) => {
-                    unsafe { pipeline.destroy(&device.device) };
-                    return Err(error);
-                }
+        // Each resource is released again if a later one fails, so a
+        // retry on the next output configure starts clean instead of
+        // leaking the previous attempt's textures.
+        let mut star_texture = None;
+        let mut day_color_textures = None;
+        let mut vt: Option<VirtualTexture> = None;
+        let mut static_texture = None;
+        let built = (|| -> RendererResult<Vec<PinnedBgraTexture>> {
+            if uses_textured_celestial_pass(star_panorama.is_some(), moon_preview.is_some()) || planet_previews.any() {
+                star_texture = Some(PinnedStarTexture::create(
+                    &device.device,
+                    &star_resources,
+                    star_panorama,
+                    moon_preview,
+                    self.current_body,
+                    planet_previews,
+                    saturn_ring_preview,
+                )?);
             }
-        } else {
-            None
-        };
-        let day_color_textures = match day_color {
-            Some(hemispheres) => {
-                match PinnedDayColorTextures::create(
+            day_color_textures = Some(match day_color {
+                Some(hemispheres) => PinnedDayColorTextures::create(
                     &device.device,
                     &star_resources,
                     hemispheres,
@@ -2804,60 +2932,49 @@ impl Renderer {
                     tiling_noise,
                     desert_cloud_mask,
                     height_preview,
-                ) {
-                    Ok(textures) => Some(textures),
-                    Err(error) => {
-                        unsafe {
-                            if let Some(texture) = star_texture.as_ref() {
-                                texture.destroy(&device.device);
-                            }
-                            pipeline.destroy(&device.device);
-                        }
-                        return Err(error);
-                    }
-                }
-            }
-            None => Some(PinnedDayColorTextures::create_fallback(&device.device, &star_resources)?),
-        };
-        let vt = VirtualTexture::create_disabled(
-            &device.device,
-            &self.instance,
-            device.physical_device,
-            device.queue,
-            device.command_pool,
-            pipeline.vt_descriptor_pool,
-            pipeline.vt_descriptor_set_layout,
-            memory_properties,
-            self.vt_config,
-            VtKind::Day,
-            None,
-        )?;
-        // Always created (1x1 and disabled without the file): the shader
-        // statically uses bindings 3-7 of the day VT's set.
-        let mut vt = vt;
-        let static_texture = match VirtualTexture::create_disabled(
-            &device.device,
-            &self.instance,
-            device.physical_device,
-            device.queue,
-            device.command_pool,
-            pipeline.vt_descriptor_pool,
-            pipeline.vt_descriptor_set_layout,
-            memory_properties,
-            self.static_vt_config,
-            VtKind::Static,
-            Some(vt.descriptor_set),
-        ) {
-            Ok(texture) => texture,
-            Err(error) => {
-                unsafe { vt.destroy(&device.device, device.command_pool) };
-                return Err(error);
-            }
-        };
-        let sky_luts = match upload_sky_luts(&device.device, &star_resources) {
+                )?,
+                None => PinnedDayColorTextures::create_fallback(&device.device, &star_resources)?,
+            });
+            let day_vt = vt.insert(VirtualTexture::create_disabled(
+                &device.device,
+                &self.instance,
+                device.physical_device,
+                device.queue,
+                device.command_pool,
+                pipeline.vt_descriptor_pool,
+                pipeline.vt_descriptor_set_layout,
+                memory_properties,
+                self.vt_config,
+                VtKind::Day,
+                None,
+            )?);
+            // Always created (1x1 and disabled without the file): the shader
+            // statically uses bindings 3-7 of the day VT's set.
+            static_texture = Some(VirtualTexture::create_disabled(
+                &device.device,
+                &self.instance,
+                device.physical_device,
+                device.queue,
+                device.command_pool,
+                pipeline.vt_descriptor_pool,
+                pipeline.vt_descriptor_set_layout,
+                memory_properties,
+                self.static_vt_config,
+                VtKind::Static,
+                Some(day_vt.descriptor_set),
+            )?);
+            upload_sky_luts(&device.device, &star_resources)
+        })();
+        let sky_luts = match built {
             Ok(luts) => luts,
             Err(error) => {
                 unsafe {
+                    if let Some(mut texture) = static_texture {
+                        texture.destroy(&device.device, device.command_pool);
+                    }
+                    if let Some(mut texture) = vt {
+                        texture.destroy(&device.device, device.command_pool);
+                    }
                     if let Some(textures) = day_color_textures.as_ref() {
                         textures.destroy(&device.device);
                     }
@@ -2884,8 +3001,8 @@ impl Renderer {
         device.sky_luts = sky_luts;
         device.star_texture = star_texture;
         device.day_color_textures = day_color_textures;
-        device.virtual_texture = Some(vt);
-        device.static_texture = Some(static_texture);
+        device.virtual_texture = vt;
+        device.static_texture = static_texture;
         device.pipeline = Some(pipeline);
         Ok(())
     }
@@ -2914,7 +3031,7 @@ impl Renderer {
             .as_ref()
             .map(|capture| capture.monitor_name.clone());
         let debug_scene_name = self.debug_scene_name.clone();
-        let mut replacement = OutputTarget::create_with_old(
+        let replacement = OutputTarget::create_with_old(
             &self.surface_loader,
             device,
             surface,
@@ -2923,19 +3040,36 @@ impl Renderer {
             debug_output_name.as_deref(),
             &debug_scene_name,
             old_swapchain,
-        )?;
+        )
+        .and_then(|replacement| {
+            if replacement.format == target.format {
+                return Ok(replacement);
+            }
+            unsafe { replacement.destroy(&device.device, device.command_pool, &device.swapchain_loader) };
+            Err("swapchain recreation changed to an incompatible color format".into())
+        });
+        let mut replacement = match replacement {
+            Ok(replacement) => replacement,
+            Err(error) => {
+                // Creating with `old_swapchain` retires it even on failure,
+                // so it can never present again. Release it completely and
+                // retry from a null old swapchain: keeping it alive made
+                // every retry fail with NATIVE_WINDOW_IN_USE.
+                target.extent = extent;
+                target.viewport = viewport;
+                unsafe { target.release_swapchain(&device.device, device.command_pool, &device.swapchain_loader) };
+                return Err(error);
+            }
+        };
         replacement.output_name = target.output_name.clone();
+        replacement.failure = target.failure.take();
         if let (Some(old), Some(new)) = (&target.debug_capture, &mut replacement.debug_capture) {
             new.periodic = old.periodic;
             new.output_name = old.output_name.clone();
             new.resume_scene = old.resume_scene.clone();
         }
-        if replacement.format != target.format {
-            return Err("swapchain recreation changed to an incompatible color format".into());
-        }
         let old_target = std::mem::replace(target, replacement);
-        target.query_base =
-            (output_id % TIMESTAMP_OUTPUT_SLOTS) * TIMESTAMP_QUERIES_PER_OUTPUT;
+        target.query_base = old_target.query_base;
         unsafe {
             old_target.destroy_swapchain_resources(
                 &device.device,
@@ -3746,6 +3880,7 @@ fn create_graphics_pipeline(
 }
 
 impl PinnedBgraTexture {
+    #[allow(clippy::too_many_arguments)]
     fn create(
         device: &Device,
         resources: &StarTextureResources,
@@ -3802,6 +3937,7 @@ impl PinnedBgraTexture {
         Self::create_mipped(device, resources, format, address_mode_v, width, height, texture.mips(), bytes, label)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_mipped(
         device: &Device,
         resources: &StarTextureResources,
@@ -4070,19 +4206,30 @@ impl PinnedPlanetTextures {
             [0, 0, 0, 255],
             "planet albedo",
         )?;
-        let ring = if body == crate::body::Body::Saturn {
-            match saturn_ring_preview {
+        let ring = (|| -> RendererResult<PinnedBgraTexture> {
+            match saturn_ring_preview.filter(|_| body == crate::body::Body::Saturn) {
                 Some(preview) => {
                     let source = preview.texture();
                     let mapped = source.map_payload()?;
-                    PinnedBgraTexture::create_from_preview(device, &self.resources, STAR_PANORAMA_FORMAT, vk::SamplerAddressMode::CLAMP_TO_EDGE, source, mapped.bytes(), "saturn ring")?
+                    PinnedBgraTexture::create_from_preview(device, &self.resources, STAR_PANORAMA_FORMAT, vk::SamplerAddressMode::CLAMP_TO_EDGE, source, mapped.bytes(), "saturn ring")
                 }
-                None => Self::create_fallback(device, &self.resources)?,
+                None => Self::create_fallback(device, &self.resources),
             }
-        } else {
-            Self::create_fallback(device, &self.resources)?
+        })();
+        let ring = match ring {
+            Ok(ring) => ring,
+            Err(error) => {
+                unsafe { albedo.destroy(device) };
+                return Err(error);
+            }
         };
-        unsafe { device.queue_wait_idle(self.resources.queue)? };
+        if let Err(error) = unsafe { device.queue_wait_idle(self.resources.queue) } {
+            unsafe {
+                albedo.destroy(device);
+                ring.destroy(device);
+            }
+            return Err(error.into());
+        }
         let infos = {
             let old_albedo = std::mem::replace(&mut self.albedo, albedo);
             let old_ring = std::mem::replace(&mut self.ring, ring);
@@ -4596,6 +4743,7 @@ impl PinnedDayColorTextures {
     /// failure leaves a valid mixed stack, keeps `earth_resident` false, and
     /// the next frame retries. Labels, formats, and fallback bytes match
     /// `create` exactly.
+    #[allow(clippy::too_many_arguments)]
     fn restore_earth_stack(
         &mut self,
         device: &Device,
@@ -4768,6 +4916,7 @@ impl PinnedDayColorTextures {
         Ok(result)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create(
         device: &Device,
         resources: &StarTextureResources,
@@ -5785,6 +5934,7 @@ impl OutputTarget {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_with_old(
         surface_loader: &ash::khr::surface::Instance,
         device: &DeviceState,
@@ -5884,64 +6034,26 @@ impl OutputTarget {
                 .swapchain_loader
                 .create_swapchain(&swapchain_info, None)?
         };
-        let images = unsafe { device.swapchain_loader.get_swapchain_images(swapchain)? };
-        let mut views = Vec::with_capacity(images.len());
-        for &image in &images {
-            let subresource_range = vk::ImageSubresourceRange::default()
-                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                .base_mip_level(0)
-                .level_count(1)
-                .base_array_layer(0)
-                .layer_count(1);
-            let view_info = vk::ImageViewCreateInfo::default()
-                .image(image)
-                .view_type(vk::ImageViewType::TYPE_2D)
-                .format(surface_format.format)
-                .subresource_range(subresource_range);
-            views.push(unsafe { device.device.create_image_view(&view_info, None)? });
-        }
-        let command_info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(device.command_pool)
-            .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(images.len() as u32);
-        let command_buffers = unsafe { device.device.allocate_command_buffers(&command_info)? };
-        let semaphore_info = vk::SemaphoreCreateInfo::default();
-        let image_available = unsafe { device.device.create_semaphore(&semaphore_info, None)? };
-        let mut render_finished = Vec::with_capacity(images.len());
-        for _ in &images {
-            render_finished.push(unsafe { device.device.create_semaphore(&semaphore_info, None)? });
-        }
-        let fence_info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
-        let in_flight = unsafe { device.device.create_fence(&fence_info, None)? };
-        let debug_capture = debug_output_name
-            .map(|output_name| {
-                DebugCapture::create(
-                    &device.device,
-                    device.memory_properties,
-                    extent,
-                    surface_format.format,
-                    output_name,
-                    debug_scene_name,
-                )
-            })
-            .transpose()?;
-        Ok(Self {
+        // Handles start null and lists empty (destroying a null handle is a
+        // no-op), so any failure below releases what was created so far,
+        // the new swapchain included.
+        let mut target = Self {
             surface,
             swapchain,
             format: surface_format.format,
             extent,
-            images,
-            views,
-            command_buffers,
-            image_available,
-            render_finished,
-            in_flight,
+            images: Vec::new(),
+            views: Vec::new(),
+            command_buffers: Vec::new(),
+            image_available: vk::Semaphore::null(),
+            render_finished: Vec::new(),
+            in_flight: vk::Fence::null(),
             needs_recreate: false,
             viewport,
-            debug_capture,
+            debug_capture: None,
             output_name: debug_output_name.unwrap_or("output").to_owned(),
             capture_supported,
-            query_base: 0,
+            query_base: None,
             last_gpu_ticks: [0; 4],
             // Presented-frame counter; queries are written+read only when
             // `query_clock % TIMESTAMP_SAMPLE_EVERY == 0`, otherwise the last
@@ -5951,7 +6063,115 @@ impl OutputTarget {
             slow_waits: SlowWaitTracker::default(),
             hdr: None,
             last_meter: None,
-        })
+            failure: None,
+            surface_lost: false,
+            retry_at: None,
+        };
+        let built = (|| -> RendererResult<()> {
+            unsafe {
+                target.images = device.swapchain_loader.get_swapchain_images(swapchain)?;
+                for &image in &target.images {
+                    let subresource_range = vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .base_mip_level(0)
+                        .level_count(1)
+                        .base_array_layer(0)
+                        .layer_count(1);
+                    let view_info = vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(surface_format.format)
+                        .subresource_range(subresource_range);
+                    target.views.push(device.device.create_image_view(&view_info, None)?);
+                }
+                let command_info = vk::CommandBufferAllocateInfo::default()
+                    .command_pool(device.command_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(target.images.len() as u32);
+                target.command_buffers = device.device.allocate_command_buffers(&command_info)?;
+                let semaphore_info = vk::SemaphoreCreateInfo::default();
+                target.image_available = device.device.create_semaphore(&semaphore_info, None)?;
+                for _ in 0..target.images.len() {
+                    target.render_finished.push(device.device.create_semaphore(&semaphore_info, None)?);
+                }
+                let fence_info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
+                target.in_flight = device.device.create_fence(&fence_info, None)?;
+                target.debug_capture = debug_output_name
+                    .map(|output_name| {
+                        DebugCapture::create(
+                            &device.device,
+                            device.memory_properties,
+                            extent,
+                            surface_format.format,
+                            output_name,
+                            debug_scene_name,
+                        )
+                    })
+                    .transpose()?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = built {
+            unsafe { target.destroy_swapchain_resources(&device.device, device.command_pool, &device.swapchain_loader) };
+            return Err(error);
+        }
+        Ok(target)
+    }
+
+    /// Whether the output has a swapchain; false after a failed rebuild
+    /// released it, until a later rebuild succeeds.
+    fn is_live(&self) -> bool {
+        self.swapchain != vk::SwapchainKHR::null()
+    }
+
+    /// Contain one output's failure: log it once per distinct error and
+    /// schedule a rebuild. Only a lost device is handed back to the caller,
+    /// since no other output can render either.
+    fn record_failure(&mut self, output_id: u32, stage: &str, error: Box<dyn std::error::Error>) -> RendererResult<()> {
+        if is_device_lost(error.as_ref()) {
+            return Err(error);
+        }
+        let message = format!("{stage}: {error}");
+        if self.failure.as_deref() != Some(message.as_str()) {
+            eprintln!("earth-native: output {output_id} ({}) {message}; will retry", self.output_name);
+            self.failure = Some(message);
+        }
+        self.surface_lost = vk_result(error.as_ref()) == Some(vk::Result::ERROR_SURFACE_LOST_KHR);
+        self.needs_recreate = true;
+        Ok(())
+    }
+
+    fn record_recovery(&mut self, output_id: u32) {
+        self.surface_lost = false;
+        self.retry_at = None;
+        if let Some(failure) = self.failure.take() {
+            eprintln!("earth-native: output {output_id} ({}) recovered after: {failure}", self.output_name);
+        }
+    }
+
+    /// Destroy the swapchain and everything tied to it, keeping the surface
+    /// and the debug-capture request; the output then waits, not live, for
+    /// a rebuild from a null old swapchain. The device must be idle.
+    unsafe fn release_swapchain(
+        &mut self,
+        device: &Device,
+        command_pool: vk::CommandPool,
+        swapchain_loader: &ash::khr::swapchain::Device,
+    ) {
+        let debug_capture = self.debug_capture.take();
+        self.destroy_swapchain_resources(device, command_pool, swapchain_loader);
+        self.debug_capture = debug_capture;
+        self.swapchain = vk::SwapchainKHR::null();
+        self.images.clear();
+        self.views.clear();
+        self.command_buffers.clear();
+        self.image_available = vk::Semaphore::null();
+        self.render_finished.clear();
+        self.in_flight = vk::Fence::null();
+        self.hdr = None;
+        self.last_meter = None;
+        self.query_pending = false;
+        self.needs_recreate = true;
     }
 
     fn render(
@@ -5961,7 +6181,7 @@ impl OutputTarget {
         uniforms: FrameUniforms,
         body_selector: f32,
         camera: &CameraSettings,
-    ) -> RendererResult<()> {
+    ) -> RendererResult<bool> {
         unsafe {
             let capture_buffer = self.debug_capture.as_mut().and_then(|capture| {
                 capture.is_due().then_some(capture.buffer)
@@ -5996,7 +6216,7 @@ impl OutputTarget {
                                 "earth-native: GPU fence timeout ({}x{}, ticks {:?}); skipping frame",
                                 self.extent.width, self.extent.height, self.last_gpu_ticks
                             );
-                            return Ok(());
+                            return Ok(false);
                         }
                         Err(error) => return Err(error.into()),
                     }
@@ -6007,14 +6227,15 @@ impl OutputTarget {
             // that wrote these queries) has completed, so the prior frame's
             // GPU timing can be read back before this frame reuses the slots.
             // Sampled 1/N frames; in between the last sample stays put.
-            let sample_gpu = self.query_clock % TIMESTAMP_SAMPLE_EVERY == 0;
+            let query_base = self.query_base.unwrap_or(0);
+            let sample_gpu = self.query_base.is_some() && self.query_clock % TIMESTAMP_SAMPLE_EVERY == 0;
             let mut ticks = [0u64; TIMESTAMP_QUERIES_PER_OUTPUT as usize];
             if self.query_pending
                 && device
                 .device
                 .get_query_pool_results(
                     device.timestamp_pool,
-                    self.query_base,
+                    query_base,
                     &mut ticks,
                     vk::QueryResultFlags::TYPE_64,
                 )
@@ -6038,6 +6259,21 @@ impl OutputTarget {
                 self.last_meter = None;
             }
             let hdr = self.hdr.as_ref().expect("HDR target created above");
+            if self.slow_waits.take_self_heal() {
+                // A run of slow waits means the sync state behind this
+                // swapchain is confused (driver/compositor starvation). A
+                // rebuild recreates fences and sync objects from scratch -
+                // the same recovery a service restart gives, without losing
+                // the session. Checked before acquiring: an acquired image
+                // would be left unpresented, with `image_available` holding
+                // a pending signal when the rebuild destroys it.
+                eprintln!(
+                    "earth-native: self-healing swapchain for {}x{} after repeated slow GPU waits",
+                    self.extent.width, self.extent.height
+                );
+                self.needs_recreate = true;
+                return Ok(false);
+            }
             // Non-blocking acquire: timeout 0 polls the compositor for an
             // image without stalling the render thread or churning the
             // swapchain. When the compositor is starving (not releasing
@@ -6058,30 +6294,17 @@ impl OutputTarget {
                 Ok(image) => image,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                     self.needs_recreate = true;
-                    return Ok(());
+                    return Ok(false);
                 }
                 Err(vk::Result::NOT_READY) | Err(vk::Result::TIMEOUT) => {
-                    // Compositor is holding all images; skip this frame. The
-                    // next timer tick acquires again.
-                    return Ok(());
+                    // Compositor is holding all images; skip this frame and
+                    // report it unpresented so the caller keeps the frame
+                    // dirty and the next timer tick acquires again.
+                    return Ok(false);
                 }
                 Err(error) => return Err(error.into()),
             };
             self.needs_recreate |= suboptimal;
-            if self.slow_waits.take_self_heal() {
-                // A run of slow waits means the sync state behind this
-                // swapchain is confused (driver/compositor starvation). A
-                // rebuild recreates fences and sync objects from scratch -
-                // the same recovery a service restart gives, without losing
-                // the session. The fence we just waited on is still
-                // signalled, so the normal frame path below stays correct.
-                eprintln!(
-                    "earth-native: self-healing swapchain for {}x{} after repeated slow GPU waits",
-                    self.extent.width, self.extent.height
-                );
-                self.needs_recreate = true;
-                return Ok(());
-            }
             device.device.reset_fences(&[self.in_flight])?;
             let command_buffer = self.command_buffers[image_index as usize];
             device
@@ -6098,14 +6321,14 @@ impl OutputTarget {
                 device.device.cmd_reset_query_pool(
                     command_buffer,
                     device.timestamp_pool,
-                    self.query_base,
+                    query_base,
                     TIMESTAMP_QUERIES_PER_OUTPUT,
                 );
                 device.device.cmd_write_timestamp(
                     command_buffer,
                     vk::PipelineStageFlags::TOP_OF_PIPE,
                     device.timestamp_pool,
-                    self.query_base,
+                    query_base,
                 );
             }
             let range = vk::ImageSubresourceRange::default()
@@ -6230,7 +6453,7 @@ impl OutputTarget {
                     command_buffer,
                     vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
                     device.timestamp_pool,
-                    self.query_base + 1,
+                    query_base + 1,
                 );
             }
             if let Some(earth_scissor) = self.earth_scissor(uniforms, body_selector) {
@@ -6270,7 +6493,7 @@ impl OutputTarget {
                     command_buffer,
                     vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
                     device.timestamp_pool,
-                    self.query_base + 2,
+                    query_base + 2,
                 );
             }
             hdr.record_resolve(&device.device, command_buffer);
@@ -6333,7 +6556,7 @@ impl OutputTarget {
                     command_buffer,
                     vk::PipelineStageFlags::BOTTOM_OF_PIPE,
                     device.timestamp_pool,
-                    self.query_base + 3,
+                    query_base + 3,
                 );
             }
             if let Some(capture_buffer) = capture_buffer {
@@ -6443,16 +6666,21 @@ impl OutputTarget {
                 .wait_semaphores(&signal_semaphores)
                 .swapchains(&swapchains)
                 .image_indices(&image_indices);
-            match device
+            // ash reports SUBOPTIMAL_KHR as `Ok(true)`, never as an error.
+            let presented = match device
                 .swapchain_loader
                 .queue_present(device.queue, &present_info)
             {
-                Ok(_) => {}
-                Err(vk::Result::SUBOPTIMAL_KHR) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                Ok(suboptimal) => {
+                    self.needs_recreate |= suboptimal;
+                    true
+                }
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                     self.needs_recreate = true;
+                    false
                 }
                 Err(error) => return Err(error.into()),
-            }
+            };
             if capture_buffer.is_some() {
                 match device
                     .device
@@ -6480,8 +6708,8 @@ impl OutputTarget {
                     Err(error) => return Err(error.into()),
                 }
             }
+            Ok(presented)
         }
-        Ok(())
     }
 
     fn earth_scissor(&self, uniforms: FrameUniforms, body_selector: f32) -> Option<vk::Rect2D> {
@@ -6559,7 +6787,9 @@ impl OutputTarget {
         for semaphore in &self.render_finished {
             device.destroy_semaphore(*semaphore, None);
         }
-        device.free_command_buffers(command_pool, &self.command_buffers);
+        if !self.command_buffers.is_empty() {
+            device.free_command_buffers(command_pool, &self.command_buffers);
+        }
         for view in &self.views {
             device.destroy_image_view(*view, None);
         }
@@ -6601,14 +6831,14 @@ mod tests {
         exposure.ev = 17.0;
         // Panning from the night sky back to the daylit Earth (no cut):
         // at most 1.5 stops over on the first frame, within 0.1 stop by 0.4 s.
-        let day = post::MeterReading { log2_luminance: ExposureController::DAY_LUMINANCE_LOG2, coverage: 1.0, sunlit: 1.0, band_log2: None };
+        let day = post::MeterReading { log2_luminance: ExposureController::DAY_LUMINANCE_LOG2, sunlit: 1.0, band_log2: None };
         exposure.update(Some(day), None, false, start);
         exposure.update(Some(day), None, false, start + Duration::from_millis(33));
         assert!(exposure.ev <= 1.5, "first frames {:.2} EV over", exposure.ev);
         exposure.update(Some(day), None, false, start + Duration::from_millis(400));
         assert!(exposure.ev < 0.1, "{:.2}", exposure.ev);
         // Back to the night: still the slow ~0.9 s easing.
-        let night = post::MeterReading { log2_luminance: -21.4, coverage: 1.0, sunlit: 0.0, band_log2: None };
+        let night = post::MeterReading { log2_luminance: -21.4, sunlit: 0.0, band_log2: None };
         exposure.update(Some(night), None, false, start + Duration::from_millis(433));
         exposure.update(Some(night), None, false, start + Duration::from_millis(533));
         assert!(exposure.ev < 3.0, "{:.2}", exposure.ev);
@@ -6702,11 +6932,11 @@ mod tests {
         let c = allocator.request(third).unwrap();
         assert_eq!(c.slot, 0);
         assert_eq!(c.evicted, Some(first));
-        assert!(matches!(allocator.states()[0], VtSlotState::Pending(key) if key == third));
+        assert!(matches!(allocator.slots[0], VtSlotState::Pending(key) if key == third));
         let retry = allocator.request(first).unwrap();
         assert_eq!(retry.slot, 1);
         assert_eq!(retry.evicted, Some(second));
-        assert!(matches!(allocator.states()[0], VtSlotState::Pending(key) if key == third));
+        assert!(matches!(allocator.slots[0], VtSlotState::Pending(key) if key == third));
         assert!(allocator.mark_resident(c.slot, third));
     }
 
@@ -6764,16 +6994,14 @@ mod tests {
         // atan's branch cut spikes implicit derivatives at the wraparound;
         // every equirect body sampler must use wrap-folded explicit gradients.
         let earth = include_str!("../shaders/earth.frag");
-        for sampler in ["planet_texture"] {
-            assert!(
-                earth.contains(&format!("textureGrad({sampler}, uv, planet_dx, planet_dy)")),
-                "{sampler} must sample with folded gradients"
-            );
-            assert!(
-                !earth.contains(&format!("texture({sampler},")),
-                "{sampler} must not use implicit LOD across the cut"
-            );
-        }
+        assert!(
+            earth.contains("textureGrad(planet_texture, uv, planet_dx, planet_dy)"),
+            "planet_texture must sample with folded gradients"
+        );
+        assert!(
+            !earth.contains("texture(planet_texture,"),
+            "planet_texture must not use implicit LOD across the cut"
+        );
         assert!(earth.contains("textureGrad(saturn_ring_texture, ring_uv, ring_dx, ring_dy)"));
         assert!(!earth.contains("texture(saturn_ring_texture,"));
     }
@@ -7004,9 +7232,11 @@ mod tests {
 
     #[test]
     fn earth_sky_sun_and_lighting_share_the_texture_longitude_mirror() {
-        let mut uniforms = FrameUniforms::default();
-        uniforms.sun_direction = [0.6, 0.8, 0.0];
-        uniforms.moon_direction = [0.0, 1.0, 0.0];
+        let uniforms = FrameUniforms {
+            sun_direction: [0.6, 0.8, 0.0],
+            moon_direction: [0.0, 1.0, 0.0],
+            ..FrameUniforms::default()
+        };
         let viewport = LogicalRect {
             x: 0.0,
             y: 0.0,
@@ -7082,4 +7312,103 @@ mod tests {
         assert!(!tracker.take_self_heal());
     }
 
+    /// An output with no Vulkan objects (all handles null), as after a
+    /// failed rebuild released them.
+    fn released_output() -> OutputTarget {
+        OutputTarget {
+            surface: vk::SurfaceKHR::null(),
+            swapchain: vk::SwapchainKHR::null(),
+            format: vk::Format::B8G8R8A8_SRGB,
+            extent: vk::Extent2D { width: 64, height: 64 },
+            images: Vec::new(),
+            views: Vec::new(),
+            command_buffers: Vec::new(),
+            image_available: vk::Semaphore::null(),
+            render_finished: Vec::new(),
+            in_flight: vk::Fence::null(),
+            needs_recreate: false,
+            viewport: LogicalRect::default(),
+            debug_capture: None,
+            output_name: "test".to_owned(),
+            capture_supported: false,
+            query_base: None,
+            last_gpu_ticks: [0; 4],
+            query_clock: 0,
+            query_pending: false,
+            slow_waits: SlowWaitTracker::default(),
+            hdr: None,
+            last_meter: None,
+            failure: None,
+            surface_lost: false,
+            retry_at: None,
+        }
+    }
+
+    #[test]
+    fn output_failures_are_contained_except_a_lost_device() {
+        let mut target = released_output();
+        assert!(!target.is_live());
+        target.record_failure(1, "render failed", vk::Result::ERROR_OUT_OF_HOST_MEMORY.into()).unwrap();
+        assert!(target.needs_recreate);
+        assert!(!target.surface_lost);
+        let logged = target.failure.clone().unwrap();
+        // The same failure again is not a state change: nothing new to log.
+        target.record_failure(1, "render failed", vk::Result::ERROR_OUT_OF_HOST_MEMORY.into()).unwrap();
+        assert_eq!(target.failure.as_deref(), Some(logged.as_str()));
+        target.record_failure(1, "swapchain rebuild failed", vk::Result::ERROR_SURFACE_LOST_KHR.into()).unwrap();
+        assert!(target.surface_lost);
+        let lost = target.record_failure(1, "render failed", vk::Result::ERROR_DEVICE_LOST.into());
+        assert_eq!(lost.err().and_then(|error| vk_result(error.as_ref())), Some(vk::Result::ERROR_DEVICE_LOST));
+        target.retry_at = Some(Instant::now());
+        target.record_recovery(1);
+        assert!(target.failure.is_none() && !target.surface_lost && target.retry_at.is_none());
+    }
+
+    #[test]
+    fn timestamp_slots_never_share_a_slot_across_hotplugs() {
+        let mut slots = TimestampSlots::new();
+        // Wayland global names 7 and 39 collided under `id % 32`.
+        let first = slots.acquire().unwrap();
+        let second = slots.acquire().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first % TIMESTAMP_QUERIES_PER_OUTPUT, 0);
+        // Unplug the first output, plug many: every live output keeps its own slot.
+        slots.release(first);
+        slots.release(first);
+        let mut live = vec![second];
+        while let Some(base) = slots.acquire() {
+            assert!(!live.contains(&base));
+            assert!(base + TIMESTAMP_QUERIES_PER_OUTPUT <= TIMESTAMP_OUTPUT_SLOTS * TIMESTAMP_QUERIES_PER_OUTPUT);
+            live.push(base);
+        }
+        assert_eq!(live.len(), TIMESTAMP_OUTPUT_SLOTS as usize);
+        // Exhausted: the next output is simply not timed.
+        assert_eq!(slots.acquire(), None);
+    }
+
+    #[test]
+    fn on_error_guard_runs_only_when_not_disarmed() {
+        let ran = std::cell::Cell::new(0);
+        {
+            let _guard = OnError::new(|| ran.set(ran.get() + 1));
+        }
+        assert_eq!(ran.get(), 1);
+        OnError::new(|| ran.set(ran.get() + 1)).disarm();
+        assert_eq!(ran.get(), 1);
+    }
+
+    #[test]
+    fn only_a_lost_device_or_surface_is_unrecoverable() {
+        let lost: Box<dyn std::error::Error> = vk::Result::ERROR_DEVICE_LOST.into();
+        assert_eq!(unrecoverable_render_error(lost.as_ref()), Some(vk::Result::ERROR_DEVICE_LOST));
+        let surface: Box<dyn std::error::Error> = vk::Result::ERROR_SURFACE_LOST_KHR.into();
+        assert_eq!(unrecoverable_render_error(surface.as_ref()), Some(vk::Result::ERROR_SURFACE_LOST_KHR));
+        for error in [
+            Box::<dyn std::error::Error>::from(vk::Result::ERROR_OUT_OF_DATE_KHR),
+            Box::<dyn std::error::Error>::from(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
+            Box::<dyn std::error::Error>::from("VT upload batch completed for the wrong tiles"),
+        ] {
+            assert_eq!(unrecoverable_render_error(error.as_ref()), None);
+        }
+    }
 }

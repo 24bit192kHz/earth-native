@@ -334,6 +334,14 @@ fn serve(debug_screenshots: bool) -> Result<(), Box<dyn std::error::Error>> {
     loop_handle.insert_source(Timer::immediate(), |_, _, app| {
         app.x11_dispatch_events();
         if let Err(error) = app.render_frame() {
+            if let Some(result) = vulkan::unrecoverable_render_error(error.as_ref()) {
+                // Nothing in process can render again: exit non-zero so
+                // systemd (Restart=on-failure) or autostart restarts us
+                // instead of leaving a frozen background.
+                eprintln!("earth-native: fatal render failure ({result:?}): {error}; exiting for a restart");
+                ipc::remove_socket();
+                std::process::exit(1);
+            }
             eprintln!("earth-native: render failure: {error}");
         }
         TimeoutAction::ToDuration(app.next_frame_interval())
