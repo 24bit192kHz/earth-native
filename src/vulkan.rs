@@ -39,6 +39,30 @@ use post::{HdrTarget, PostFrame, PostPipeline, HDR_FORMAT};
 
 pub type RendererResult<T> = Result<T, Box<dyn std::error::Error>>;
 
+/// The Vulkan result behind `error` (or any error in its source chain).
+/// Vulkan calls propagate with `?`, which boxes the `vk::Result` itself.
+fn vk_result(error: &(dyn std::error::Error + 'static)) -> Option<vk::Result> {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if let Some(&result) = error.downcast_ref::<vk::Result>() {
+            return Some(result);
+        }
+        current = error.source();
+    }
+    None
+}
+
+/// The Vulkan result of a render error the process cannot recover from: a
+/// lost device invalidates every Vulkan object, and a lost surface needs the
+/// window-system side recreated. Retrying would leave a frozen background
+/// forever, so the caller exits non-zero and the service manager (or the
+/// autostart wrapper) starts a fresh renderer.
+pub fn unrecoverable_render_error(error: &(dyn std::error::Error + 'static)) -> Option<vk::Result> {
+    vk_result(error).filter(|result| {
+        matches!(*result, vk::Result::ERROR_DEVICE_LOST | vk::Result::ERROR_SURFACE_LOST_KHR)
+    })
+}
+
 // The reference actor's bounds are wider than its visible Earth shell. These
 // normalized radii are calibrated against the 5.5x main capture on the active
 // 4520x2560 desktop: the surface projects to about 1398 pixels and the
@@ -7082,4 +7106,18 @@ mod tests {
         assert!(!tracker.take_self_heal());
     }
 
+    #[test]
+    fn only_a_lost_device_or_surface_is_unrecoverable() {
+        let lost: Box<dyn std::error::Error> = vk::Result::ERROR_DEVICE_LOST.into();
+        assert_eq!(unrecoverable_render_error(lost.as_ref()), Some(vk::Result::ERROR_DEVICE_LOST));
+        let surface: Box<dyn std::error::Error> = vk::Result::ERROR_SURFACE_LOST_KHR.into();
+        assert_eq!(unrecoverable_render_error(surface.as_ref()), Some(vk::Result::ERROR_SURFACE_LOST_KHR));
+        for error in [
+            Box::<dyn std::error::Error>::from(vk::Result::ERROR_OUT_OF_DATE_KHR),
+            Box::<dyn std::error::Error>::from(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
+            Box::<dyn std::error::Error>::from("VT upload batch completed for the wrong tiles"),
+        ] {
+            assert_eq!(unrecoverable_render_error(error.as_ref()), None);
+        }
+    }
 }
