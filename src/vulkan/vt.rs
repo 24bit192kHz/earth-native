@@ -713,7 +713,7 @@ impl Renderer {
         // `VT_FEEDBACK_INTERVAL` frames, and at once when the view jumps.
         let view = [uniforms.camera_position[0], uniforms.camera_position[1], uniforms.camera_position[2],
             uniforms.forward[0], uniforms.forward[1], uniforms.forward[2], uniforms.tan_half_fov_x];
-        let jumped = self.vt_feedback_view.map_or(true, |last| {
+        let jumped = self.vt_feedback_view.is_none_or(|last| {
             let distance = |v: &[f32]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
             let moved = distance(&[view[0] - last[0], view[1] - last[1], view[2] - last[2]]);
             let altitude = (distance(&view[..3]) - crate::camera::SCENE_EARTH_RADIUS).max(1.0e-3);

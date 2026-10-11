@@ -674,7 +674,7 @@ impl HdrTarget {
         let blend = ((lit_share - 0.015) / 0.025).clamp(0.0, 1.0);
         let mut accumulated = 0.0;
         let mut key = samples.last().map_or(1.0, |s| s.luminance);
-        let mut key_lit = samples.last().map_or(true, |s| s.lit);
+        let mut key_lit = samples.last().is_none_or(|s| s.lit);
         for sample in &samples {
             accumulated += sample.weight;
             if accumulated >= 0.85 * total {

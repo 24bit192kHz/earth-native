@@ -1746,11 +1746,9 @@ impl Dispatch<WlOutput, OutputToken> for NativeApp {
             return;
         };
         match event {
-            wl_output::Event::Geometry { transform, .. } => {
-                if let WEnum::Value(transform) = transform {
-                    output.transform = OutputTransform::from_wl_output(transform as u32)
-                        .unwrap_or(OutputTransform::Normal);
-                }
+            wl_output::Event::Geometry { transform: WEnum::Value(transform), .. } => {
+                output.transform = OutputTransform::from_wl_output(transform as u32)
+                    .unwrap_or(OutputTransform::Normal);
             }
             wl_output::Event::Mode {
                 flags,
@@ -1916,25 +1914,22 @@ impl Dispatch<WlPointer, ()> for NativeApp {
                 }
             }
             wl_pointer::Event::Button {
-                button,
-                state: button_state,
+                button: 272,
+                state: WEnum::Value(button_state),
                 ..
-            } if button == 272 => {
-                if let WEnum::Value(button_state) = button_state {
-                    state.pointer.dragging = button_state == wl_pointer::ButtonState::Pressed
-                        && state.pointer.output_id == state.controlled_output;
-                    if state.pointer.dragging {
-                        state.mark_interactive();
-                    }
-                }
-            }
-            wl_pointer::Event::AxisDiscrete { axis, discrete } => {
-                if state.pointer.output_id == state.controlled_output
-                    && matches!(axis, WEnum::Value(wl_pointer::Axis::VerticalScroll))
-                    && state.control_zoom(-(discrete as f32))
-                {
+            } => {
+                state.pointer.dragging = button_state == wl_pointer::ButtonState::Pressed
+                    && state.pointer.output_id == state.controlled_output;
+                if state.pointer.dragging {
                     state.mark_interactive();
                 }
+            }
+            wl_pointer::Event::AxisDiscrete { axis, discrete }
+                if state.pointer.output_id == state.controlled_output
+                    && matches!(axis, WEnum::Value(wl_pointer::Axis::VerticalScroll))
+                    && state.control_zoom(-(discrete as f32)) =>
+            {
+                state.mark_interactive();
             }
             _ => {}
         }
@@ -2225,6 +2220,46 @@ fn angular_radius_degrees(radius_earth_radii: f64, distance_earth_radii: f64) ->
         .to_degrees()
 }
 
+fn continuous_rendering() -> bool {
+    static CONTINUOUS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CONTINUOUS.get_or_init(|| std::env::var_os("EARTH_NATIVE_CONTINUOUS").is_some_and(|value| value == "1"))
+}
+
+/// One flight step: from (latitude, longitude) facing `heading` (degrees
+/// from north), move `angle` radians of arc along the great circle toward
+/// forward/right (-1..1); returns the new place and the parallel-transported
+/// heading.
+fn fly_step(latitude: f32, longitude: f32, heading: f32, forward: f32, right: f32, angle: f32) -> (f32, f32, f32) {
+    let (up, north) = surface_frame(latitude, longitude);
+    let east = up.cross(north).normalized();
+    let heading = heading.to_radians();
+    let facing = (north * heading.cos() + east * heading.sin()).normalized();
+    let side = up.cross(facing).normalized();
+    let travel = (facing * forward + side * right).normalized();
+    let (sin, cos) = (angle.sin(), angle.cos());
+    let new_up = (up * cos + travel * sin).normalized();
+    // Parallel transport: the component along the travel turns with the
+    // great circle, the rest is unchanged.
+    let along = facing.dot(travel);
+    let new_facing = (facing - travel * along + (travel * cos - up * sin) * along).normalized();
+    let new_latitude = new_up.z.clamp(-1.0, 1.0).asin().to_degrees().clamp(-89.9, 89.9);
+    let new_longitude = (-new_up.y).atan2(new_up.x).to_degrees();
+    let (_, new_north) = surface_frame(new_latitude, new_longitude);
+    let new_east = new_up.cross(new_north).normalized();
+    let new_heading = new_facing.dot(new_east).atan2(new_facing.dot(new_north)).to_degrees().rem_euclid(360.0);
+    (new_latitude, new_longitude, new_heading)
+}
+
+/// Local vertical and north at a latitude/longitude, in the scene's
+/// longitude-mirrored frame (as `onboard_pose` builds a fixed viewpoint).
+fn surface_frame(latitude: f32, longitude: f32) -> (Vec3, Vec3) {
+    let (lat, lon) = (f64::from(latitude).to_radians(), f64::from(longitude).to_radians());
+    let direction = crate::orbit::scene_direction(lat, lon);
+    let up = Vec3::new(direction[0] as f32, direction[1] as f32, direction[2] as f32);
+    let north = Vec3::new((-lat.sin() * lon.cos()) as f32, (lat.sin() * lon.sin()) as f32, lat.cos() as f32);
+    (up, north)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2337,44 +2372,4 @@ mod tests {
         assert_eq!(orbit_delta_from_surface_motion(12.5, -8.0), (12.5, 8.0));
         assert_eq!(orbit_delta_from_surface_motion(-3.0, 6.0), (-3.0, -6.0));
     }
-}
-
-fn continuous_rendering() -> bool {
-    static CONTINUOUS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CONTINUOUS.get_or_init(|| std::env::var_os("EARTH_NATIVE_CONTINUOUS").is_some_and(|value| value == "1"))
-}
-
-/// One flight step: from (latitude, longitude) facing `heading` (degrees
-/// from north), move `angle` radians of arc along the great circle toward
-/// forward/right (-1..1); returns the new place and the parallel-transported
-/// heading.
-fn fly_step(latitude: f32, longitude: f32, heading: f32, forward: f32, right: f32, angle: f32) -> (f32, f32, f32) {
-    let (up, north) = surface_frame(latitude, longitude);
-    let east = up.cross(north).normalized();
-    let heading = heading.to_radians();
-    let facing = (north * heading.cos() + east * heading.sin()).normalized();
-    let side = up.cross(facing).normalized();
-    let travel = (facing * forward + side * right).normalized();
-    let (sin, cos) = (angle.sin(), angle.cos());
-    let new_up = (up * cos + travel * sin).normalized();
-    // Parallel transport: the component along the travel turns with the
-    // great circle, the rest is unchanged.
-    let along = facing.dot(travel);
-    let new_facing = (facing - travel * along + (travel * cos - up * sin) * along).normalized();
-    let new_latitude = new_up.z.clamp(-1.0, 1.0).asin().to_degrees().clamp(-89.9, 89.9);
-    let new_longitude = (-new_up.y).atan2(new_up.x).to_degrees();
-    let (_, new_north) = surface_frame(new_latitude, new_longitude);
-    let new_east = new_up.cross(new_north).normalized();
-    let new_heading = new_facing.dot(new_east).atan2(new_facing.dot(new_north)).to_degrees().rem_euclid(360.0);
-    (new_latitude, new_longitude, new_heading)
-}
-
-/// Local vertical and north at a latitude/longitude, in the scene's
-/// longitude-mirrored frame (as `onboard_pose` builds a fixed viewpoint).
-fn surface_frame(latitude: f32, longitude: f32) -> (Vec3, Vec3) {
-    let (lat, lon) = (f64::from(latitude).to_radians(), f64::from(longitude).to_radians());
-    let direction = crate::orbit::scene_direction(lat, lon);
-    let up = Vec3::new(direction[0] as f32, direction[1] as f32, direction[2] as f32);
-    let north = Vec3::new((-lat.sin() * lon.cos()) as f32, (lat.sin() * lon.sin()) as f32, lat.cos() as f32);
-    (up, north)
 }

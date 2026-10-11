@@ -621,7 +621,7 @@ impl Renderer {
             return Err("weather requires the NASA data material".into());
         }
         let state = crate::weather::WeatherState::load()?.ok_or("weather manifest is not configured")?;
-        if self.weather.as_ref().map_or(true, |old| old.sha256 != state.sha256) {
+        if self.weather.as_ref().is_none_or(|old| old.sha256 != state.sha256) {
             self.pending_weather = Some(state);
         } else {
             self.weather = Some(state);
@@ -777,7 +777,7 @@ impl Renderer {
                 .outputs
                 .iter()
                 .filter_map(|(output_id, target)| {
-                    (target.needs_recreate && target.retry_at.map_or(true, |at| now >= at))
+                    (target.needs_recreate && target.retry_at.is_none_or(|at| now >= at))
                         .then_some((*output_id, target.extent, target.viewport))
                 })
                 .collect();

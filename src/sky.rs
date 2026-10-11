@@ -121,8 +121,8 @@ pub fn integrate_transmittance(r: f64, mu: f64) -> [f64; 3] {
         let t = (i as f64 + 0.5) * dt;
         let ri = (r * r + t * t + 2.0 * r * mu * t).sqrt();
         let m = medium(ri - GROUND_KM);
-        for c in 0..3 {
-            depth[c] += m.extinction[c] * dt;
+        for (sum, extinction) in depth.iter_mut().zip(m.extinction) {
+            *sum += extinction * dt;
         }
     }
     exp3(depth)
@@ -200,8 +200,8 @@ pub fn ray_transmittance(origin: [f64; 3], dir: [f64; 3]) -> [f64; 3] {
         let p = [origin[0] + dir[0] * mid, origin[1] + dir[1] * mid, origin[2] + dir[2] * mid];
         let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
         let m = medium(r - GROUND_KM);
-        for ch in 0..3 {
-            depth[ch] += m.extinction[ch] * dt;
+        for (sum, extinction) in depth.iter_mut().zip(m.extinction) {
+            *sum += extinction * dt;
         }
     }
     exp3(depth)
