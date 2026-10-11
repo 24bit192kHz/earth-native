@@ -17,10 +17,10 @@ fn main() {
         .expect("could not bake atmosphere lookup");
     let glslc = env::var_os("EARTH_NATIVE_GLSLC").unwrap_or_else(|| "glslc".into());
 
-    // The explicit list below is authoritative: these seven shaders are the
+    // The explicit list below is authoritative: these nine shaders are the
     // complete set compiled to SPIR-V. Watching the directory re-runs this
     // script when a new source appears, and the scan after the loop warns if
-    // it is not added to the list, so an 8th shader can never be silently
+    // it is not added to the list, so a 10th shader can never be silently
     // missed by the incremental cache.
     println!("cargo:rerun-if-changed={}", shader_dir.display());
     let shaders = [

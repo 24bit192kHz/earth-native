@@ -122,9 +122,15 @@ refreshes every 30 minutes:
 It writes two checksummed textures and tells the renderer to reload them:
 `fields.bgra` (1440×720: R cloud, G CAPE, B precipitation, A aurora) and
 `clouds.bgra` (4096×2048: R cloud cover, G sea-ice concentration,
-B (Ångström exponent + 0.5)/3, A √(τ₅₅₀/4)). Each source is optional: without
-it the renderer falls back to the NASA cloud map, the climatological haze or
-open oceans, and aurora and lightning stay off.
+B (Ångström exponent + 0.5)/3, A √(τ₅₅₀/4)). GFS is required: the update
+takes the newest cycle available within the last 48 hours, and only once one
+is found are the other sources fetched. Without any, the update fails and the
+last good textures stay in place (with none at all, the renderer uses the NASA
+cloud map and aurora and lightning stay off). The other sources are each
+optional: without GMGSI the clouds fall back to a still-fresh earlier
+observation (under six hours old) or the NASA cloud map, without GEFS-Aerosols
+to the climatological haze, without OSI SAF to open oceans, and without OVATION
+the aurora stays off.
 
 `data_pipeline.py aurora-preview --kp 7` swaps tonight's OVATION oval for a
 synthetic storm of that Kp (Feldstein-Starkov-style boundaries in magnetic

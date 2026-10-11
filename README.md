@@ -49,7 +49,7 @@ driven by NASA imagery, live NOAA data and exact ephemerides.
   with the high-resolution set: ~458 MiB of VRAM with static clouds or
   ~500 MiB with live NOAA clouds, ~1–3 % of one CPU core. GPU time varies
   with the scene and GPU clocks; see the [measured A/B](docs/PERFORMANCE.md).
-  The weather feed holds 26 MB between updates.
+  The weather feed holds about 24 MB between updates.
 - **Native everywhere.** Wayland via wlr-layer-shell (Hyprland, Sway, KDE
   Plasma, niri, river, labwc, Wayfire…) and Xorg via an EWMH desktop window on
   every monitor. Multi-monitor desktops share one continuous camera.
