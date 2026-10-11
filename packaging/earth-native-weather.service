@@ -11,9 +11,12 @@ Environment=EARTH_NATIVE_DATA_DIR=%h/.local/share/earth-native
 ExecStart=%h/.local/share/earth-native/venv/bin/python %h/.local/share/earth-native/pipeline/data_pipeline.py watch
 Restart=on-failure
 RestartSec=60
-Nice=15
+# Lowest priority everywhere: it is never in a hurry.
+Nice=19
 CPUSchedulingPolicy=idle
+CPUWeight=idle
 IOSchedulingClass=idle
+IOWeight=1
 
 # Sandbox: it downloads data, never code, and writes only its data dir.
 # (In a user unit these imply PrivateUsers=, which needs unprivileged user
