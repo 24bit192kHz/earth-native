@@ -52,6 +52,10 @@ fn vk_result(error: &(dyn std::error::Error + 'static)) -> Option<vk::Result> {
     None
 }
 
+fn is_device_lost(error: &(dyn std::error::Error + 'static)) -> bool {
+    vk_result(error) == Some(vk::Result::ERROR_DEVICE_LOST)
+}
+
 /// The Vulkan result of a render error the process cannot recover from: a
 /// lost device invalidates every Vulkan object, and a lost surface needs the
 /// window-system side recreated. Retrying would leave a frozen background
@@ -1659,7 +1663,17 @@ struct OutputTarget {
     hdr: Option<HdrTarget>,
     /// Exposure metering of the last completed frame.
     last_meter: Option<post::MeterReading>,
+    /// The failure last logged for this output, so a persistent error is
+    /// reported once per change instead of every frame.
+    failure: Option<String>,
+    /// The last failure was VK_ERROR_SURFACE_LOST_KHR.
+    surface_lost: bool,
+    /// Earliest next swapchain rebuild after a failed one.
+    retry_at: Option<Instant>,
 }
+
+/// Back-off between swapchain rebuild attempts of a failing output.
+const OUTPUT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Per-frame camera state shared by every output.
 #[derive(Clone, Copy)]
@@ -1816,7 +1830,7 @@ impl Renderer {
         let device = self.device.as_ref().ok_or("no Vulkan device")?;
         if self.outputs.is_empty() { return Err("no configured outputs".into()); }
         if self.all_outputs_suspended() { return Err("all outputs are asleep".into()); }
-        if self.outputs.iter().filter(|(id, _)| !self.suspended_outputs.contains(id)).any(|(_, target)| !target.capture_supported
+        if self.outputs.iter().filter(|(id, _)| !self.suspended_outputs.contains(id)).any(|(_, target)| !target.capture_supported || !target.is_live()
             || target.debug_capture.as_ref().is_some_and(|capture| !capture.periodic)) {
             return Err("capture unavailable or already pending".into());
         }
@@ -2227,7 +2241,7 @@ impl Renderer {
         let Some(state) = self.pending_weather.as_ref() else { return Ok(()); };
         let Some(device) = self.device.as_mut() else { return Ok(()); };
         // Descriptor updates cannot race any output's submitted command buffer.
-        for target in self.outputs.values() {
+        for target in self.outputs.values().filter(|target| target.is_live()) {
             if !unsafe { device.device.get_fence_status(target.in_flight)? } { return Ok(()); }
         }
         let Some(textures) = device.day_color_textures.as_mut() else { return Ok(()); };
@@ -2366,17 +2380,23 @@ impl Renderer {
         // Fast path: outputs almost never need recreation, so skip the
         // per-frame heap allocation unless one actually does.
         if self.outputs.values().any(|target| target.needs_recreate) {
+            let now = Instant::now();
             let recreations: Vec<_> = self
                 .outputs
                 .iter()
                 .filter_map(|(output_id, target)| {
-                    target
-                        .needs_recreate
+                    (target.needs_recreate && target.retry_at.map_or(true, |at| now >= at))
                         .then_some((*output_id, target.extent, target.viewport))
                 })
                 .collect();
+            // One output failing to rebuild must not stop the others: log
+            // it, retry it later, carry on. Only a lost device propagates.
             for (output_id, extent, viewport) in recreations {
-                self.recreate_output(output_id, extent, viewport)?;
+                if let Err(error) = self.recreate_output(output_id, extent, viewport) {
+                    let Some(target) = self.outputs.get_mut(&output_id) else { return Err(error) };
+                    target.retry_at = Some(now + OUTPUT_RETRY_INTERVAL);
+                    target.record_failure(output_id, "swapchain rebuild failed", error)?;
+                }
             }
         }
         // Swap the resident planet texture when the body changed: only the
@@ -2426,18 +2446,41 @@ impl Renderer {
             if self.suspended_outputs.contains(id) {
                 continue;
             }
+            // Waiting for a rebuild: keep frames coming so it is retried.
+            if !target.is_live() {
+                needs_redraw = true;
+                continue;
+            }
             if target.format != pipeline.color_format {
                 continue;
             }
             // A skipped frame (starved acquire, fence timeout) is not on
             // screen: keep the caller's frame dirty so it is retried.
-            let presented = target.render(device, pipeline, uniforms, body_selector, &camera)?;
-            needs_redraw |= !presented
-                || target.needs_recreate
-                || target
-                    .debug_capture
-                    .as_ref()
-                    .is_some_and(|capture| capture.pending);
+            match target.render(device, pipeline, uniforms, body_selector, &camera) {
+                Ok(presented) => {
+                    if presented {
+                        target.record_recovery(*id);
+                    }
+                    needs_redraw |= !presented
+                        || target.needs_recreate
+                        || target
+                            .debug_capture
+                            .as_ref()
+                            .is_some_and(|capture| capture.pending);
+                }
+                Err(error) => {
+                    // The frame may have stopped between fence reset and
+                    // submit; a rebuild restores consistent sync objects.
+                    target.record_failure(*id, "render failed", error)?;
+                    needs_redraw = true;
+                }
+            }
+        }
+        // A surface is lost for good; once every output has lost its own,
+        // nothing can render again in this process (see main.rs).
+        let mut awake = self.outputs.iter().filter(|(id, _)| !self.suspended_outputs.contains(id)).peekable();
+        if awake.peek().is_some() && awake.all(|(_, target)| target.surface_lost) {
+            return Err(vk::Result::ERROR_SURFACE_LOST_KHR.into());
         }
         Ok(needs_redraw)
     }
@@ -2941,7 +2984,7 @@ impl Renderer {
             .as_ref()
             .map(|capture| capture.monitor_name.clone());
         let debug_scene_name = self.debug_scene_name.clone();
-        let mut replacement = OutputTarget::create_with_old(
+        let replacement = OutputTarget::create_with_old(
             &self.surface_loader,
             device,
             surface,
@@ -2950,15 +2993,33 @@ impl Renderer {
             debug_output_name.as_deref(),
             &debug_scene_name,
             old_swapchain,
-        )?;
+        )
+        .and_then(|replacement| {
+            if replacement.format == target.format {
+                return Ok(replacement);
+            }
+            unsafe { replacement.destroy(&device.device, device.command_pool, &device.swapchain_loader) };
+            Err("swapchain recreation changed to an incompatible color format".into())
+        });
+        let mut replacement = match replacement {
+            Ok(replacement) => replacement,
+            Err(error) => {
+                // Creating with `old_swapchain` retires it even on failure,
+                // so it can never present again. Release it completely and
+                // retry from a null old swapchain: keeping it alive made
+                // every retry fail with NATIVE_WINDOW_IN_USE.
+                target.extent = extent;
+                target.viewport = viewport;
+                unsafe { target.release_swapchain(&device.device, device.command_pool, &device.swapchain_loader) };
+                return Err(error);
+            }
+        };
         replacement.output_name = target.output_name.clone();
+        replacement.failure = target.failure.take();
         if let (Some(old), Some(new)) = (&target.debug_capture, &mut replacement.debug_capture) {
             new.periodic = old.periodic;
             new.output_name = old.output_name.clone();
             new.resume_scene = old.resume_scene.clone();
-        }
-        if replacement.format != target.format {
-            return Err("swapchain recreation changed to an incompatible color format".into());
         }
         let old_target = std::mem::replace(target, replacement);
         target.query_base =
@@ -5911,61 +5972,23 @@ impl OutputTarget {
                 .swapchain_loader
                 .create_swapchain(&swapchain_info, None)?
         };
-        let images = unsafe { device.swapchain_loader.get_swapchain_images(swapchain)? };
-        let mut views = Vec::with_capacity(images.len());
-        for &image in &images {
-            let subresource_range = vk::ImageSubresourceRange::default()
-                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                .base_mip_level(0)
-                .level_count(1)
-                .base_array_layer(0)
-                .layer_count(1);
-            let view_info = vk::ImageViewCreateInfo::default()
-                .image(image)
-                .view_type(vk::ImageViewType::TYPE_2D)
-                .format(surface_format.format)
-                .subresource_range(subresource_range);
-            views.push(unsafe { device.device.create_image_view(&view_info, None)? });
-        }
-        let command_info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(device.command_pool)
-            .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(images.len() as u32);
-        let command_buffers = unsafe { device.device.allocate_command_buffers(&command_info)? };
-        let semaphore_info = vk::SemaphoreCreateInfo::default();
-        let image_available = unsafe { device.device.create_semaphore(&semaphore_info, None)? };
-        let mut render_finished = Vec::with_capacity(images.len());
-        for _ in &images {
-            render_finished.push(unsafe { device.device.create_semaphore(&semaphore_info, None)? });
-        }
-        let fence_info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
-        let in_flight = unsafe { device.device.create_fence(&fence_info, None)? };
-        let debug_capture = debug_output_name
-            .map(|output_name| {
-                DebugCapture::create(
-                    &device.device,
-                    device.memory_properties,
-                    extent,
-                    surface_format.format,
-                    output_name,
-                    debug_scene_name,
-                )
-            })
-            .transpose()?;
-        Ok(Self {
+        // Handles start null and lists empty (destroying a null handle is a
+        // no-op), so any failure below releases what was created so far,
+        // the new swapchain included.
+        let mut target = Self {
             surface,
             swapchain,
             format: surface_format.format,
             extent,
-            images,
-            views,
-            command_buffers,
-            image_available,
-            render_finished,
-            in_flight,
+            images: Vec::new(),
+            views: Vec::new(),
+            command_buffers: Vec::new(),
+            image_available: vk::Semaphore::null(),
+            render_finished: Vec::new(),
+            in_flight: vk::Fence::null(),
             needs_recreate: false,
             viewport,
-            debug_capture,
+            debug_capture: None,
             output_name: debug_output_name.unwrap_or("output").to_owned(),
             capture_supported,
             query_base: 0,
@@ -5978,7 +6001,115 @@ impl OutputTarget {
             slow_waits: SlowWaitTracker::default(),
             hdr: None,
             last_meter: None,
-        })
+            failure: None,
+            surface_lost: false,
+            retry_at: None,
+        };
+        let built = (|| -> RendererResult<()> {
+            unsafe {
+                target.images = device.swapchain_loader.get_swapchain_images(swapchain)?;
+                for &image in &target.images {
+                    let subresource_range = vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .base_mip_level(0)
+                        .level_count(1)
+                        .base_array_layer(0)
+                        .layer_count(1);
+                    let view_info = vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(surface_format.format)
+                        .subresource_range(subresource_range);
+                    target.views.push(device.device.create_image_view(&view_info, None)?);
+                }
+                let command_info = vk::CommandBufferAllocateInfo::default()
+                    .command_pool(device.command_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(target.images.len() as u32);
+                target.command_buffers = device.device.allocate_command_buffers(&command_info)?;
+                let semaphore_info = vk::SemaphoreCreateInfo::default();
+                target.image_available = device.device.create_semaphore(&semaphore_info, None)?;
+                for _ in 0..target.images.len() {
+                    target.render_finished.push(device.device.create_semaphore(&semaphore_info, None)?);
+                }
+                let fence_info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
+                target.in_flight = device.device.create_fence(&fence_info, None)?;
+                target.debug_capture = debug_output_name
+                    .map(|output_name| {
+                        DebugCapture::create(
+                            &device.device,
+                            device.memory_properties,
+                            extent,
+                            surface_format.format,
+                            output_name,
+                            debug_scene_name,
+                        )
+                    })
+                    .transpose()?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = built {
+            unsafe { target.destroy_swapchain_resources(&device.device, device.command_pool, &device.swapchain_loader) };
+            return Err(error);
+        }
+        Ok(target)
+    }
+
+    /// Whether the output has a swapchain; false after a failed rebuild
+    /// released it, until a later rebuild succeeds.
+    fn is_live(&self) -> bool {
+        self.swapchain != vk::SwapchainKHR::null()
+    }
+
+    /// Contain one output's failure: log it once per distinct error and
+    /// schedule a rebuild. Only a lost device is handed back to the caller,
+    /// since no other output can render either.
+    fn record_failure(&mut self, output_id: u32, stage: &str, error: Box<dyn std::error::Error>) -> RendererResult<()> {
+        if is_device_lost(error.as_ref()) {
+            return Err(error);
+        }
+        let message = format!("{stage}: {error}");
+        if self.failure.as_deref() != Some(message.as_str()) {
+            eprintln!("earth-native: output {output_id} ({}) {message}; will retry", self.output_name);
+            self.failure = Some(message);
+        }
+        self.surface_lost = vk_result(error.as_ref()) == Some(vk::Result::ERROR_SURFACE_LOST_KHR);
+        self.needs_recreate = true;
+        Ok(())
+    }
+
+    fn record_recovery(&mut self, output_id: u32) {
+        self.surface_lost = false;
+        self.retry_at = None;
+        if let Some(failure) = self.failure.take() {
+            eprintln!("earth-native: output {output_id} ({}) recovered after: {failure}", self.output_name);
+        }
+    }
+
+    /// Destroy the swapchain and everything tied to it, keeping the surface
+    /// and the debug-capture request; the output then waits, not live, for
+    /// a rebuild from a null old swapchain. The device must be idle.
+    unsafe fn release_swapchain(
+        &mut self,
+        device: &Device,
+        command_pool: vk::CommandPool,
+        swapchain_loader: &ash::khr::swapchain::Device,
+    ) {
+        let debug_capture = self.debug_capture.take();
+        self.destroy_swapchain_resources(device, command_pool, swapchain_loader);
+        self.debug_capture = debug_capture;
+        self.swapchain = vk::SwapchainKHR::null();
+        self.images.clear();
+        self.views.clear();
+        self.command_buffers.clear();
+        self.image_available = vk::Semaphore::null();
+        self.render_finished.clear();
+        self.in_flight = vk::Fence::null();
+        self.hdr = None;
+        self.last_meter = None;
+        self.query_pending = false;
+        self.needs_recreate = true;
     }
 
     fn render(
@@ -6593,7 +6724,9 @@ impl OutputTarget {
         for semaphore in &self.render_finished {
             device.destroy_semaphore(*semaphore, None);
         }
-        device.free_command_buffers(command_pool, &self.command_buffers);
+        if !self.command_buffers.is_empty() {
+            device.free_command_buffers(command_pool, &self.command_buffers);
+        }
         for view in &self.views {
             device.destroy_image_view(*view, None);
         }
@@ -7114,6 +7247,58 @@ mod tests {
         tracker.record(0.2);
         tracker.record(400.0);
         assert!(!tracker.take_self_heal());
+    }
+
+    /// An output with no Vulkan objects (all handles null), as after a
+    /// failed rebuild released them.
+    fn released_output() -> OutputTarget {
+        OutputTarget {
+            surface: vk::SurfaceKHR::null(),
+            swapchain: vk::SwapchainKHR::null(),
+            format: vk::Format::B8G8R8A8_SRGB,
+            extent: vk::Extent2D { width: 64, height: 64 },
+            images: Vec::new(),
+            views: Vec::new(),
+            command_buffers: Vec::new(),
+            image_available: vk::Semaphore::null(),
+            render_finished: Vec::new(),
+            in_flight: vk::Fence::null(),
+            needs_recreate: false,
+            viewport: LogicalRect::default(),
+            debug_capture: None,
+            output_name: "test".to_owned(),
+            capture_supported: false,
+            query_base: 0,
+            last_gpu_ticks: [0; 4],
+            query_clock: 0,
+            query_pending: false,
+            slow_waits: SlowWaitTracker::default(),
+            hdr: None,
+            last_meter: None,
+            failure: None,
+            surface_lost: false,
+            retry_at: None,
+        }
+    }
+
+    #[test]
+    fn output_failures_are_contained_except_a_lost_device() {
+        let mut target = released_output();
+        assert!(!target.is_live());
+        target.record_failure(1, "render failed", vk::Result::ERROR_OUT_OF_HOST_MEMORY.into()).unwrap();
+        assert!(target.needs_recreate);
+        assert!(!target.surface_lost);
+        let logged = target.failure.clone().unwrap();
+        // The same failure again is not a state change: nothing new to log.
+        target.record_failure(1, "render failed", vk::Result::ERROR_OUT_OF_HOST_MEMORY.into()).unwrap();
+        assert_eq!(target.failure.as_deref(), Some(logged.as_str()));
+        target.record_failure(1, "swapchain rebuild failed", vk::Result::ERROR_SURFACE_LOST_KHR.into()).unwrap();
+        assert!(target.surface_lost);
+        let lost = target.record_failure(1, "render failed", vk::Result::ERROR_DEVICE_LOST.into());
+        assert_eq!(lost.err().and_then(|error| vk_result(error.as_ref())), Some(vk::Result::ERROR_DEVICE_LOST));
+        target.retry_at = Some(Instant::now());
+        target.record_recovery(1);
+        assert!(target.failure.is_none() && !target.surface_lost && target.retry_at.is_none());
     }
 
     #[test]
