@@ -1682,7 +1682,16 @@ impl Dispatch<WlRegistry, ()> for NativeApp {
                     layer.layer_surface.destroy();
                     layer.surface.destroy();
                 }
-                state.outputs.remove(&name);
+                if let Some(output) = state.outputs.remove(&name) {
+                    if let Some(xdg_output) = output.xdg_output {
+                        xdg_output.destroy();
+                    }
+                    // wl_output.release exists from version 3; older
+                    // compositors keep the proxy until disconnect.
+                    if let Some(wl_output) = output.output.filter(|wl_output| wl_output.version() >= 3) {
+                        wl_output.release();
+                    }
+                }
                 if state.controlled_output == Some(name) {
                     state.release_control();
                 }
