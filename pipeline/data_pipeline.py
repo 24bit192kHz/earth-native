@@ -12,6 +12,7 @@ which the renderer discovers on its own.
 import argparse
 from datetime import datetime, timedelta, timezone
 import hashlib
+from http.client import HTTPException
 import io
 import json
 import math
@@ -29,15 +30,25 @@ from urllib.request import Request, urlopen
 import warnings
 
 
+# A stuck update (a server that keeps a connection open without sending)
+# must not stop the feed: the child is killed and the next one tried.
+UPDATE_TIMEOUT = 900
+
+
 def _watch_in_children():
     """`watch`: run each update in a fresh child process, before numpy and
     the GRIB/HDF5 readers are imported here, so the ~250 MB an update needs
     goes back to the system for the 30 minutes in between (the resident
     loop kept it all)."""
     while True:
-        result = subprocess.run([sys.executable, os.path.abspath(__file__), "weather"])
-        if result.returncode != 0:
-            print(f"Weather update failed (exit {result.returncode}); retaining last good data",
+        try:
+            result = subprocess.run([sys.executable, os.path.abspath(__file__), "weather"],
+                                    timeout=UPDATE_TIMEOUT)
+            if result.returncode != 0:
+                print(f"Weather update failed (exit {result.returncode}); retaining last good data",
+                      file=sys.stderr, flush=True)
+        except subprocess.TimeoutExpired:
+            print(f"Weather update exceeded {UPDATE_TIMEOUT} s and was stopped; retaining last good data",
                   file=sys.stderr, flush=True)
         time.sleep(1800)
 
@@ -94,16 +105,36 @@ def atomic_json(path, value):
     atomic_bytes(path, (json.dumps(value, indent=2) + "\n").encode())
 
 
-def download(url, limit=100_000_000, byte_range=None):
+def _read_until(response, limit, deadline):
+    """Read the body in single-receive chunks, so a server that trickles a
+    byte per socket timeout cannot hold a download past its deadline (the
+    socket timeout bounds each receive, not the whole transfer). Raises
+    TimeoutError, an OSError, so callers fall back as for any network error."""
+    read = getattr(response, "read1", response.read)
+    while True:
+        chunk = read(1 << 20 if limit is None else min(1 << 20, limit + 1))
+        if not chunk:
+            return
+        if time.monotonic() > deadline:
+            raise TimeoutError("download exceeded its deadline")
+        yield chunk
+        if limit is not None:
+            limit -= len(chunk)
+            if limit < 0:
+                return
+
+
+def download(url, limit=100_000_000, byte_range=None, deadline_seconds=300):
     headers = {"User-Agent": "earth-native-nasa-data/1.0"}
     if byte_range:
         headers["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
+    deadline = time.monotonic() + deadline_seconds
     with urlopen(Request(url, headers=headers), timeout=25) as response:
         if byte_range and (response.status != 206 or response.headers.get("Content-Range", "").split("/")[0] != f"bytes {byte_range[0]}-{byte_range[1]}"):
             raise ValueError("server did not honor the exact GRIB byte range")
         if int(response.headers.get("Content-Length", "0")) > limit:
             raise ValueError("download exceeds size limit")
-        content = response.read(limit + 1)
+        content = b"".join(_read_until(response, limit, deadline))
     if len(content) > limit:
         raise ValueError("download exceeds size limit")
     if byte_range and len(content) != byte_range[1] - byte_range[0] + 1:
@@ -120,21 +151,25 @@ def file_sha256(path):
     return digest.hexdigest(), size
 
 
-def download_to_file(url, path, limit=2_000_000_000):
+def download_to_file(url, path, limit=2_000_000_000, deadline_seconds=3 * 3600):
     """Stream a large source to disk atomically (no in-memory copy)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(".incoming-" + path.name)
     request = Request(url, headers={"User-Agent": "earth-native-nasa-data/1.0"})
-    with urlopen(request, timeout=60) as response, open(temporary, "wb") as stream:
-        total = 0
-        while chunk := response.read(1 << 22):
-            total += len(chunk)
-            if total > limit:
-                raise ValueError("download exceeds size limit")
-            stream.write(chunk)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, path)
+    deadline = time.monotonic() + deadline_seconds
+    try:
+        with urlopen(request, timeout=60) as response, open(temporary, "wb") as stream:
+            total = 0
+            for chunk in _read_until(response, None, deadline):
+                total += len(chunk)
+                if total > limit:
+                    raise ValueError("download exceeds size limit")
+                stream.write(chunk)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def star_panorama(directory, exr_path):
@@ -185,7 +220,7 @@ def fetch():
                                  "downloaded_utc": datetime.now(timezone.utc).isoformat(), "bytes": size})
             print(f"{name}: downloaded {size / 1e6:.1f} MB", flush=True)
             continue
-        content = download(url)
+        content = download(url, deadline_seconds=3600)
         with Image.open(io.BytesIO(content)) as source:
             source.verify()
         atomic_bytes(path, content)
@@ -438,7 +473,10 @@ def aurora_field():
     grid[(90 - lat).astype(int), lon.astype(int)] = probability / 100
     grid = np.roll(grid, 180, axis=1)
     field = np.asarray(Image.fromarray(grid).resize((1440, 720), Image.Resampling.BILINEAR))
-    forecast = int(datetime.fromisoformat(product["Forecast Time"].replace("Z", "+00:00")).timestamp())
+    forecast = datetime.fromisoformat(product["Forecast Time"].replace("Z", "+00:00"))
+    if forecast.tzinfo is None:
+        forecast = forecast.replace(tzinfo=timezone.utc)   # SWPC times are UTC
+    forecast = int(forecast.timestamp())
     return np.round(field * 255).astype(np.uint8), forecast
 
 
@@ -520,7 +558,7 @@ def aerosol_field(now):
                 raise ValueError("GEFS-Aerosols cycle is missing an optical depth")
             fields = {name: decode_grib(download(base, limit=10_000_000, byte_range=span), candidate)
                       for name, span in found.items()}
-        except (HTTPError, OSError, ValueError) as error:
+        except (HTTPError, HTTPException, OSError, ValueError) as error:
             last_error = error
             continue
         aod = np.clip(fields["aod550"], 0.0, 4.0)
@@ -568,7 +606,7 @@ def sea_ice_field(now):
             try:
                 payload = download(url, limit=30_000_000)
                 break
-            except (HTTPError, OSError):
+            except (HTTPError, HTTPException, OSError):
                 continue
         else:
             raise ValueError(f"no recent OSI SAF {hemisphere} sea ice")
@@ -807,10 +845,15 @@ def live_clouds(now, gfs_cloud, gfs_low, aerosol=None, sea_ice=None):
     ir_night = np.fmin(ir_night + 0.6 * hours, np.where(is_day, np.nan, ir))
     state.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=state.parent, prefix=".incoming-", suffix=".npz", delete=False) as stream:
-        np.savez_compressed(stream, vis=vis_clear.astype(np.float16), ir_day=ir_day.astype(np.float16),
-                            ir_night=ir_night.astype(np.float16), time=now.timestamp())
         temporary = Path(stream.name)
-    os.replace(temporary, state)
+        try:
+            np.savez_compressed(stream, vis=vis_clear.astype(np.float16), ir_day=ir_day.astype(np.float16),
+                                ir_night=ir_night.astype(np.float16), time=now.timestamp())
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(temporary, state)
+        finally:
+            temporary.unlink(missing_ok=True)
     # Until a composite exists, fall back to fixed surface guesses.
     vis_surface = np.where(np.isfinite(vis_clear), np.minimum(vis_clear, 0.45), 0.12)
     lat = 90.0 - (np.arange(CLOUD_SIZE[1]) + 0.5) * 180.0 / CLOUD_SIZE[1]
@@ -970,7 +1013,7 @@ def weather():
                 atomic_bytes(DATA / "weather" / "gfs-low-cloud.npy", _npy(low_cloud.astype(np.float16)))
             try:
                 aurora, aurora_utc = aurora_field()
-            except (OSError, ValueError, KeyError) as error:
+            except (HTTPException, OSError, ValueError, KeyError) as error:
                 print(f"OVATION unavailable, aurora disabled: {error}", file=sys.stderr, flush=True)
                 aurora, aurora_utc = np.zeros((720, 1440), dtype=np.uint8), 0
             generation = DATA / "weather" / f"{candidate:%Y%m%dT%H}-{int(now.timestamp())}"
@@ -984,12 +1027,12 @@ def weather():
                 try:
                     aod, angstrom, aerosol_utc = aerosol_field(now)
                     aerosol = (aod, angstrom)
-                except (HTTPError, OSError, ValueError, KeyError) as error:
+                except (HTTPError, HTTPException, OSError, ValueError, KeyError) as error:
                     print(f"GEFS-Aerosols unavailable, climatological haze stays: {error}", file=sys.stderr, flush=True)
                     aerosol, aerosol_utc = None, 0
                 try:
                     sea_ice, sea_ice_utc = sea_ice_field(now)
-                except (HTTPError, OSError, ValueError, KeyError) as error:
+                except (HTTPError, HTTPException, OSError, ValueError, KeyError) as error:
                     print(f"OSI SAF sea ice unavailable, oceans stay open: {error}", file=sys.stderr, flush=True)
                     sea_ice, sea_ice_utc = None, 0
                 clouds, clouds_utc, convection = live_clouds(now, packed[:, :, 0] / 255.0, low_cloud, aerosol, sea_ice)
@@ -1003,7 +1046,7 @@ def weather():
                                                    "g": "sea-ice concentration" if sea_ice is not None else "cloud-top coldness",
                                                    "b": "(Angstrom exponent 440-645 nm + 0.5) / 3" if aerosol else "observed fraction",
                                                    "a": "sqrt(aerosol optical depth 550 nm / 4)" if aerosol else "1"}}
-            except (HTTPError, OSError, ValueError, KeyError, ImportError) as error:
+            except (HTTPError, HTTPException, OSError, ValueError, KeyError, ImportError) as error:
                 fallback = "retaining last valid observation" if clouds_meta else "static clouds stay"
                 print(f"GMGSI clouds unavailable, {fallback}: {error}", file=sys.stderr, flush=True)
             asset = preview(generation, "fields", steer_storms(packed, convection), alpha=aurora)
@@ -1041,7 +1084,7 @@ def weather():
                     obsolete.rmdir()
             print(f"Weather ready: NOAA GFS {candidate.isoformat()}", flush=True)
             return metadata
-        except (HTTPError, OSError, ValueError) as error:
+        except (HTTPError, HTTPException, OSError, ValueError) as error:
             last_error = error
             print(f"GFS {candidate:%Y-%m-%d %H}: {error}", file=sys.stderr, flush=True)
     raise RuntimeError(f"No complete recent GFS cycle; retaining last good data: {last_error}")

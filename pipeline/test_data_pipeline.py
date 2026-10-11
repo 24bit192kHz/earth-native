@@ -1,8 +1,11 @@
+from http.client import IncompleteRead
 import importlib.util
 import io
+import os
 import json
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -56,6 +59,13 @@ class DataPipelineTests(unittest.TestCase):
         # The newest cycle is not published yet, so the update falls back to
         # an older one: its generation name sorts before the newer cycle's
         # generations but is the one current.json now points at.
+        self._fallback_update(OSError("cycle not published yet"))
+
+    def test_truncated_response_falls_back_to_an_older_cycle(self):
+        # http.client.IncompleteRead is not an OSError.
+        self._fallback_update(IncompleteRead(b"partial", 100))
+
+    def _fallback_update(self, failure):
         from datetime import datetime, timezone
         now = datetime(2026, 10, 5, 12, 30, tzinfo=timezone.utc)
         fallback = datetime(2026, 10, 5, 6, tzinfo=timezone.utc)
@@ -67,7 +77,7 @@ class DataPipelineTests(unittest.TestCase):
 
         def download(url, **_):
             if "/12/atmos/" in url:
-                raise OSError("cycle not published yet")
+                raise failure
             return index.encode()
         with tempfile.TemporaryDirectory() as directory, patch.object(pipeline, "DATA", Path(directory)), \
                 patch.object(pipeline, "datetime") as clock, \
@@ -287,6 +297,83 @@ class DataPipelineTests(unittest.TestCase):
             self.assertAlmostEqual(decoded[0, 720], 0.5)
         finally:
             eccodes.codes_release(handle)
+
+    def test_download_has_an_overall_deadline(self):
+        # A server trickling data defeats the per-receive socket timeout.
+        class Trickle(io.BytesIO):
+            status, headers = 200, {}
+            def read1(self, size=-1):
+                clock[0] += 20
+                return super().read1(1)
+        clock = [0.0]
+        with patch("data_pipeline.urlopen", side_effect=lambda *_, **__: Trickle(b"x" * 100)), \
+                patch("data_pipeline.time.monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaises(TimeoutError):
+                pipeline.download("https://test.invalid/", deadline_seconds=300)
+            clock[0] = 0.0
+            self.assertEqual(pipeline.download("https://test.invalid/", deadline_seconds=10_000), b"x" * 100)
+
+    def test_download_still_enforces_its_size_limit(self):
+        response = io.BytesIO(b"x" * 3_000_000)
+        response.status, response.headers = 200, {}
+        with patch("data_pipeline.urlopen", return_value=response):
+            with self.assertRaisesRegex(ValueError, "size limit"):
+                pipeline.download("https://test.invalid/", limit=2_500_000)
+
+    def test_failed_large_download_leaves_no_partial_file(self):
+        class Broken(io.BytesIO):
+            def read(self, size=-1):
+                if self.tell():
+                    raise IncompleteRead(b"", 10)
+                return super().read(4)
+            read1 = read
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "stars"
+            with patch("data_pipeline.urlopen", return_value=Broken(b"abcdefgh")):
+                with self.assertRaises(IncompleteRead):
+                    pipeline.download_to_file("https://test.invalid/", path)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_failed_clear_sky_state_write_leaves_no_partial_file(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 10, 5, 12, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as directory, patch.object(pipeline, "DATA", Path(directory)), \
+                patch.object(pipeline, "CLOUD_SIZE", (8, 4)), \
+                patch.object(pipeline, "gmgsi_latest", return_value=("https://test.invalid/", now)), \
+                patch.object(pipeline, "download", return_value=b""), \
+                patch.object(pipeline, "gmgsi_equirect", return_value=np.full((4, 8), 100.0)), \
+                patch.object(pipeline, "solar_cosine", return_value=np.full((4, 8), 0.5)), \
+                patch("data_pipeline.np.savez_compressed", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                pipeline.live_clouds(now, np.zeros((2, 4)), np.zeros((2, 4)))
+            self.assertEqual(list((Path(directory) / "weather").iterdir()), [])
+
+    def test_watch_survives_a_hung_update(self):
+        class Stop(Exception):
+            pass
+        hung = pipeline.subprocess.TimeoutExpired(["weather"], pipeline.UPDATE_TIMEOUT)
+        with patch("data_pipeline.subprocess.run", side_effect=hung) as run, \
+                patch("data_pipeline.time.sleep", side_effect=Stop):
+            with self.assertRaises(Stop):
+                pipeline._watch_in_children()
+        self.assertEqual(run.call_args.kwargs["timeout"], pipeline.UPDATE_TIMEOUT)
+
+    def test_naive_ovation_forecast_time_is_utc(self):
+        coordinates = [[lon, lat, 0] for lon in range(360) for lat in range(-90, 91)]
+        payload = {"coordinates": coordinates, "Forecast Time": "2026-09-05T12:00:00"}
+        zone = os.environ.get("TZ")
+        os.environ["TZ"] = "Asia/Tokyo"
+        time.tzset()
+        try:
+            with patch("data_pipeline.download", return_value=json.dumps(payload).encode()):
+                _, forecast = pipeline.aurora_field()
+        finally:
+            if zone is None:
+                os.environ.pop("TZ")
+            else:
+                os.environ["TZ"] = zone
+            time.tzset()
+        self.assertEqual(forecast, 1788609600)   # 2026-09-05 12:00 UTC
 
     def test_aurora_rejects_invalid_probability(self):
         payload = {"coordinates": [[0, 0, 101]] * 64000, "Forecast Time": "2026-09-05T12:00:00Z"}
