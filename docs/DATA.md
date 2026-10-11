@@ -4,8 +4,11 @@ The renderer reads a texture pack from its data directory (first match):
 `$EARTH_NATIVE_DATA_DIR`, `$XDG_DATA_HOME/earth-native`,
 `~/.local/share/earth-native`, `<prefix>/share/earth-native`,
 `/usr/local/share/earth-native`, `/usr/share/earth-native`.
-`active.json` names the texture set inside it; `weather/current.json` is the
-live weather manifest written by the feed.
+`active.json` names the texture set inside it. The live weather manifest,
+`weather/current.json`, is always read from the user data directory the feed
+writes (`$EARTH_NATIVE_DATA_DIR`, else `$XDG_DATA_HOME/earth-native`, else
+`~/.local/share/earth-native`), also when the textures come from a system
+prefix; `$EARTH_NATIVE_WEATHER_MANIFEST` overrides it.
 
 ## Contents (8K build, ≈ 250 MB on disk)
 

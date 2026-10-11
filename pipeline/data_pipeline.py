@@ -1091,7 +1091,8 @@ def weather():
 
 
 def notify_renderer():
-    path = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "earth-native.sock"
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/earth-native-{os.getuid()}"
+    path = Path(runtime) / "earth-native.sock"
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
         stream.settimeout(10)
         stream.connect(str(path))
