@@ -300,7 +300,7 @@ fn serve(debug_screenshots: bool) -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = ipc::bind_listener()?;
     loop_handle.insert_source(
-        Generic::new(listener, Interest::READ, Mode::Level),
+        Generic::new(listener, Interest::READ, Mode::Edge),
         |_, listener, app| {
             loop {
                 match listener.accept() {
@@ -312,7 +312,18 @@ fn serve(debug_screenshots: bool) -> Result<(), Box<dyn std::error::Error>> {
                         ipc::reply(stream, &response);
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(error) => return Err(error),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    // Returning an error would end the daemon. A client that
+                    // hung up first only loses its own connection; on resource
+                    // limits (EMFILE...) stop here: edge triggering retries
+                    // with the next client instead of spinning on the backlog.
+                    Err(error) => {
+                        eprintln!("earth-native: IPC accept failed: {error}");
+                        if matches!(error.raw_os_error(), Some(libc::ECONNABORTED | libc::EPROTO)) {
+                            continue;
+                        }
+                        break;
+                    }
                 }
             }
             Ok(PostAction::Continue)
