@@ -1924,12 +1924,15 @@ impl Dispatch<WlPointer, ()> for NativeApp {
                     state.mark_interactive();
                 }
             }
-            wl_pointer::Event::AxisDiscrete { axis, discrete }
+            // control_zoom changes state, so it stays out of a match guard.
+            #[allow(clippy::collapsible_match)]
+            wl_pointer::Event::AxisDiscrete { axis, discrete } => {
                 if state.pointer.output_id == state.controlled_output
                     && matches!(axis, WEnum::Value(wl_pointer::Axis::VerticalScroll))
-                    && state.control_zoom(-(discrete as f32)) =>
-            {
-                state.mark_interactive();
+                    && state.control_zoom(-(discrete as f32))
+                {
+                    state.mark_interactive();
+                }
             }
             _ => {}
         }
