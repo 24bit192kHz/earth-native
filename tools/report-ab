@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Build a compact, offline HTML review from archived native A/B runs.
-Usage: tools/report-ab ARTIFACT_ROOT OUTPUT.html
+Usage: tools/report-ab [--archive-label LABEL] ARTIFACT_ROOT OUTPUT.html
 Requires Pillow. The HTML embeds preview images, not the full raw captures.
 """
 import argparse
 import base64
+import html as markup
 import io
 import json
 from pathlib import Path
@@ -106,7 +107,7 @@ TEMPLATE = r'''<!doctype html>
 <p><strong>Image limits:</strong> compared native Vulkan readbacks, including crops. Landscape mean 16×16-block differences were 0.002–0.076 / 255 (NASA) and 0.005–0.079 / 255 (NOAA), comparable to a cache-only grain control. This supports preserved appearance, not improved physical realism. Embedded previews are resized; original captures remain archived.</p>
 <p><strong>Setup:</strong> RTX 3080 Ti; Hyprland; 3440×1440 + rotated 2560×1080; high-resolution Earth maps; release builds; 6 s settling + 8 s sampling per fixed scene. NOAA mosaic: 2026-10-05 11:05 UTC. The first weather snapshot lacked live clouds; it is explicitly labelled NASA fallback.</p>
 <p><strong>Evidence:</strong> retained sleep handling was measured after the change; its before behavior is based on source inspection. Cloud-failure before behavior was observed in the manifest; after behavior was validated by regression tests, not matched failure screenshots. The smaller caches were tested on this desktop; larger layouts can raise the budget overrides.</p>
-<p><strong>Rebuild report:</strong> <code>python tools/report-ab ARTIFACT_ROOT docs/AB-REPORT.html</code>. Raw reports, frame metadata and captures: <code>/home/btw/test/earth-native-ab/2026-10-05/</code>.</p>
+<p><strong>Rebuild report:</strong> <code>python tools/report-ab ARTIFACT_ROOT docs/AB-REPORT.html</code>. Raw reports, frame metadata and captures: <code>__ARCHIVE__</code> (a local archive, not distributed with the repo).</p>
 </div></details>
 <footer>Offline, self-contained HTML · no external fonts, scripts or image requests · baseline 2c5576a / renderer 58630ca · final preference: one brief before/after HTML for future changes.</footer>
 </main><script id="data" type="application/json">__DATA__</script><script>
@@ -130,13 +131,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("artifacts", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--archive-label", help="where the raw artifacts live, as printed in the report "
+                        "(default: the artifact root's own directory name, never an absolute path)")
     args = parser.parse_args()
+    archive = args.archive_label or args.artifacts.resolve().name + "/"
     data = build(args.artifacts.resolve())
     rows = []
     for s in data["comparisons"][0]["scenes"]:
         before, after = s["earth"]
         rows.append(f'<tr><td>{s["name"].capitalize()}</td><td>{before:.2f} → {after:.2f}</td><td>{(before-after)/before*100:.1f}%</td></tr>')
-    html = TEMPLATE.replace("__TIMINGS__", "".join(rows)).replace("__DATA__", json.dumps(data, separators=(",", ":")).replace("<", "\\u003c"))
+    html = TEMPLATE.replace("__TIMINGS__", "".join(rows)).replace("__ARCHIVE__", markup.escape(archive)).replace("__DATA__", json.dumps(data, separators=(",", ":")).replace("<", "\\u003c"))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(html)
     print(f"{args.output}: {len(data['comparisons'])} comparisons, {len(data['images'])} embedded previews, {args.output.stat().st_size / 1024**2:.2f} MiB")
