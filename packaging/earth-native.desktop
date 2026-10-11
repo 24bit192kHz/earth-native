@@ -7,4 +7,7 @@ Icon=preferences-desktop-wallpaper
 Terminal=false
 NoDisplay=true
 X-GNOME-Autostart-enabled=true
+# A fallback for sessions without systemd: where systemd starts the session,
+# earth-native.service does this, and both racing could start two renderers.
+X-systemd-skip=true
 X-KDE-autostart-phase=2

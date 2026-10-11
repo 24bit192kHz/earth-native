@@ -115,7 +115,10 @@ Hyprland or Sway without a systemd session target: add
 ### Arch Linux
 
 `packaging/PKGBUILD` builds from source and installs the release texture pack
-system-wide: `makepkg -si` in that directory.
+system-wide: `makepkg -si` in that directory. Nothing starts for any user
+until they opt in: `systemctl --user enable --now earth-native.service`, plus
+`earth-native-weather.service` for the live feed (its Python modules are
+optional dependencies; weather data goes to `~/.local/share/earth-native`).
 
 ### From source
 

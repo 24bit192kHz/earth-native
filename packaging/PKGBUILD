@@ -7,22 +7,40 @@ arch=('x86_64')
 url="https://github.com/24bit192kHz/earth-native"
 license=('MIT')
 depends=('vulkan-icd-loader' 'wayland' 'glibc' 'gcc-libs')
+# The live weather feed (earth-native-weather.service) needs all of numpy,
+# pillow, h5py and eccodes; openexr only for rebuilding the star map
+# (data_pipeline.py build). python-eccodes and python-openexr are in the AUR.
 optdepends=('libxcb: Xorg backend'
-            'python: live NOAA weather and aurora feed')
+            'python: live NOAA weather and aurora feed'
+            'python-numpy: live weather feed'
+            'python-pillow: live weather feed'
+            'python-h5py: live weather feed (sea ice)'
+            'python-eccodes: live weather feed (GRIB decoding; AUR)'
+            'python-openexr: rebuilding the texture pack (AUR)')
 makedepends=('cargo' 'shaderc')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz"
         "earth-native-data-$pkgver.tar.zst::$url/releases/download/v$pkgver/earth-native-data-$pkgver.tar.zst")
 noextract=("earth-native-data-$pkgver.tar.zst")
+# Both sources are downloaded release assets; fill in their sums (updpkgsums)
+# when bumping pkgver. They are not pinned here.
 sha256sums=('SKIP' 'SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
 
 build() {
   cd "$pkgname-$pkgver"
-  cargo build --release --locked
+  export RUSTUP_TOOLCHAIN=stable
+  cargo build --frozen --release
 }
 
 check() {
   cd "$pkgname-$pkgver"
-  cargo test --release --locked
+  export RUSTUP_TOOLCHAIN=stable
+  cargo test --frozen --release
 }
 
 package() {
@@ -34,7 +52,19 @@ package() {
   sed 's|%h/.local/bin/earth-native|/usr/bin/earth-native|' packaging/earth-native.service \
     > earth-native.service
   install -Dm644 earth-native.service "$pkgdir/usr/lib/systemd/user/earth-native.service"
-  install -Dm644 packaging/earth-native.desktop "$pkgdir/etc/xdg/autostart/earth-native.desktop"
+  # The feed runs the packaged pipeline with the system python; it writes to
+  # each user's ~/.local/share/earth-native/weather, where the renderer
+  # looks for the weather manifest.
+  sed -e 's|%h/.local/share/earth-native/venv/bin/python|/usr/bin/python|' \
+      -e 's|%h/.local/share/earth-native/pipeline/|/usr/share/earth-native/pipeline/|' \
+      -e '/^# install.sh rewrites/d' \
+      packaging/earth-native-weather.service > earth-native-weather.service
+  install -Dm644 earth-native-weather.service "$pkgdir/usr/lib/systemd/user/earth-native-weather.service"
+  # Not in /etc/xdg/autostart: that would start it for every user of the
+  # system. Opt in per user with
+  #   systemctl --user enable --now earth-native.service [earth-native-weather.service]
+  # or, without a systemd session, by copying this to ~/.config/autostart.
+  install -Dm644 packaging/earth-native.desktop "$pkgdir/usr/share/earth-native/earth-native.desktop"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 CREDITS.md "$pkgdir/usr/share/licenses/$pkgname/CREDITS.md"
 }

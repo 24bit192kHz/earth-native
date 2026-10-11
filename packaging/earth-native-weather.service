@@ -8,6 +8,9 @@ After=network-online.target
 Type=simple
 # install.sh rewrites these paths when XDG_DATA_HOME is not ~/.local/share.
 Environment=EARTH_NATIVE_DATA_DIR=%h/.local/share/earth-native
+# ReadWritePaths= below must exist before the sandbox is set up ("+": run
+# outside it); a fresh system-wide install has not created it yet.
+ExecStartPre=+/usr/bin/mkdir -p %h/.local/share/earth-native
 ExecStart=%h/.local/share/earth-native/venv/bin/python %h/.local/share/earth-native/pipeline/data_pipeline.py watch
 Restart=on-failure
 RestartSec=60
