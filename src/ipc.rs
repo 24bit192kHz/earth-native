@@ -2,7 +2,7 @@ use std::{
     env,
     ffi::OsString,
     fs,
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     os::unix::{
         fs::{DirBuilderExt, MetadataExt},
         net::{UnixListener, UnixStream},
@@ -254,16 +254,52 @@ fn request_raw(message: &str) -> io::Result<String> {
     Ok(response.trim_end().to_owned())
 }
 
+/// Requests are one short line (<64 B); anything longer is not a client.
+const MAX_REQUEST_BYTES: usize = 4096;
+/// Requests are served on the event loop, so a client that trickles bytes
+/// must not hold it for longer than this in total.
+const REQUEST_DEADLINE: Duration = Duration::from_millis(250);
+
 pub fn read_request(stream: &UnixStream) -> io::Result<Request> {
-    stream.set_read_timeout(Some(Duration::from_millis(100)))?;
-    let mut line = String::new();
-    // Requests are one short line (<64 B); the default 8 KiB BufReader buffer
-    // is pure per-connection malloc churn.
-    BufReader::with_capacity(256, stream).read_line(&mut line)?;
+    let line = read_line_bounded(stream, MAX_REQUEST_BYTES, REQUEST_DEADLINE)?;
     Request::parse(&line).map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))
 }
 
+/// One line (up to `limit` bytes, newline excluded) or EOF, within `budget`.
+fn read_line_bounded(mut stream: &UnixStream, limit: usize, budget: Duration) -> io::Result<String> {
+    let deadline = Instant::now() + budget;
+    let mut line = Vec::with_capacity(64);
+    let mut buffer = [0_u8; 256];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "request timed out"));
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        let count = match stream.read(&mut buffer) {
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let chunk = &buffer[..count];
+        let end = chunk.iter().position(|&byte| byte == b'\n');
+        line.extend_from_slice(&chunk[..end.unwrap_or(count)]);
+        if line.len() > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("request exceeds {limit} bytes"),
+            ));
+        }
+        if count == 0 || end.is_some() {
+            break;
+        }
+    }
+    String::from_utf8(line).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "request is not UTF-8"))
+}
+
 pub fn reply(mut stream: UnixStream, response: &str) {
+    // Likewise a client that never reads cannot block the event loop.
+    let _ = stream.set_write_timeout(Some(REQUEST_DEADLINE));
     let _ = writeln!(stream, "{response}");
 }
 
@@ -397,6 +433,48 @@ mod tests {
         assert!(Request::parse("celestial moon 1 2 extra").is_err());
         assert!(Request::parse("time unix nope").is_err());
         assert!(Request::parse("time unix 1 extra").is_err());
+    }
+
+    #[test]
+    fn requests_end_at_newline_or_eof() {
+        use std::io::Write;
+        let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        client.write_all(b"status\n").unwrap();
+        assert_eq!(super::read_request(&server).unwrap(), Request::Status);
+        let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        client.write_all(b"time live").unwrap();
+        drop(client);
+        assert_eq!(super::read_request(&server).unwrap(), Request::TimeLive);
+    }
+
+    #[test]
+    fn over_long_requests_are_rejected() {
+        use std::io::Write;
+        let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        client.write_all(&[b'a'; 5000]).unwrap();
+        drop(client);
+        let error = super::read_request(&server).unwrap_err();
+        assert!(error.to_string().contains("exceeds"), "{error}");
+    }
+
+    #[test]
+    fn a_slow_client_cannot_hold_the_event_loop() {
+        use std::{io::Write, time::{Duration, Instant}};
+        let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            // One byte every 50 ms never trips a per-read timeout.
+            for _ in 0..40 {
+                if client.write_all(b"s").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let start = Instant::now();
+        assert!(super::read_request(&server).is_err());
+        assert!(start.elapsed() < Duration::from_millis(1000), "took {:?}", start.elapsed());
+        drop(server);
+        writer.join().unwrap();
     }
 
     #[test]
