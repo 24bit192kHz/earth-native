@@ -301,6 +301,7 @@ fn serve(debug_screenshots: bool) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let (listener, socket) = ipc::bind_listener()?;
+    let socket = std::rc::Rc::new(socket);
     loop_handle.insert_source(
         Generic::new(listener, Interest::READ, Mode::Edge),
         |_, listener, app| {
@@ -331,7 +332,8 @@ fn serve(debug_screenshots: bool) -> Result<(), Box<dyn std::error::Error>> {
             Ok(PostAction::Continue)
         },
     )?;
-    loop_handle.insert_source(Timer::immediate(), |_, _, app| {
+    let timer_socket = socket.clone();
+    loop_handle.insert_source(Timer::immediate(), move |_, _, app| {
         app.x11_dispatch_events();
         if let Err(error) = app.render_frame() {
             if let Some(result) = vulkan::unrecoverable_render_error(error.as_ref()) {
@@ -339,7 +341,7 @@ fn serve(debug_screenshots: bool) -> Result<(), Box<dyn std::error::Error>> {
                 // systemd (Restart=on-failure) or autostart restarts us
                 // instead of leaving a frozen background.
                 eprintln!("earth-native: fatal render failure ({result:?}): {error}; exiting for a restart");
-                ipc::remove_socket();
+                timer_socket.remove();
                 std::process::exit(1);
             }
             eprintln!("earth-native: render failure: {error}");
