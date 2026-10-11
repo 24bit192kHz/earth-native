@@ -1107,10 +1107,11 @@ def main():
     parser.add_argument("command", choices=["fetch", "build", "weather", "watch", "test", "verify", "aurora-preview"])
     parser.add_argument("--width", type=int, choices=[4096, 8192], default=8192)
     parser.add_argument("--kp", type=float, default=7.0, help="storm strength for aurora-preview (0-9)")
+    parser.add_argument("--output", help="output (monitor) whose captures verify checks; default: the first reported")
     args = parser.parse_args()
     if args.command == "verify":
         from weather_verify import verify
-        verify()
+        verify(args.output)
     elif args.command == "test":
         import unittest
         suite = unittest.defaultTestLoader.discover(str(ROOT), "test_data_pipeline.py")

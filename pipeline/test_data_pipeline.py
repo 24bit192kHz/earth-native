@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+import unittest.mock
 from unittest.mock import patch
 
 import numpy as np
@@ -357,6 +358,34 @@ class DataPipelineTests(unittest.TestCase):
             with self.assertRaises(Stop):
                 pipeline._watch_in_children()
         self.assertEqual(run.call_args.kwargs["timeout"], pipeline.UPDATE_TIMEOUT)
+
+    def test_weather_verify_resumes_the_feed_it_paused(self):
+        import weather_verify
+        calls = []
+        def systemctl(command, **_):
+            calls.append(command[2:])
+            return unittest.mock.Mock(returncode=0)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("weather_verify.subprocess.run", side_effect=systemctl), \
+                patch("weather_verify.tempfile.mkdtemp", return_value=directory), \
+                patch("weather_verify.run", side_effect=RuntimeError("renderer not running")):
+            with self.assertRaises(RuntimeError):
+                weather_verify.verify()
+            self.assertTrue((Path(directory) / "report.json").is_file())
+        self.assertEqual(calls, [["--quiet", "is-active", weather_verify.WEATHER_UNIT],
+                                 ["start", weather_verify.WEATHER_UNIT]])
+
+    def test_weather_verify_picks_the_requested_output(self):
+        import weather_verify
+        frame = {"uniforms": {"nasa_materials": True, "weather_valid_unix_utc": 1}}
+        captures = [dict(image=f"/x/{name}.jpg", frame=frame, nonblack_fraction=1.0) for name in ("eDP-1", "DP-2")]
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("weather_verify.run", return_value=json.dumps({"captures": captures})), \
+                patch("weather_verify.shutil.copy2"):
+            self.assertEqual(weather_verify.capture("a", Path(directory))["image"], "/x/eDP-1.jpg")
+            self.assertEqual(weather_verify.capture("a", Path(directory), "DP-2")["image"], "/x/DP-2.jpg")
+            with self.assertRaises(RuntimeError):
+                weather_verify.capture("a", Path(directory), "HDMI-A-1")
 
     def test_naive_ovation_forecast_time_is_utc(self):
         coordinates = [[lon, lat, 0] for lon in range(360) for lat in range(-90, 91)]
