@@ -133,7 +133,6 @@ const STATIC_VT_DEFAULT_BUDGET_MB: u64 = 24;
 const STATIC_VT_ENV: &str = "EARTH_NATIVE_STATIC_VT";
 const STATIC_VT_BUDGET_ENV: &str = "EARTH_NATIVE_STATIC_VT_BUDGET_MB";
 const VT_ATLAS_SIZE: u32 = PADDED_TILE_SIZE;
-const VT_DEFAULT_SLOT_BUDGET: u32 = 64;
 const DEBUG_CAPTURE_INTERVAL: Duration = Duration::from_secs(1);
 // GPU frame timing: three timestamp queries per output (frame top, after the
 // star draw, after the Earth draw), addressed by output id in a shared pool.
@@ -920,15 +919,6 @@ struct VtParams {
     page_table_dimensions_slots_tile_size: [u32; 4],
 }
 
-impl VtParams {
-    fn disabled() -> Self {
-        Self {
-            base_dimensions_mip_count_enabled: [1, 1, 1, 0],
-            page_table_dimensions_slots_tile_size: [1, 1, 1, VT_ATLAS_SIZE],
-        }
-    }
-}
-
 /// A native-resolution equirectangular panorama kept resident for the entire
 /// renderer lifetime. The source uses explicit BGRA8 sRGB sidecar metadata.
 struct PinnedStarTexture {
@@ -1033,8 +1023,6 @@ impl VtSlotAllocator {
         })
     }
 
-    pub fn states(&self) -> &[VtSlotState] { &self.slots }
-
     /// Whether `key` already owns a slot (uploaded, or upload in flight).
     pub fn holds(&self, key: TileKey) -> bool {
         self.slots.iter().any(|state| matches!(state, VtSlotState::Resident(k) | VtSlotState::Pending(k) if *k == key))
@@ -1067,7 +1055,7 @@ impl VtSlotAllocator {
             self.last_used[slot] = self.clock;
             return None;
         }
-        if self.slots.iter().any(|state| *state == VtSlotState::Pending(key)) {
+        if self.slots.contains(&VtSlotState::Pending(key)) {
             return None;
         }
         let slot = self.slots.iter().position(|state| *state == VtSlotState::Free)
@@ -1093,16 +1081,6 @@ impl VtSlotAllocator {
         if *state != VtSlotState::Pending(key) && *state != VtSlotState::Evicting(key) { return false; }
         *state = VtSlotState::Resident(key);
         true
-    }
-
-    pub fn evict(&mut self, slot: u32) -> Option<TileKey> {
-        let state = self.slots.get_mut(slot as usize)?;
-        let old = match *state {
-            VtSlotState::Resident(key) | VtSlotState::Evicting(key) => key,
-            _ => return None,
-        };
-        *state = VtSlotState::Free;
-        Some(old)
     }
 
     fn cancel_pending(&mut self, slot: u32, key: TileKey, evicted: Option<TileKey>) {
@@ -1192,7 +1170,6 @@ struct VirtualTexture {
     layer: Option<LayerDescriptor>,
     allocator: VtSlotAllocator,
     staging: Option<VtUploadStaging>,
-    memory_properties: vk::PhysicalDeviceMemoryProperties,
     /// Staging bytes per tile: all layers' payloads, then the page-table
     /// words (eviction marker, new slot), 16-byte aligned.
     tile_stride: u64,
@@ -1202,7 +1179,6 @@ struct VtUploadStaging {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     mapped: *mut u8,
-    capacity: vk::DeviceSize,
     command_buffer: vk::CommandBuffer,
     fence: vk::Fence,
     /// Tiles of the batch in flight (empty when the staging is free).
@@ -1277,7 +1253,6 @@ impl VirtualTexture {
             layer,
             allocator: VtSlotAllocator::new(slot_budget)?,
             staging: None,
-            memory_properties,
             tile_stride,
         };
         let built = (|| -> RendererResult<()> {
@@ -1590,7 +1565,7 @@ unsafe fn create_vt_staging(
         Ok(fence) => fence,
         Err(error) => { device.unmap_memory(memory); device.free_command_buffers(command_pool, &[command_buffer]); device.free_memory(memory, None); device.destroy_buffer(buffer, None); return Err(error.into()); }
     };
-    Ok(VtUploadStaging { buffer, memory, mapped, capacity, command_buffer, fence, pending: Vec::new() })
+    Ok(VtUploadStaging { buffer, memory, mapped, command_buffer, fence, pending: Vec::new() })
 }
 
 fn create_image_view(device: &Device, image: vk::Image, format: vk::Format, view_type: vk::ImageViewType, layers: u32) -> RendererResult<vk::ImageView> {
@@ -2221,42 +2196,6 @@ impl Renderer {
         Ok(())
     }
 
-    /// Queue one encoded BC7 tile for the configured day-colour VT.
-    pub fn submit_day_color_tile(&mut self, key: TileKey, payload: &[u8]) -> RendererResult<bool> {
-        let device = self.device.as_mut().ok_or("Vulkan device is not initialized")?;
-        let virtual_texture = device.virtual_texture.as_mut().ok_or("VT resources are not initialized")?;
-        unsafe { Ok(!virtual_texture.submit_tiles(&device.device, device.queue, &[(key, payload)])?.is_empty()) }
-    }
-
-    /// Poll the asynchronous VT upload fence and commit the ready tiles.
-    pub fn poll_day_color_upload(&mut self) -> RendererResult<Vec<TileKey>> {
-        let device = self.device.as_mut().ok_or("Vulkan device is not initialized")?;
-        let virtual_texture = device.virtual_texture.as_mut().ok_or("VT resources are not initialized")?;
-        unsafe {
-            Ok(virtual_texture
-                .poll_upload(&device.device)?
-                .map(|uploads| uploads.iter().map(|upload| upload.key).collect())
-                .unwrap_or_default())
-        }
-    }
-
-    /// Configure the day-colour VT layer before the first output is created.
-    /// The descriptor and GPU resources are still created when no layer is
-    /// supplied, keeping the Earth textured path available with fallbacks.
-    pub fn initialize_day_color_vt(&mut self, layer: LayerDescriptor, slot_budget: u32) -> RendererResult<()> {
-        if layer.channel != TextureChannel::DayColor || layer.format != PixelFormat::Bc7 {
-            return Err("day-colour VT requires a BC7 layer".into());
-        }
-        if slot_budget == 0 {
-            return Err("day-colour VT slot budget must be non-zero".into());
-        }
-        if self.device.is_some() {
-            return Err("day-colour VT must be configured before Vulkan device creation".into());
-        }
-        self.vt_config = Some((layer, slot_budget));
-        Ok(())
-    }
-
     pub fn set_viewport(&mut self, output_id: u32, viewport: LogicalRect) {
         if let Some(target) = self.outputs.get_mut(&output_id) {
             target.viewport = viewport;
@@ -2655,7 +2594,7 @@ impl Renderer {
         // `VT_FEEDBACK_INTERVAL` frames, and at once when the view jumps.
         let view = [uniforms.camera_position[0], uniforms.camera_position[1], uniforms.camera_position[2],
             uniforms.forward[0], uniforms.forward[1], uniforms.forward[2], uniforms.tan_half_fov_x];
-        let jumped = self.vt_feedback_view.is_none_or(|last| {
+        let jumped = self.vt_feedback_view.map_or(true, |last| {
             let distance = |v: &[f32]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
             let moved = distance(&[view[0] - last[0], view[1] - last[1], view[2] - last[2]]);
             let altitude = (distance(&view[..3]) - crate::camera::SCENE_EARTH_RADIUS).max(1.0e-3);
@@ -2672,8 +2611,7 @@ impl Renderer {
             .outputs
             .iter()
             .filter(|(id, _)| !self.suspended_outputs.contains(id))
-            .map(|(output_id, target)| OutputDescriptor {
-                output_id: *output_id,
+            .map(|(_, target)| OutputDescriptor {
                 viewport: target.viewport,
                 physical_extent: [target.extent.width, target.extent.height],
             })
@@ -3942,6 +3880,7 @@ fn create_graphics_pipeline(
 }
 
 impl PinnedBgraTexture {
+    #[allow(clippy::too_many_arguments)]
     fn create(
         device: &Device,
         resources: &StarTextureResources,
@@ -3998,6 +3937,7 @@ impl PinnedBgraTexture {
         Self::create_mipped(device, resources, format, address_mode_v, width, height, texture.mips(), bytes, label)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_mipped(
         device: &Device,
         resources: &StarTextureResources,
@@ -4803,6 +4743,7 @@ impl PinnedDayColorTextures {
     /// failure leaves a valid mixed stack, keeps `earth_resident` false, and
     /// the next frame retries. Labels, formats, and fallback bytes match
     /// `create` exactly.
+    #[allow(clippy::too_many_arguments)]
     fn restore_earth_stack(
         &mut self,
         device: &Device,
@@ -4975,6 +4916,7 @@ impl PinnedDayColorTextures {
         Ok(result)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create(
         device: &Device,
         resources: &StarTextureResources,
@@ -5992,6 +5934,7 @@ impl OutputTarget {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_with_old(
         surface_loader: &ash::khr::surface::Instance,
         device: &DeviceState,
@@ -6888,14 +6831,14 @@ mod tests {
         exposure.ev = 17.0;
         // Panning from the night sky back to the daylit Earth (no cut):
         // at most 1.5 stops over on the first frame, within 0.1 stop by 0.4 s.
-        let day = post::MeterReading { log2_luminance: ExposureController::DAY_LUMINANCE_LOG2, coverage: 1.0, sunlit: 1.0, band_log2: None };
+        let day = post::MeterReading { log2_luminance: ExposureController::DAY_LUMINANCE_LOG2, sunlit: 1.0, band_log2: None };
         exposure.update(Some(day), None, false, start);
         exposure.update(Some(day), None, false, start + Duration::from_millis(33));
         assert!(exposure.ev <= 1.5, "first frames {:.2} EV over", exposure.ev);
         exposure.update(Some(day), None, false, start + Duration::from_millis(400));
         assert!(exposure.ev < 0.1, "{:.2}", exposure.ev);
         // Back to the night: still the slow ~0.9 s easing.
-        let night = post::MeterReading { log2_luminance: -21.4, coverage: 1.0, sunlit: 0.0, band_log2: None };
+        let night = post::MeterReading { log2_luminance: -21.4, sunlit: 0.0, band_log2: None };
         exposure.update(Some(night), None, false, start + Duration::from_millis(433));
         exposure.update(Some(night), None, false, start + Duration::from_millis(533));
         assert!(exposure.ev < 3.0, "{:.2}", exposure.ev);
@@ -6989,11 +6932,11 @@ mod tests {
         let c = allocator.request(third).unwrap();
         assert_eq!(c.slot, 0);
         assert_eq!(c.evicted, Some(first));
-        assert!(matches!(allocator.states()[0], VtSlotState::Pending(key) if key == third));
+        assert!(matches!(allocator.slots[0], VtSlotState::Pending(key) if key == third));
         let retry = allocator.request(first).unwrap();
         assert_eq!(retry.slot, 1);
         assert_eq!(retry.evicted, Some(second));
-        assert!(matches!(allocator.states()[0], VtSlotState::Pending(key) if key == third));
+        assert!(matches!(allocator.slots[0], VtSlotState::Pending(key) if key == third));
         assert!(allocator.mark_resident(c.slot, third));
     }
 
@@ -7051,16 +6994,14 @@ mod tests {
         // atan's branch cut spikes implicit derivatives at the wraparound;
         // every equirect body sampler must use wrap-folded explicit gradients.
         let earth = include_str!("../shaders/earth.frag");
-        for sampler in ["planet_texture"] {
-            assert!(
-                earth.contains(&format!("textureGrad({sampler}, uv, planet_dx, planet_dy)")),
-                "{sampler} must sample with folded gradients"
-            );
-            assert!(
-                !earth.contains(&format!("texture({sampler},")),
-                "{sampler} must not use implicit LOD across the cut"
-            );
-        }
+        assert!(
+            earth.contains("textureGrad(planet_texture, uv, planet_dx, planet_dy)"),
+            "planet_texture must sample with folded gradients"
+        );
+        assert!(
+            !earth.contains("texture(planet_texture,"),
+            "planet_texture must not use implicit LOD across the cut"
+        );
         assert!(earth.contains("textureGrad(saturn_ring_texture, ring_uv, ring_dx, ring_dy)"));
         assert!(!earth.contains("texture(saturn_ring_texture,"));
     }
@@ -7291,9 +7232,11 @@ mod tests {
 
     #[test]
     fn earth_sky_sun_and_lighting_share_the_texture_longitude_mirror() {
-        let mut uniforms = FrameUniforms::default();
-        uniforms.sun_direction = [0.6, 0.8, 0.0];
-        uniforms.moon_direction = [0.0, 1.0, 0.0];
+        let uniforms = FrameUniforms {
+            sun_direction: [0.6, 0.8, 0.0],
+            moon_direction: [0.0, 1.0, 0.0],
+            ..FrameUniforms::default()
+        };
         let viewport = LogicalRect {
             x: 0.0,
             y: 0.0,

@@ -16,10 +16,9 @@ const SURFACE_RADIUS: f32 = SCENE_EARTH_RADIUS;
 const PI: f32 = std::f32::consts::PI;
 const TWO_PI: f32 = 2.0 * PI;
 
-/// One display view consumed by [`Feedback::collect`].
+/// One display view consumed by [`Feedback::collect_requests`].
 #[derive(Clone, Copy, Debug)]
 pub struct OutputDescriptor {
-    pub output_id: u32,
     pub viewport: LogicalRect,
     pub physical_extent: [u32; 2],
 }
@@ -51,30 +50,14 @@ impl Default for FeedbackConfig {
 }
 
 /// CPU feedback collector. It has no mutable state and can be reused per frame.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Feedback {
     pub config: FeedbackConfig,
 }
 
-impl Default for Feedback {
-    fn default() -> Self {
-        Self {
-            config: FeedbackConfig::default(),
-        }
-    }
-}
-
-/// The output descriptors and prioritized visible tile requests for one frame.
-#[derive(Clone, Debug, Default)]
-pub struct FeedbackFrame {
-    pub outputs: Vec<OutputDescriptor>,
-    pub requests: Vec<TileRequest>,
-}
-
 impl Feedback {
-    /// Request-only variant of [`Feedback::collect`] for the per-frame path:
-    /// `process_virtual_texture` consumes only `.requests`, so callers can
-    /// skip cloning the output descriptors into a second Vec.
+    /// The deduplicated visible tile requests of every output for one
+    /// frame, highest priority (most covered pixels) first.
     pub fn collect_requests(
         self,
         uniforms: FrameUniforms,
@@ -135,21 +118,6 @@ impl Feedback {
         requests.truncate(self.config.max_requests);
 
         requests
-    }
-
-    /// Include output descriptors for diagnostics that need the full feedback frame.
-    #[cfg(test)]
-    pub fn collect(
-        self,
-        uniforms: FrameUniforms,
-        outputs: &[OutputDescriptor],
-        layers: &[LayerDescriptor],
-        frame: u64,
-    ) -> FeedbackFrame {
-        FeedbackFrame {
-            outputs: outputs.to_vec(),
-            requests: self.collect_requests(uniforms, outputs, layers, frame),
-        }
     }
 }
 
@@ -380,9 +348,8 @@ mod tests {
         }
     }
 
-    fn output(id: u32, width: u32, height: u32) -> OutputDescriptor {
+    fn output(width: u32, height: u32) -> OutputDescriptor {
         OutputDescriptor {
-            output_id: id,
             viewport: LogicalRect {
                 x: 0.0,
                 y: 0.0,
@@ -399,7 +366,9 @@ mod tests {
     fn differentials_match_finite_difference_mips() {
         let layer = layer(1, 65_536, 32_768, 17);
         let canvas = LogicalRect { x: 0.0, y: 0.0, width: 3440.0, height: 1440.0 };
-        let poses: [([f32; 3], [f32; 3], [f32; 3], [f32; 3], f32); 3] = [
+        // Camera position, forward, right, up and tan(half horizontal FOV).
+        type Pose = ([f32; 3], [f32; 3], [f32; 3], [f32; 3], f32);
+        let poses: [Pose; 3] = [
             // ISS at 420 km looking at the horizon (pitched ~25 degrees down).
             ([0.78 * (1.0 + 420.0 / 6378.137), 0.0, 0.0], [-0.42, 0.9075, 0.0], [0.0, 0.0, 1.0], [0.9075, 0.42, 0.0], 0.8098),
             // Globe from 12 Earth radii, 50 degree lens.
@@ -472,24 +441,21 @@ mod tests {
 
     #[test]
     fn requests_are_deduplicated_and_priority_is_visible_coverage() {
-        let mut config = FeedbackConfig::default();
-        config.max_rays_per_output = 64;
-        let frame = Feedback { config }.collect(
+        let config = FeedbackConfig { max_rays_per_output: 64, ..FeedbackConfig::default() };
+        let requests = Feedback { config }.collect_requests(
             FrameUniforms::default(),
-            &[output(1, 64, 64)],
+            &[output(64, 64)],
             &[layer(3, 256, 256, 1)],
             9,
         );
-        assert!(!frame.requests.is_empty());
-        assert!(frame
-            .requests
+        assert!(!requests.is_empty());
+        assert!(requests
             .windows(2)
             .all(|pair| pair[0].key != pair[1].key));
-        assert!(frame
-            .requests
+        assert!(requests
             .iter()
             .all(|request| request.kind == crate::earthvt::RequestKind::Visible));
-        assert!(frame.requests.windows(2).all(|pair| {
+        assert!(requests.windows(2).all(|pair| {
             pair[0].priority > pair[1].priority
                 || (pair[0].priority == pair[1].priority && pair[0].key <= pair[1].key)
         }));
@@ -501,20 +467,19 @@ mod tests {
             max_rays_per_output: 64,
             ..FeedbackConfig::default()
         };
-        let one = (Feedback { config }).collect(
+        let one = (Feedback { config }).collect_requests(
             FrameUniforms::default(),
-            &[output(1, 64, 64)],
+            &[output(64, 64)],
             &[layer(3, 256, 256, 1)],
             4,
         );
-        let two = (Feedback { config }).collect(
+        let two = (Feedback { config }).collect_requests(
             FrameUniforms::default(),
-            &[output(1, 64, 64), output(2, 64, 64)],
+            &[output(64, 64), output(64, 64)],
             &[layer(3, 256, 256, 1)],
             4,
         );
-        assert_eq!(two.outputs.len(), 2);
-        assert_eq!(one.requests.len(), two.requests.len());
-        assert_eq!(one.requests[0].key, two.requests[0].key);
+        assert_eq!(one.len(), two.len());
+        assert_eq!(one[0].key, two[0].key);
     }
 }

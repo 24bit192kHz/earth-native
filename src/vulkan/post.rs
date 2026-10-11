@@ -177,8 +177,6 @@ pub(super) struct MeterReading {
     /// removed), in the renderer's units (white Lambertian under a zenith Sun
     /// = 1).
     pub log2_luminance: f32,
-    /// Fraction of the frame the Earth and its air cover.
-    pub coverage: f32,
     /// How far the key is sunlit or twilit Earth at its own 85th percentile
     /// (1), not a bright band, a crescent or the night side (0): the camera
     /// then opens up for only part of a deficit, as a low Sun and dusk
@@ -675,7 +673,7 @@ impl HdrTarget {
         let blend = ((lit_share - 0.015) / 0.025).clamp(0.0, 1.0);
         let mut accumulated = 0.0;
         let mut key = samples.last().map_or(1.0, |s| s.luminance);
-        let mut key_lit = samples.last().is_none_or(|s| s.lit);
+        let mut key_lit = samples.last().map_or(true, |s| s.lit);
         for sample in &samples {
             accumulated += sample.weight;
             if accumulated >= 0.85 * total {
@@ -705,7 +703,6 @@ impl HdrTarget {
         let key = if crescent > key { key * (crescent / key).powf(blend) } else { key };
         Some(MeterReading {
             log2_luminance: key.log2(),
-            coverage,
             sunlit: if key_lit { (1.0 - (key / metered).log2()).clamp(0.0, 1.0) } else { 0.0 },
             band_log2: (band > key).then(|| band.log2()),
         })
