@@ -1,3 +1,4 @@
+import importlib.util
 import io
 import json
 from pathlib import Path
@@ -268,6 +269,7 @@ class DataPipelineTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "honor"):
                 pipeline.download("https://test.invalid/", byte_range=(0, 3))
 
+    @unittest.skipUnless(importlib.util.find_spec("eccodes"), "eccodes is not installed")
     def test_grib_nodes_become_geographic_pixel_centres(self):
         import eccodes
         handle = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
