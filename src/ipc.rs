@@ -4,7 +4,8 @@ use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::{
-        fs::{DirBuilderExt, MetadataExt},
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        io::AsRawFd,
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
@@ -13,6 +14,7 @@ use std::{
 };
 
 pub const SOCKET_NAME: &str = "earth-native.sock";
+const LOCK_NAME: &str = "earth-native.lock";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
@@ -176,33 +178,80 @@ pub fn socket_path() -> io::Result<PathBuf> {
     Ok(runtime_dir()?.join(SOCKET_NAME))
 }
 
-pub fn bind_listener() -> io::Result<UnixListener> {
-    let path = socket_path()?;
-    match UnixListener::bind(&path) {
-        Ok(listener) => {
-            listener.set_nonblocking(true)?;
-            Ok(listener)
+/// The daemon's single-instance lock, held until the process exits. It is
+/// taken before the slow renderer start, so a second `serve` fails at once
+/// and `start` can tell a daemon that is still loading from none at all.
+pub struct InstanceLock {
+    _file: fs::File,
+}
+
+pub fn lock_instance() -> io::Result<InstanceLock> {
+    lock_at(&runtime_dir()?.join(LOCK_NAME))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::AddrInUse, "earth-native is already running"))
+}
+
+/// Whether some daemon holds the lock: running, starting up or shutting down.
+pub fn instance_running() -> bool {
+    runtime_dir().and_then(|dir| lock_at(&dir.join(LOCK_NAME))).is_ok_and(|lock| lock.is_none())
+}
+
+/// `None` while another open file holds the lock.
+fn lock_at(path: &Path) -> io::Result<Option<InstanceLock>> {
+    let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(path)?;
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Some(InstanceLock { _file: file }));
         }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EWOULDBLOCK) => return Ok(None),
+            Some(libc::EINTR) => continue,
+            _ => return Err(error),
+        }
+    }
+}
+
+/// The socket file this daemon bound, removed at shutdown only while the
+/// path still names it (a newer daemon may have replaced it).
+pub struct BoundSocket {
+    path: PathBuf,
+    identity: (u64, u64),
+}
+
+impl BoundSocket {
+    pub fn remove(&self) {
+        let ours = fs::symlink_metadata(&self.path).is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == self.identity);
+        if ours {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+pub fn bind_listener() -> io::Result<(UnixListener, BoundSocket)> {
+    bind_listener_at(socket_path()?)
+}
+
+fn bind_listener_at(path: PathBuf) -> io::Result<(UnixListener, BoundSocket)> {
+    let listener = match UnixListener::bind(&path) {
+        Ok(listener) => listener,
         Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
-            if request_raw("status").is_ok() {
+            // The instance lock is ours, but a daemon too old to take it
+            // could still be serving here.
+            if request_at(&path, "status").is_ok() {
                 return Err(io::Error::new(
                     io::ErrorKind::AddrInUse,
                     "earth-native is already running",
                 ));
             }
             fs::remove_file(&path)?;
-            let listener = UnixListener::bind(path)?;
-            listener.set_nonblocking(true)?;
-            Ok(listener)
+            UnixListener::bind(&path)?
         }
-        Err(error) => Err(error),
-    }
-}
-
-pub fn remove_socket() {
-    if let Ok(path) = socket_path() {
-        let _ = fs::remove_file(path);
-    }
+        Err(error) => return Err(error),
+    };
+    listener.set_nonblocking(true)?;
+    let metadata = fs::symlink_metadata(&path)?;
+    let identity = (metadata.dev(), metadata.ino());
+    Ok((listener, BoundSocket { path, identity }))
 }
 
 pub fn request(request: Request) -> io::Result<String> {
@@ -243,7 +292,11 @@ pub fn capture_frame() -> Result<serde_json::Value, Box<dyn std::error::Error>> 
 }
 
 fn request_raw(message: &str) -> io::Result<String> {
-    let mut stream = UnixStream::connect(socket_path()?)?;
+    request_at(&socket_path()?, message)
+}
+
+fn request_at(path: &Path, message: &str) -> io::Result<String> {
+    let mut stream = UnixStream::connect(path)?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.write_all(message.as_bytes())?;
     stream.shutdown(std::net::Shutdown::Write)?;
@@ -326,30 +379,38 @@ pub fn selected_monitor() -> io::Result<String> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "active workspace has no monitor"))
 }
 
+/// How long `start` waits for a live daemon to answer.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub fn start_daemon(debug: bool) -> Result<String, Box<dyn std::error::Error>> {
-    if let Ok(status) = request(Request::Status) {
-        return Ok(status);
-    }
-
-    let executable = env::current_exe()?;
-    let mut command = Command::new(executable);
-    command.arg("serve");
-    if debug {
-        command.arg("--debug");
-    }
-    command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
-
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    let mut spawned = false;
     loop {
-        match request(Request::Status) {
-            Ok(status) => return Ok(status),
-            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-            Err(error) => return Err(format!("earth-native did not start: {error}").into()),
+        if let Ok(status) = request(Request::Status) {
+            return Ok(status);
         }
+        // A daemon that holds the lock but does not answer yet is still
+        // loading (or is a stopping one about to release it): wait for it
+        // instead of spawning a second instance.
+        if !spawned && !instance_running() {
+            let executable = env::current_exe()?;
+            let mut command = Command::new(executable);
+            command.arg("serve");
+            if debug {
+                command.arg("--debug");
+            }
+            command
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()?;
+            spawned = true;
+        }
+        if Instant::now() >= deadline {
+            let state = if instance_running() { "is still starting" } else { "did not start" };
+            return Err(format!("earth-native {state} after {} s", STARTUP_TIMEOUT.as_secs()).into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -364,6 +425,33 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn instance_lock_admits_one_daemon() {
+        let root = scratch("lock");
+        let path = root.join("earth-native.lock");
+        let first = super::lock_at(&path).unwrap();
+        assert!(first.is_some());
+        assert!(super::lock_at(&path).unwrap().is_none(), "second instance must fail fast");
+        drop(first);
+        assert!(super::lock_at(&path).unwrap().is_some(), "lock is released with its holder");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shutdown_unlinks_only_its_own_socket() {
+        let root = scratch("socket");
+        let path = root.join("earth-native.sock");
+        let (listener, bound) = super::bind_listener_at(path.clone()).unwrap();
+        // A newer daemon replaced the socket after this one stopped answering.
+        drop(listener);
+        let (_newer, newer_bound) = super::bind_listener_at(path.clone()).unwrap();
+        bound.remove();
+        assert!(path.exists(), "the newer daemon's socket must survive");
+        newer_bound.remove();
+        assert!(!path.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

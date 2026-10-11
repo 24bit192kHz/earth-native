@@ -257,6 +257,8 @@ impl Backend {
 }
 
 fn serve(debug_screenshots: bool) -> Result<(), Box<dyn std::error::Error>> {
+    // Before the slow start: a second instance fails here at once.
+    let _instance = ipc::lock_instance()?;
     match data_dir::configure_environment() {
         Some(textures) => eprintln!("earth-native: textures={}", textures.display()),
         None if env::var_os("EARTH_NATIVE_NASA_DATA").is_none() => eprintln!(
@@ -298,7 +300,7 @@ fn serve(debug_screenshots: bool) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let listener = ipc::bind_listener()?;
+    let (listener, socket) = ipc::bind_listener()?;
     loop_handle.insert_source(
         Generic::new(listener, Interest::READ, Mode::Edge),
         |_, listener, app| {
@@ -342,7 +344,9 @@ fn serve(debug_screenshots: bool) -> Result<(), Box<dyn std::error::Error>> {
         }
         Ok(())
     })();
+    // Unlink first: tearing the renderer down can be slow, and `restart`
+    // waits for the socket to stop answering.
+    socket.remove();
     app.shutdown_renderer();
-    ipc::remove_socket();
     result
 }
