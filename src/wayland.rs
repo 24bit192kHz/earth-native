@@ -1929,7 +1929,7 @@ impl Dispatch<WlPointer, ()> for NativeApp {
             wl_pointer::Event::AxisDiscrete { axis, discrete } => {
                 if state.pointer.output_id == state.controlled_output
                     && matches!(axis, WEnum::Value(wl_pointer::Axis::VerticalScroll))
-                    && state.control_zoom(-(discrete as f32))
+                    && state.control_zoom(-(discrete as f32) * NativeApp::INPUT_ZOOM_STEP)
                 {
                     state.mark_interactive();
                 }
@@ -2059,6 +2059,10 @@ impl NativeApp {
         self.turn_pov(-delta_x * degrees, delta_y * degrees)
     }
 
+    /// Zoom per wheel notch or Q/E press, in `control_zoom` steps: a tenth of
+    /// a step (~1.7 %) so the view creeps in; the IPC `zoom` keeps whole steps.
+    pub(crate) const INPUT_ZOOM_STEP: f32 = 0.1;
+
     /// Control-mode zoom, positive steps in: the window lens's field of view
     /// (8-120 degrees) from the ISS or a fixed viewpoint, else the orbit.
     fn control_zoom(&mut self, steps: f32) -> bool {
@@ -2119,12 +2123,12 @@ impl NativeApp {
             103 => self.keyboard_pitch = if pressed { 1.0 } else { 0.0 },
             108 => self.keyboard_pitch = if pressed { -1.0 } else { 0.0 },
             16 if pressed => {
-                if self.control_zoom(-1.0) {
+                if self.control_zoom(-Self::INPUT_ZOOM_STEP) {
                     self.mark_interactive();
                 }
             }
             18 if pressed => {
-                if self.control_zoom(1.0) {
+                if self.control_zoom(Self::INPUT_ZOOM_STEP) {
                     self.mark_interactive();
                 }
             }
