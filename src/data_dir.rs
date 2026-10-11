@@ -4,12 +4,14 @@
 //! Search order: `$EARTH_NATIVE_DATA_DIR`, `$XDG_DATA_HOME/earth-native`,
 //! `~/.local/share/earth-native`, `<exe>/../share/earth-native`,
 //! `/usr/local/share/earth-native`, `/usr/share/earth-native`. A data dir
-//! holds `active.json` (naming its texture set, default `textures`) and an
-//! optional `weather/current.json` written by the weather pipeline. Variables
-//! that are already set are never overridden.
+//! holds `active.json` (naming its texture set, default `textures`). The
+//! weather pipeline's `weather/current.json` is always looked for in the
+//! user's data dir, wherever the textures came from. Variables that are
+//! already set are never overridden.
 
 use std::{
     env,
+    ffi::OsString,
     path::{Path, PathBuf},
 };
 
@@ -137,9 +139,22 @@ pub fn configure_environment() -> Option<PathBuf> {
     // Point at the weather feed's manifest even before it exists, so a feed
     // started later is picked up by `earth-native weather reload`.
     if env::var_os("EARTH_NATIVE_WEATHER_MANIFEST").is_none() {
-        env::set_var("EARTH_NATIVE_WEATHER_MANIFEST", data_dir.join("weather/current.json"));
+        env::set_var("EARTH_NATIVE_WEATHER_MANIFEST", weather_manifest(&data_dir, |name| env::var_os(name)));
     }
     Some(textures)
+}
+
+/// The weather pipeline always writes to the user's data dir, even when the
+/// texture pack comes from a system prefix such as `/usr/share`: the same
+/// order as `DATA` in pipeline/data_pipeline.py (empty values are unset).
+/// Falls back to the texture pack's dir only when no home is known.
+fn weather_manifest(data_dir: &Path, var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    let var = |name| var(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+    var("EARTH_NATIVE_DATA_DIR")
+        .or_else(|| var("XDG_DATA_HOME").map(|dir| dir.join("earth-native")))
+        .or_else(|| var("HOME").map(|home| home.join(".local/share/earth-native")))
+        .unwrap_or_else(|| data_dir.to_owned())
+        .join("weather/current.json")
 }
 
 /// UTC calendar month (1-12) of the system clock.
@@ -171,6 +186,25 @@ mod tests {
     #[test]
     fn month_is_in_range() {
         assert!((1..=12).contains(&super::current_month()));
+    }
+
+    #[test]
+    fn weather_manifest_is_where_the_pipeline_writes() {
+        use std::{ffi::OsString, path::Path};
+        let system = Path::new("/usr/share/earth-native");
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| OsString::from(value))
+        };
+        let home = super::weather_manifest(system, env(&[("HOME", "/home/u")]));
+        assert_eq!(home, Path::new("/home/u/.local/share/earth-native/weather/current.json"));
+        let xdg = super::weather_manifest(system, env(&[("HOME", "/home/u"), ("XDG_DATA_HOME", "/x")]));
+        assert_eq!(xdg, Path::new("/x/earth-native/weather/current.json"));
+        let empty_xdg = super::weather_manifest(system, env(&[("HOME", "/home/u"), ("XDG_DATA_HOME", "")]));
+        assert_eq!(empty_xdg, home);
+        let explicit = super::weather_manifest(system,
+            env(&[("HOME", "/home/u"), ("XDG_DATA_HOME", "/x"), ("EARTH_NATIVE_DATA_DIR", "/data")]));
+        assert_eq!(explicit, Path::new("/data/weather/current.json"));
+        assert_eq!(super::weather_manifest(system, env(&[])), system.join("weather/current.json"));
     }
 
     #[test]
