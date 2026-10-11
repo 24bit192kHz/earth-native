@@ -3,8 +3,11 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, BufRead, BufReader, Write},
-    os::unix::net::{UnixListener, UnixStream},
-    path::PathBuf,
+    os::unix::{
+        fs::{DirBuilderExt, MetadataExt},
+        net::{UnixListener, UnixStream},
+    },
+    path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
 };
@@ -128,15 +131,53 @@ impl Request {
     }
 }
 
-pub fn socket_path() -> PathBuf {
-    let runtime = env::var_os("XDG_RUNTIME_DIR")
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| OsString::from("/tmp"));
-    PathBuf::from(runtime).join(SOCKET_NAME)
+/// `$XDG_RUNTIME_DIR`, else a per-user `/tmp/earth-native-$UID` (a shared
+/// `/tmp` name could be squatted by another user). Not created here.
+pub fn runtime_dir_path() -> PathBuf {
+    runtime_dir_for(env::var_os("XDG_RUNTIME_DIR"), unsafe { libc::getuid() }).0
+}
+
+/// The runtime dir and whether it is the /tmp fallback that must be checked.
+fn runtime_dir_for(xdg_runtime_dir: Option<OsString>, uid: u32) -> (PathBuf, bool) {
+    match xdg_runtime_dir.filter(|value| !value.is_empty()) {
+        Some(dir) => (PathBuf::from(dir), false),
+        None => (PathBuf::from(format!("/tmp/earth-native-{uid}")), true),
+    }
+}
+
+/// The runtime dir, creating the /tmp fallback with mode 0700 and refusing
+/// one that is not a real directory owned by this user and closed to others.
+pub fn runtime_dir() -> io::Result<PathBuf> {
+    let uid = unsafe { libc::getuid() };
+    let (path, fallback) = runtime_dir_for(env::var_os("XDG_RUNTIME_DIR"), uid);
+    if fallback {
+        ensure_private_dir(&path, uid)?;
+    }
+    Ok(path)
+}
+
+fn ensure_private_dir(path: &Path, uid: u32) -> io::Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is not a private directory owned by uid {uid}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+pub fn socket_path() -> io::Result<PathBuf> {
+    Ok(runtime_dir()?.join(SOCKET_NAME))
 }
 
 pub fn bind_listener() -> io::Result<UnixListener> {
-    let path = socket_path();
+    let path = socket_path()?;
     match UnixListener::bind(&path) {
         Ok(listener) => {
             listener.set_nonblocking(true)?;
@@ -159,7 +200,9 @@ pub fn bind_listener() -> io::Result<UnixListener> {
 }
 
 pub fn remove_socket() {
-    let _ = fs::remove_file(socket_path());
+    if let Ok(path) = socket_path() {
+        let _ = fs::remove_file(path);
+    }
 }
 
 pub fn request(request: Request) -> io::Result<String> {
@@ -200,7 +243,7 @@ pub fn capture_frame() -> Result<serde_json::Value, Box<dyn std::error::Error>> 
 }
 
 fn request_raw(message: &str) -> io::Result<String> {
-    let mut stream = UnixStream::connect(socket_path())?;
+    let mut stream = UnixStream::connect(socket_path()?)?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.write_all(message.as_bytes())?;
     stream.shutdown(std::net::Shutdown::Write)?;
@@ -277,6 +320,45 @@ pub fn start_daemon(debug: bool) -> Result<String, Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::Request;
+    use std::{ffi::OsString, fs, os::unix::fs::PermissionsExt, path::PathBuf};
+
+    /// A fresh directory under the session scratch area for filesystem tests.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("earth-native-ipc-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn runtime_dir_falls_back_to_a_per_user_directory() {
+        assert_eq!(
+            super::runtime_dir_for(Some(OsString::from("/run/user/1000")), 1000),
+            (PathBuf::from("/run/user/1000"), false)
+        );
+        for unset in [None, Some(OsString::new())] {
+            assert_eq!(super::runtime_dir_for(unset, 1234), (PathBuf::from("/tmp/earth-native-1234"), true));
+        }
+    }
+
+    #[test]
+    fn private_runtime_dir_rejects_shared_or_redirected_paths() {
+        let root = scratch("private");
+        let uid = unsafe { libc::getuid() };
+        let fresh = root.join("fresh");
+        super::ensure_private_dir(&fresh, uid).unwrap();
+        assert_eq!(fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o700);
+        super::ensure_private_dir(&fresh, uid).unwrap();
+        let open = root.join("open");
+        fs::create_dir(&open).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(super::ensure_private_dir(&open, uid).is_err());
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&fresh, &link).unwrap();
+        assert!(super::ensure_private_dir(&link, uid).is_err());
+        assert!(super::ensure_private_dir(&fresh, uid.wrapping_add(1)).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn request_protocol_is_closed_and_unambiguous() {

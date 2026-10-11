@@ -85,6 +85,8 @@ pub fn write_jpeg(
     };
     let mut encoded = Vec::new();
     Encoder::new(&mut encoded, 95).encode(pixels, width, height, color)?;
+    // Creates and checks the private /tmp fallback when there is no XDG_RUNTIME_DIR.
+    crate::ipc::runtime_dir()?;
     let path = output_path(output_name);
     let temporary = path.with_extension("jpg.tmp");
     fs::write(&temporary, &encoded)?;
@@ -128,6 +130,8 @@ pub fn write_metadata(
     Ok(())
 }
 
+/// Captures live in the per-user runtime dir, never at a predictable
+/// shared /tmp name.
 pub fn output_path(output_name: &str) -> PathBuf {
     let mut safe_name = output_name
         .chars()
@@ -142,7 +146,7 @@ pub fn output_path(output_name: &str) -> PathBuf {
     if safe_name.is_empty() {
         safe_name.push_str("output");
     }
-    PathBuf::from(format!("/tmp/earth-native-{safe_name}.jpg"))
+    crate::ipc::runtime_dir_path().join(format!("earth-native-{safe_name}.jpg"))
 }
 
 #[cfg(test)]
@@ -150,15 +154,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn output_path_is_monitor_named_and_confined_to_tmp() {
-        assert_eq!(
-            output_path("DP-1"),
-            PathBuf::from("/tmp/earth-native-DP-1.jpg")
-        );
-        assert_eq!(
-            output_path("../../unsafe name"),
-            PathBuf::from("/tmp/earth-native-______unsafe_name.jpg")
-        );
+    fn output_path_is_monitor_named_and_confined_to_the_runtime_dir() {
+        let runtime = crate::ipc::runtime_dir_path();
+        assert_eq!(output_path("DP-1"), runtime.join("earth-native-DP-1.jpg"));
+        assert_eq!(output_path("../../unsafe name"), runtime.join("earth-native-______unsafe_name.jpg"));
     }
 
     #[test]
