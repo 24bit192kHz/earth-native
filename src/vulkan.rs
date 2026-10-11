@@ -2429,8 +2429,11 @@ impl Renderer {
             if target.format != pipeline.color_format {
                 continue;
             }
-            target.render(device, pipeline, uniforms, body_selector, &camera)?;
-            needs_redraw |= target.needs_recreate
+            // A skipped frame (starved acquire, fence timeout) is not on
+            // screen: keep the caller's frame dirty so it is retried.
+            let presented = target.render(device, pipeline, uniforms, body_selector, &camera)?;
+            needs_redraw |= !presented
+                || target.needs_recreate
                 || target
                     .debug_capture
                     .as_ref()
@@ -5985,7 +5988,7 @@ impl OutputTarget {
         uniforms: FrameUniforms,
         body_selector: f32,
         camera: &CameraSettings,
-    ) -> RendererResult<()> {
+    ) -> RendererResult<bool> {
         unsafe {
             let capture_buffer = self.debug_capture.as_mut().and_then(|capture| {
                 capture.is_due().then_some(capture.buffer)
@@ -6020,7 +6023,7 @@ impl OutputTarget {
                                 "earth-native: GPU fence timeout ({}x{}, ticks {:?}); skipping frame",
                                 self.extent.width, self.extent.height, self.last_gpu_ticks
                             );
-                            return Ok(());
+                            return Ok(false);
                         }
                         Err(error) => return Err(error.into()),
                     }
@@ -6062,6 +6065,21 @@ impl OutputTarget {
                 self.last_meter = None;
             }
             let hdr = self.hdr.as_ref().expect("HDR target created above");
+            if self.slow_waits.take_self_heal() {
+                // A run of slow waits means the sync state behind this
+                // swapchain is confused (driver/compositor starvation). A
+                // rebuild recreates fences and sync objects from scratch -
+                // the same recovery a service restart gives, without losing
+                // the session. Checked before acquiring: an acquired image
+                // would be left unpresented, with `image_available` holding
+                // a pending signal when the rebuild destroys it.
+                eprintln!(
+                    "earth-native: self-healing swapchain for {}x{} after repeated slow GPU waits",
+                    self.extent.width, self.extent.height
+                );
+                self.needs_recreate = true;
+                return Ok(false);
+            }
             // Non-blocking acquire: timeout 0 polls the compositor for an
             // image without stalling the render thread or churning the
             // swapchain. When the compositor is starving (not releasing
@@ -6082,30 +6100,17 @@ impl OutputTarget {
                 Ok(image) => image,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                     self.needs_recreate = true;
-                    return Ok(());
+                    return Ok(false);
                 }
                 Err(vk::Result::NOT_READY) | Err(vk::Result::TIMEOUT) => {
-                    // Compositor is holding all images; skip this frame. The
-                    // next timer tick acquires again.
-                    return Ok(());
+                    // Compositor is holding all images; skip this frame and
+                    // report it unpresented so the caller keeps the frame
+                    // dirty and the next timer tick acquires again.
+                    return Ok(false);
                 }
                 Err(error) => return Err(error.into()),
             };
             self.needs_recreate |= suboptimal;
-            if self.slow_waits.take_self_heal() {
-                // A run of slow waits means the sync state behind this
-                // swapchain is confused (driver/compositor starvation). A
-                // rebuild recreates fences and sync objects from scratch -
-                // the same recovery a service restart gives, without losing
-                // the session. The fence we just waited on is still
-                // signalled, so the normal frame path below stays correct.
-                eprintln!(
-                    "earth-native: self-healing swapchain for {}x{} after repeated slow GPU waits",
-                    self.extent.width, self.extent.height
-                );
-                self.needs_recreate = true;
-                return Ok(());
-            }
             device.device.reset_fences(&[self.in_flight])?;
             let command_buffer = self.command_buffers[image_index as usize];
             device
@@ -6467,16 +6472,21 @@ impl OutputTarget {
                 .wait_semaphores(&signal_semaphores)
                 .swapchains(&swapchains)
                 .image_indices(&image_indices);
-            match device
+            // ash reports SUBOPTIMAL_KHR as `Ok(true)`, never as an error.
+            let presented = match device
                 .swapchain_loader
                 .queue_present(device.queue, &present_info)
             {
-                Ok(_) => {}
-                Err(vk::Result::SUBOPTIMAL_KHR) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                Ok(suboptimal) => {
+                    self.needs_recreate |= suboptimal;
+                    true
+                }
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                     self.needs_recreate = true;
+                    false
                 }
                 Err(error) => return Err(error.into()),
-            }
+            };
             if capture_buffer.is_some() {
                 match device
                     .device
@@ -6504,8 +6514,8 @@ impl OutputTarget {
                     Err(error) => return Err(error.into()),
                 }
             }
+            Ok(presented)
         }
-        Ok(())
     }
 
     fn earth_scissor(&self, uniforms: FrameUniforms, body_selector: f32) -> Option<vk::Rect2D> {
