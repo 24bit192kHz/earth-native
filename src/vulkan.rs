@@ -52,6 +52,28 @@ fn vk_result(error: &(dyn std::error::Error + 'static)) -> Option<vk::Result> {
     None
 }
 
+/// Runs its cleanup when dropped unless `disarm`ed: releases a partially
+/// built Vulkan object on every early return of a constructor.
+struct OnError<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> OnError<F> {
+    fn new(cleanup: F) -> Self {
+        Self(Some(cleanup))
+    }
+
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl<F: FnOnce()> Drop for OnError<F> {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.0.take() {
+            cleanup();
+        }
+    }
+}
+
 fn is_device_lost(error: &(dyn std::error::Error + 'static)) -> bool {
     vk_result(error) == Some(vk::Result::ERROR_DEVICE_LOST)
 }
@@ -120,6 +142,33 @@ const TIMESTAMP_OUTPUT_SLOTS: u32 = 32;
 // GPU timing is a diagnostics side channel for the status line, sampled once
 // every N presented frames per output instead of every frame.
 const TIMESTAMP_SAMPLE_EVERY: u32 = 30;
+
+/// Free list of the timestamp pool's per-output slots. Output ids are
+/// Wayland global names, which keep growing across hotplugs, so
+/// `id % TIMESTAMP_OUTPUT_SLOTS` let two live outputs share (and corrupt)
+/// one slot; a slot now belongs to one output until it is destroyed.
+#[derive(Debug)]
+struct TimestampSlots {
+    free: Vec<u32>,
+}
+
+impl TimestampSlots {
+    fn new() -> Self {
+        Self { free: (0..TIMESTAMP_OUTPUT_SLOTS).rev().collect() }
+    }
+
+    /// The first query index of a free slot.
+    fn acquire(&mut self) -> Option<u32> {
+        self.free.pop().map(|slot| slot * TIMESTAMP_QUERIES_PER_OUTPUT)
+    }
+
+    fn release(&mut self, query_base: u32) {
+        let slot = query_base / TIMESTAMP_QUERIES_PER_OUTPUT;
+        if slot < TIMESTAMP_OUTPUT_SLOTS && !self.free.contains(&slot) {
+            self.free.push(slot);
+        }
+    }
+}
 const _: () = assert!(REFERENCE_SURFACE_RADIUS > 0.0);
 const _: () = assert!(REFERENCE_SURFACE_RADIUS < REFERENCE_ATMOSPHERE_RADIUS);
 
@@ -827,8 +876,9 @@ struct DeviceState {
     queue: vk::Queue,
     command_pool: vk::CommandPool,
     // Shared GPU timing pool; each OutputTarget owns TIMESTAMP_QUERIES_PER_OUTPUT
-    // slots at (output_id % TIMESTAMP_OUTPUT_SLOTS) * TIMESTAMP_QUERIES_PER_OUTPUT.
+    // queries from a slot handed out by `timestamp_slots`.
     timestamp_pool: vk::QueryPool,
+    timestamp_slots: TimestampSlots,
     timestamp_period_ns: f32,
     swapchain_loader: ash::khr::swapchain::Device,
     pipeline: Option<Pipeline>,
@@ -1648,8 +1698,9 @@ struct OutputTarget {
     debug_capture: Option<DebugCapture>,
     output_name: String,
     capture_supported: bool,
-    // Slot in DeviceState::timestamp_pool owned by this output.
-    query_base: u32,
+    // First query of this output's slot in DeviceState::timestamp_pool
+    // (None once every slot is taken: the output is then not timed).
+    query_base: Option<u32>,
     // Raw ticks from the last completed frame: [frame top, after star draw,
     // after Earth draw]. Multiply by DeviceState::timestamp_period_ns.
     /// Frame top, after stars, after the Earth, after the camera stage.
@@ -2114,6 +2165,11 @@ impl Renderer {
                 loader.create_xcb_surface(&create_info, None)?
             }
         };
+        // Until the output is stored, an early return must release the
+        // surface (and the swapchain once it exists): a leaked one makes the
+        // retry on the same window fail with NATIVE_WINDOW_IN_USE.
+        let surface_loader = self.surface_loader.clone();
+        let surface_guard = OnError::new(move || unsafe { surface_loader.destroy_surface(surface, None) });
         self.ensure_device(surface)?;
         let device = self
             .device
@@ -2130,10 +2186,15 @@ impl Renderer {
             &self.debug_scene_name,
         )?;
         target.output_name = output_name.to_owned();
-        target.query_base =
-            (output_id % TIMESTAMP_OUTPUT_SLOTS) * TIMESTAMP_QUERIES_PER_OUTPUT;
-        self.ensure_pipeline(target.format)?;
+        if let Err(error) = self.ensure_pipeline(target.format) {
+            let device = self.device.as_ref().expect("device initialized for a Vulkan surface");
+            target.destroy(&device.device, device.command_pool, &device.swapchain_loader);
+            return Err(error);
+        }
+        let device = self.device.as_mut().expect("device initialized for a Vulkan surface");
+        target.query_base = device.timestamp_slots.acquire();
         self.outputs.insert(output_id, target);
+        surface_guard.disarm();
         Ok(())
     }
 
@@ -2181,12 +2242,15 @@ impl Renderer {
 
     pub fn destroy_output(&mut self, output_id: u32) {
         self.suspended_outputs.remove(&output_id);
-        let Some(device) = self.device.as_ref() else {
+        let Some(device) = self.device.as_mut() else {
             return;
         };
         let Some(target) = self.outputs.remove(&output_id) else {
             return;
         };
+        if let Some(query_base) = target.query_base {
+            device.timestamp_slots.release(query_base);
+        }
         unsafe {
             let _ = device.device.device_wait_idle();
             let surface = target.surface;
@@ -2699,11 +2763,26 @@ impl Renderer {
         let command_pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(queue_family)
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
-        let command_pool = unsafe { device.create_command_pool(&command_pool_info, None)? };
+        let command_pool = match unsafe { device.create_command_pool(&command_pool_info, None) } {
+            Ok(pool) => pool,
+            Err(error) => {
+                unsafe { device.destroy_device(None) };
+                return Err(error.into());
+            }
+        };
         let timestamp_pool_info = vk::QueryPoolCreateInfo::default()
             .query_type(vk::QueryType::TIMESTAMP)
             .query_count(TIMESTAMP_OUTPUT_SLOTS * TIMESTAMP_QUERIES_PER_OUTPUT);
-        let timestamp_pool = unsafe { device.create_query_pool(&timestamp_pool_info, None)? };
+        let timestamp_pool = match unsafe { device.create_query_pool(&timestamp_pool_info, None) } {
+            Ok(pool) => pool,
+            Err(error) => {
+                unsafe {
+                    device.destroy_command_pool(command_pool, None);
+                    device.destroy_device(None);
+                }
+                return Err(error.into());
+            }
+        };
         let timestamp_period_ns = unsafe {
             self.instance
                 .get_physical_device_properties(physical_device)
@@ -2719,6 +2798,7 @@ impl Renderer {
             queue,
             command_pool,
             timestamp_pool,
+            timestamp_slots: TimestampSlots::new(),
             timestamp_period_ns,
             swapchain_loader,
             pipeline: None,
@@ -2839,32 +2919,27 @@ impl Renderer {
             descriptor_pool: pipeline.star_descriptor_pool,
             descriptor_set_layout: pipeline.star_descriptor_set_layout,
         };
-        let star_texture = if uses_textured_celestial_pass(
-            star_panorama.is_some(),
-            moon_preview.is_some(),
-        ) || planet_previews.any()
-        {
-            match PinnedStarTexture::create(
-                &device.device,
-                &star_resources,
-                star_panorama,
-                moon_preview,
-                self.current_body,
-                planet_previews,
-                saturn_ring_preview,
-            ) {
-                Ok(texture) => Some(texture),
-                Err(error) => {
-                    unsafe { pipeline.destroy(&device.device) };
-                    return Err(error);
-                }
+        // Each resource is released again if a later one fails, so a
+        // retry on the next output configure starts clean instead of
+        // leaking the previous attempt's textures.
+        let mut star_texture = None;
+        let mut day_color_textures = None;
+        let mut vt: Option<VirtualTexture> = None;
+        let mut static_texture = None;
+        let built = (|| -> RendererResult<Vec<PinnedBgraTexture>> {
+            if uses_textured_celestial_pass(star_panorama.is_some(), moon_preview.is_some()) || planet_previews.any() {
+                star_texture = Some(PinnedStarTexture::create(
+                    &device.device,
+                    &star_resources,
+                    star_panorama,
+                    moon_preview,
+                    self.current_body,
+                    planet_previews,
+                    saturn_ring_preview,
+                )?);
             }
-        } else {
-            None
-        };
-        let day_color_textures = match day_color {
-            Some(hemispheres) => {
-                match PinnedDayColorTextures::create(
+            day_color_textures = Some(match day_color {
+                Some(hemispheres) => PinnedDayColorTextures::create(
                     &device.device,
                     &star_resources,
                     hemispheres,
@@ -2874,60 +2949,49 @@ impl Renderer {
                     tiling_noise,
                     desert_cloud_mask,
                     height_preview,
-                ) {
-                    Ok(textures) => Some(textures),
-                    Err(error) => {
-                        unsafe {
-                            if let Some(texture) = star_texture.as_ref() {
-                                texture.destroy(&device.device);
-                            }
-                            pipeline.destroy(&device.device);
-                        }
-                        return Err(error);
-                    }
-                }
-            }
-            None => Some(PinnedDayColorTextures::create_fallback(&device.device, &star_resources)?),
-        };
-        let vt = VirtualTexture::create_disabled(
-            &device.device,
-            &self.instance,
-            device.physical_device,
-            device.queue,
-            device.command_pool,
-            pipeline.vt_descriptor_pool,
-            pipeline.vt_descriptor_set_layout,
-            memory_properties,
-            self.vt_config,
-            VtKind::Day,
-            None,
-        )?;
-        // Always created (1x1 and disabled without the file): the shader
-        // statically uses bindings 3-7 of the day VT's set.
-        let mut vt = vt;
-        let static_texture = match VirtualTexture::create_disabled(
-            &device.device,
-            &self.instance,
-            device.physical_device,
-            device.queue,
-            device.command_pool,
-            pipeline.vt_descriptor_pool,
-            pipeline.vt_descriptor_set_layout,
-            memory_properties,
-            self.static_vt_config,
-            VtKind::Static,
-            Some(vt.descriptor_set),
-        ) {
-            Ok(texture) => texture,
-            Err(error) => {
-                unsafe { vt.destroy(&device.device, device.command_pool) };
-                return Err(error);
-            }
-        };
-        let sky_luts = match upload_sky_luts(&device.device, &star_resources) {
+                )?,
+                None => PinnedDayColorTextures::create_fallback(&device.device, &star_resources)?,
+            });
+            let day_vt = vt.insert(VirtualTexture::create_disabled(
+                &device.device,
+                &self.instance,
+                device.physical_device,
+                device.queue,
+                device.command_pool,
+                pipeline.vt_descriptor_pool,
+                pipeline.vt_descriptor_set_layout,
+                memory_properties,
+                self.vt_config,
+                VtKind::Day,
+                None,
+            )?);
+            // Always created (1x1 and disabled without the file): the shader
+            // statically uses bindings 3-7 of the day VT's set.
+            static_texture = Some(VirtualTexture::create_disabled(
+                &device.device,
+                &self.instance,
+                device.physical_device,
+                device.queue,
+                device.command_pool,
+                pipeline.vt_descriptor_pool,
+                pipeline.vt_descriptor_set_layout,
+                memory_properties,
+                self.static_vt_config,
+                VtKind::Static,
+                Some(day_vt.descriptor_set),
+            )?);
+            upload_sky_luts(&device.device, &star_resources)
+        })();
+        let sky_luts = match built {
             Ok(luts) => luts,
             Err(error) => {
                 unsafe {
+                    if let Some(mut texture) = static_texture {
+                        texture.destroy(&device.device, device.command_pool);
+                    }
+                    if let Some(mut texture) = vt {
+                        texture.destroy(&device.device, device.command_pool);
+                    }
                     if let Some(textures) = day_color_textures.as_ref() {
                         textures.destroy(&device.device);
                     }
@@ -2954,8 +3018,8 @@ impl Renderer {
         device.sky_luts = sky_luts;
         device.star_texture = star_texture;
         device.day_color_textures = day_color_textures;
-        device.virtual_texture = Some(vt);
-        device.static_texture = Some(static_texture);
+        device.virtual_texture = vt;
+        device.static_texture = static_texture;
         device.pipeline = Some(pipeline);
         Ok(())
     }
@@ -3022,8 +3086,7 @@ impl Renderer {
             new.resume_scene = old.resume_scene.clone();
         }
         let old_target = std::mem::replace(target, replacement);
-        target.query_base =
-            (output_id % TIMESTAMP_OUTPUT_SLOTS) * TIMESTAMP_QUERIES_PER_OUTPUT;
+        target.query_base = old_target.query_base;
         unsafe {
             old_target.destroy_swapchain_resources(
                 &device.device,
@@ -4158,19 +4221,30 @@ impl PinnedPlanetTextures {
             [0, 0, 0, 255],
             "planet albedo",
         )?;
-        let ring = if body == crate::body::Body::Saturn {
-            match saturn_ring_preview {
+        let ring = (|| -> RendererResult<PinnedBgraTexture> {
+            match saturn_ring_preview.filter(|_| body == crate::body::Body::Saturn) {
                 Some(preview) => {
                     let source = preview.texture();
                     let mapped = source.map_payload()?;
-                    PinnedBgraTexture::create_from_preview(device, &self.resources, STAR_PANORAMA_FORMAT, vk::SamplerAddressMode::CLAMP_TO_EDGE, source, mapped.bytes(), "saturn ring")?
+                    PinnedBgraTexture::create_from_preview(device, &self.resources, STAR_PANORAMA_FORMAT, vk::SamplerAddressMode::CLAMP_TO_EDGE, source, mapped.bytes(), "saturn ring")
                 }
-                None => Self::create_fallback(device, &self.resources)?,
+                None => Self::create_fallback(device, &self.resources),
             }
-        } else {
-            Self::create_fallback(device, &self.resources)?
+        })();
+        let ring = match ring {
+            Ok(ring) => ring,
+            Err(error) => {
+                unsafe { albedo.destroy(device) };
+                return Err(error);
+            }
         };
-        unsafe { device.queue_wait_idle(self.resources.queue)? };
+        if let Err(error) = unsafe { device.queue_wait_idle(self.resources.queue) } {
+            unsafe {
+                albedo.destroy(device);
+                ring.destroy(device);
+            }
+            return Err(error.into());
+        }
         let infos = {
             let old_albedo = std::mem::replace(&mut self.albedo, albedo);
             let old_ring = std::mem::replace(&mut self.ring, ring);
@@ -5991,7 +6065,7 @@ impl OutputTarget {
             debug_capture: None,
             output_name: debug_output_name.unwrap_or("output").to_owned(),
             capture_supported,
-            query_base: 0,
+            query_base: None,
             last_gpu_ticks: [0; 4],
             // Presented-frame counter; queries are written+read only when
             // `query_clock % TIMESTAMP_SAMPLE_EVERY == 0`, otherwise the last
@@ -6165,14 +6239,15 @@ impl OutputTarget {
             // that wrote these queries) has completed, so the prior frame's
             // GPU timing can be read back before this frame reuses the slots.
             // Sampled 1/N frames; in between the last sample stays put.
-            let sample_gpu = self.query_clock % TIMESTAMP_SAMPLE_EVERY == 0;
+            let query_base = self.query_base.unwrap_or(0);
+            let sample_gpu = self.query_base.is_some() && self.query_clock % TIMESTAMP_SAMPLE_EVERY == 0;
             let mut ticks = [0u64; TIMESTAMP_QUERIES_PER_OUTPUT as usize];
             if self.query_pending
                 && device
                 .device
                 .get_query_pool_results(
                     device.timestamp_pool,
-                    self.query_base,
+                    query_base,
                     &mut ticks,
                     vk::QueryResultFlags::TYPE_64,
                 )
@@ -6258,14 +6333,14 @@ impl OutputTarget {
                 device.device.cmd_reset_query_pool(
                     command_buffer,
                     device.timestamp_pool,
-                    self.query_base,
+                    query_base,
                     TIMESTAMP_QUERIES_PER_OUTPUT,
                 );
                 device.device.cmd_write_timestamp(
                     command_buffer,
                     vk::PipelineStageFlags::TOP_OF_PIPE,
                     device.timestamp_pool,
-                    self.query_base,
+                    query_base,
                 );
             }
             let range = vk::ImageSubresourceRange::default()
@@ -6390,7 +6465,7 @@ impl OutputTarget {
                     command_buffer,
                     vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
                     device.timestamp_pool,
-                    self.query_base + 1,
+                    query_base + 1,
                 );
             }
             if let Some(earth_scissor) = self.earth_scissor(uniforms, body_selector) {
@@ -6430,7 +6505,7 @@ impl OutputTarget {
                     command_buffer,
                     vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
                     device.timestamp_pool,
-                    self.query_base + 2,
+                    query_base + 2,
                 );
             }
             hdr.record_resolve(&device.device, command_buffer);
@@ -6493,7 +6568,7 @@ impl OutputTarget {
                     command_buffer,
                     vk::PipelineStageFlags::BOTTOM_OF_PIPE,
                     device.timestamp_pool,
-                    self.query_base + 3,
+                    query_base + 3,
                 );
             }
             if let Some(capture_buffer) = capture_buffer {
@@ -7268,7 +7343,7 @@ mod tests {
             debug_capture: None,
             output_name: "test".to_owned(),
             capture_supported: false,
-            query_base: 0,
+            query_base: None,
             last_gpu_ticks: [0; 4],
             query_clock: 0,
             query_pending: false,
@@ -7299,6 +7374,39 @@ mod tests {
         target.retry_at = Some(Instant::now());
         target.record_recovery(1);
         assert!(target.failure.is_none() && !target.surface_lost && target.retry_at.is_none());
+    }
+
+    #[test]
+    fn timestamp_slots_never_share_a_slot_across_hotplugs() {
+        let mut slots = TimestampSlots::new();
+        // Wayland global names 7 and 39 collided under `id % 32`.
+        let first = slots.acquire().unwrap();
+        let second = slots.acquire().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first % TIMESTAMP_QUERIES_PER_OUTPUT, 0);
+        // Unplug the first output, plug many: every live output keeps its own slot.
+        slots.release(first);
+        slots.release(first);
+        let mut live = vec![second];
+        while let Some(base) = slots.acquire() {
+            assert!(!live.contains(&base));
+            assert!(base + TIMESTAMP_QUERIES_PER_OUTPUT <= TIMESTAMP_OUTPUT_SLOTS * TIMESTAMP_QUERIES_PER_OUTPUT);
+            live.push(base);
+        }
+        assert_eq!(live.len(), TIMESTAMP_OUTPUT_SLOTS as usize);
+        // Exhausted: the next output is simply not timed.
+        assert_eq!(slots.acquire(), None);
+    }
+
+    #[test]
+    fn on_error_guard_runs_only_when_not_disarmed() {
+        let ran = std::cell::Cell::new(0);
+        {
+            let _guard = OnError::new(|| ran.set(ran.get() + 1));
+        }
+        assert_eq!(ran.get(), 1);
+        OnError::new(|| ran.set(ran.get() + 1)).disarm();
+        assert_eq!(ran.get(), 1);
     }
 
     #[test]
