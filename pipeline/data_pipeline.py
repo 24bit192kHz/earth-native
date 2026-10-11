@@ -1015,17 +1015,24 @@ def weather():
                         "channels": {"r": "cloud fraction * (1-exp(-75 * column cloud water kg/m2))", "g": "CAPE / 4000 J/kg", "b": "log1p(precipitation mm/h) / log(51)", "a": "OVATION aurora probability / 100 percent"},
                         **clouds_meta}
             atomic_json(existing_path, metadata)
-            snapshots = sorted(path for path in existing_path.parent.iterdir()
-                               if path.is_dir() and re.fullmatch(r"\d{8}T\d{2}-\d{10}", path.name))
+            # Oldest first by creation time (the unix suffix), not by name: after
+            # a fallback to an older cycle the generation just written sorts
+            # before the newer cycle's by name.
+            snapshots = sorted((path for path in existing_path.parent.iterdir()
+                                if path.is_dir() and re.fullmatch(r"\d{8}T\d{2}-\d{10}", path.name)),
+                               key=lambda path: (int(path.name.rsplit("-", 1)[1]), path.name))
             owned = {"fields.bgra", "fields.bgra.json", "clouds.bgra", "clouds.bgra.json"}
             # One previous generation covers a reload in progress. A cloud
             # observation retained after fetch failures may live in an older
             # generation; protect that one until replaced or six hours old.
-            retained_generation = Path(clouds_meta["clouds_texture"]).parent if clouds_meta else None
+            # The generation current.json points at is never removed.
+            protected = {generation, Path(metadata["texture"]).parent}
+            if clouds_meta:
+                protected.add(Path(clouds_meta["clouds_texture"]).parent)
             previews = [path for path in existing_path.parent.iterdir()
                         if path.is_dir() and re.fullmatch(r"preview-kp[\d.]+-\d{10}", path.name)]
             for obsolete in snapshots[:-2] + previews:
-                if obsolete == retained_generation:
+                if obsolete in protected:
                     continue
                 names = {path.name for path in obsolete.iterdir()}
                 if {"fields.bgra", "fields.bgra.json"} <= names <= owned:

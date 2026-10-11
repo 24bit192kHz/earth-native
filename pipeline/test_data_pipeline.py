@@ -51,6 +51,49 @@ class DataPipelineTests(unittest.TestCase):
             self.assertNotIn("clouds_texture", expired)
             self.assertFalse(old.exists())
 
+    def test_generation_written_after_a_cycle_fallback_survives_cleanup(self):
+        # The newest cycle is not published yet, so the update falls back to
+        # an older one: its generation name sorts before the newer cycle's
+        # generations but is the one current.json now points at.
+        from datetime import datetime, timezone
+        now = datetime(2026, 10, 5, 12, 30, tzinfo=timezone.utc)
+        fallback = datetime(2026, 10, 5, 6, tzinfo=timezone.utc)
+        index = "\n".join([
+            "1:0:d=x:TCDC:entire atmosphere:anl:", "2:100:d=x:CAPE:surface:anl:",
+            "3:400:d=x:PRATE:surface:anl:",
+            "4:600:d=x:CWAT:entire atmosphere (considered as a single layer):anl:",
+            "5:900:d=x:LCDC:low cloud layer:anl:", "6:1000:d=x:TMP:surface:anl:"])
+
+        def download(url, **_):
+            if "/12/atmos/" in url:
+                raise OSError("cycle not published yet")
+            return index.encode()
+        with tempfile.TemporaryDirectory() as directory, patch.object(pipeline, "DATA", Path(directory)), \
+                patch.object(pipeline, "datetime") as clock, \
+                patch.object(pipeline, "download", side_effect=download), \
+                patch.object(pipeline, "aurora_field", return_value=(np.zeros((720, 1440), np.uint8), 0)), \
+                patch.object(pipeline, "aerosol_field", side_effect=OSError("offline")), \
+                patch.object(pipeline, "sea_ice_field", side_effect=OSError("offline")), \
+                patch.object(pipeline, "live_clouds", side_effect=OSError("offline")):
+            clock.now.return_value = now
+            root = Path(directory) / "weather"
+            # Two generations of a 12 UTC cycle from an earlier (since
+            # withdrawn) publication; current.json points at the newer one.
+            for stamp in (1791190000, 1791195000):
+                fields = pipeline.preview(root / f"20261005T12-{stamp}", "fields", np.zeros((720, 1440, 3), np.uint8))
+            np.save(root / "gfs-low-cloud.npy", np.zeros((720, 1440), np.float16))
+            np.save(root / "gfs-fields.npy", np.zeros((720, 1440, 3), np.uint8))
+            pipeline.atomic_json(root / "current.json", dict(
+                packing_version=4, valid_unix_utc=int(fallback.timestamp()),
+                texture=str(root / f"20261005T12-1791195000" / fields["file"]), sha256=fields["sha256"]))
+            result = pipeline.weather()
+            self.assertEqual(result["valid_unix_utc"], int(fallback.timestamp()))
+            self.assertTrue(Path(result["texture"]).is_file())
+            # The previous generation stays for a reload in progress; the
+            # oldest goes.
+            self.assertTrue((root / "20261005T12-1791195000").is_dir())
+            self.assertFalse((root / "20261005T12-1791190000").exists())
+
     def test_corrupt_or_missing_cloud_payload_is_not_retained(self):
         from datetime import datetime, timezone
         now = datetime(2026, 10, 5, 12, tzinfo=timezone.utc)
