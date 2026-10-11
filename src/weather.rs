@@ -66,7 +66,13 @@ impl WeatherState {
     }
 
     fn verify_clouds(&self) -> Result<(), Box<dyn std::error::Error>> {
-        let (Some(path), Some(sha256)) = (&self.clouds_texture, &self.clouds_sha256) else { return Ok(()); };
+        // Both or neither: a texture without its checksum is never trusted.
+        let (path, sha256) = match (&self.clouds_texture, &self.clouds_sha256) {
+            (Some(path), Some(sha256)) => (path, sha256),
+            (None, None) => return Ok(()),
+            (Some(_), None) => return Err("cloud texture has no clouds_sha256".into()),
+            (None, Some(_)) => return Err("clouds_sha256 has no cloud texture".into()),
+        };
         let file = fs::File::open(path)?;
         if file.metadata()?.len() != 4096 * 2048 * 4 {
             return Err("cloud payload size mismatch".into());
@@ -243,6 +249,19 @@ mod tests {
         assert!((lat - 68.0).abs() < 1.5 && (lon - 18.0).abs() < 1.5, "{lat} {lon}");
         assert!((probability - 120.0 / 255.0).abs() < 0.02);
     }
+    #[test]
+    fn live_clouds_need_both_texture_and_checksum() {
+        let mut state = WeatherState { source: "NOAA-GFS".into(), kind: "model-analysis".into(),
+            valid_unix_utc: 100000, aurora_unix_utc: 0, texture: PathBuf::new(), sha256: "a".repeat(64), width: 1440, height: 720,
+            clouds_texture: None, clouds_sha256: None, clouds_unix_utc: 0, aerosol_unix_utc: 0, sea_ice_unix_utc: 0 };
+        assert!(state.verify_clouds().is_ok(), "no live clouds is valid");
+        state.clouds_texture = Some(PathBuf::from("/nonexistent/clouds.bgra"));
+        assert!(state.verify_clouds().is_err(), "an unchecked cloud texture must be rejected");
+        state.clouds_texture = None;
+        state.clouds_sha256 = Some("a".repeat(64));
+        assert!(state.verify_clouds().is_err(), "a checksum without a texture is malformed");
+    }
+
     #[test]
     fn weather_age_does_not_disguise_stale_or_future_data() {
         let state = WeatherState { source: "NOAA-GFS".into(), kind: "model-analysis".into(),
