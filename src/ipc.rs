@@ -381,34 +381,81 @@ pub fn selected_monitor() -> io::Result<String> {
 
 /// How long `start` waits for a live daemon to answer.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+/// The daemon log is rotated once (to `.log.1`) past this size at start.
+const LOG_ROTATE_BYTES: u64 = 5 << 20;
+
+/// `$XDG_STATE_HOME/earth-native/earth-native.log`, default
+/// `~/.local/state/earth-native/earth-native.log`.
+fn log_path_for(xdg_state_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    let state = match xdg_state_home.filter(|value| !value.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => PathBuf::from(home.filter(|value| !value.is_empty())?).join(".local/state"),
+    };
+    Some(state.join("earth-native/earth-native.log"))
+}
+
+pub fn log_path() -> Option<PathBuf> {
+    log_path_for(env::var_os("XDG_STATE_HOME"), env::var_os("HOME"))
+}
+
+/// Open the log for appending, creating its directory and moving a log
+/// past `LOG_ROTATE_BYTES` aside first.
+fn open_log(path: &Path) -> io::Result<fs::File> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    if fs::metadata(path).is_ok_and(|metadata| metadata.len() > LOG_ROTATE_BYTES) {
+        let mut rotated = path.as_os_str().to_owned();
+        rotated.push(".1");
+        fs::rename(path, rotated)?;
+    }
+    fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path)
+}
 
 pub fn start_daemon(debug: bool) -> Result<String, Box<dyn std::error::Error>> {
     let deadline = Instant::now() + STARTUP_TIMEOUT;
-    let mut spawned = false;
+    let log = log_path();
+    let see_log = log.as_ref().map(|path| format!(" (see {})", path.display())).unwrap_or_default();
+    let mut child: Option<std::process::Child> = None;
     loop {
         if let Ok(status) = request(Request::Status) {
             return Ok(status);
         }
-        // A daemon that holds the lock but does not answer yet is still
-        // loading (or is a stopping one about to release it): wait for it
-        // instead of spawning a second instance.
-        if !spawned && !instance_running() {
-            let executable = env::current_exe()?;
-            let mut command = Command::new(executable);
-            command.arg("serve");
-            if debug {
-                command.arg("--debug");
+        match &mut child {
+            Some(child) => {
+                if let Some(exit) = child.try_wait()? {
+                    return Err(format!("earth-native exited during startup ({exit}){see_log}").into());
+                }
             }
-            command
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()?;
-            spawned = true;
+            // A daemon that holds the lock but does not answer yet is still
+            // loading (or is a stopping one about to release it): wait for it
+            // instead of spawning a second instance.
+            None if !instance_running() => {
+                let executable = env::current_exe()?;
+                let mut command = Command::new(executable);
+                command.arg("serve");
+                if debug {
+                    command.arg("--debug");
+                }
+                let output = match log.as_deref().map(open_log) {
+                    Some(Ok(file)) => Some(file),
+                    Some(Err(error)) => {
+                        eprintln!("earth-native: cannot open log{see_log}: {error}");
+                        None
+                    }
+                    None => None,
+                };
+                let (stdout, stderr) = match output {
+                    Some(file) => (file.try_clone()?.into(), file.into()),
+                    None => (std::process::Stdio::null(), std::process::Stdio::null()),
+                };
+                child = Some(command.stdin(std::process::Stdio::null()).stdout(stdout).stderr(stderr).spawn()?);
+            }
+            None => {}
         }
         if Instant::now() >= deadline {
             let state = if instance_running() { "is still starting" } else { "did not start" };
-            return Err(format!("earth-native {state} after {} s", STARTUP_TIMEOUT.as_secs()).into());
+            return Err(format!("earth-native {state} after {} s{see_log}", STARTUP_TIMEOUT.as_secs()).into());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -425,6 +472,34 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn daemon_log_follows_xdg_state_home() {
+        let home = Some(OsString::from("/home/u"));
+        assert_eq!(super::log_path_for(None, home.clone()),
+            Some(PathBuf::from("/home/u/.local/state/earth-native/earth-native.log")));
+        assert_eq!(super::log_path_for(Some(OsString::new()), home.clone()),
+            Some(PathBuf::from("/home/u/.local/state/earth-native/earth-native.log")));
+        assert_eq!(super::log_path_for(Some(OsString::from("/s")), home),
+            Some(PathBuf::from("/s/earth-native/earth-native.log")));
+        assert_eq!(super::log_path_for(None, None), None);
+    }
+
+    #[test]
+    fn daemon_log_appends_and_rotates_once() {
+        use std::io::Write;
+        let root = scratch("log");
+        let path = root.join("state/earth-native/earth-native.log");
+        writeln!(super::open_log(&path).unwrap(), "first").unwrap();
+        writeln!(super::open_log(&path).unwrap(), "second").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "first\nsecond\n");
+        fs::write(&path, vec![b'x'; super::LOG_ROTATE_BYTES as usize + 1]).unwrap();
+        writeln!(super::open_log(&path).unwrap(), "fresh").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "fresh\n");
+        assert_eq!(fs::metadata(root.join("state/earth-native/earth-native.log.1")).unwrap().len(),
+            super::LOG_ROTATE_BYTES + 1);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
