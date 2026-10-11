@@ -27,7 +27,7 @@ use crate::{
         LAYER_FLAG_CLAMP_Y, LAYER_FLAG_SRGB, LAYER_FLAG_WRAP_X,
     },
     vt_feedback::{Feedback, OutputDescriptor},
-    vt_streamer::{StreamKind, UploadJob, VirtualTextureStreamer},
+    vt_streamer::{StreamError, StreamKind, UploadJob, VirtualTextureStreamer},
     star_panorama::{
         load_optional_star_panorama, StarPanorama, StarPanoramaFormat, StarPanoramaMip,
     },
@@ -636,6 +636,9 @@ pub struct Renderer {
     /// Frame and view of the last CPU feedback pass (see `VT_FEEDBACK_INTERVAL`).
     vt_feedback_frame: u64,
     vt_feedback_view: Option<[f32; 7]>,
+    /// Last logged streaming error of the day and static VT, so a repeating
+    /// one is reported once.
+    vt_errors: [Option<String>; 2],
     debug_screenshots: bool,
     debug_scene_name: String,
     weather: Option<crate::weather::WeatherState>,
@@ -1498,19 +1501,35 @@ fn pump_vt_uploads(
             return Err("VT upload batch completed for the wrong tiles".into());
         }
         let now = Instant::now();
+        // Commit the whole batch even if one record fails: it is on the GPU.
+        let mut first_error = None;
         for (job, upload) in jobs.iter().zip(&completed) {
             if let Some(evicted) = upload.evicted {
                 streamer.residency_mut().remove(evicted);
             }
-            streamer.mark_uploaded(job, frame, now)?;
+            if let Err(error) = streamer.mark_uploaded(job, frame, now) {
+                first_error.get_or_insert(error);
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error.into());
         }
     }
+    let mut closed = None;
     if pending.is_empty() {
         // A tile can be requested again while its first upload is still
         // on the GPU; drop such duplicates instead of failing the frame.
+        // A closed worker still lets the tiles already read upload.
         let mut batch: Vec<UploadJob> = Vec::new();
         while batch.len() < VT_UPLOAD_BATCH {
-            let Some(job) = streamer.poll_one()? else { break };
+            let job = match streamer.poll_one() {
+                Ok(Some(job)) => job,
+                Ok(None) => break,
+                Err(error) => {
+                    closed = Some(error);
+                    break;
+                }
+            };
             if !texture.allocator.holds(job.key) && !batch.iter().any(|queued| queued.key == job.key) {
                 batch.push(job);
             }
@@ -1525,7 +1544,10 @@ fn pump_vt_uploads(
                 .collect();
         }
     }
-    Ok(())
+    match closed {
+        Some(error) => Err(error.into()),
+        None => Ok(()),
+    }
 }
 
 fn key_page(layer: LayerDescriptor, key: TileKey) -> (u32, u32) {
@@ -2050,6 +2072,7 @@ impl Renderer {
             vt_pending_jobs: Vec::new(),
             vt_feedback_frame: 0,
             vt_feedback_view: None,
+            vt_errors: [None, None],
             star_panorama,
             day_color,
             surface_normals,
@@ -2577,24 +2600,46 @@ impl Renderer {
     }
 
     fn process_virtual_texture(&mut self, uniforms: FrameUniforms) -> RendererResult<()> {
-        let Self { device, vt_streamer, vt_pending_jobs, static_streamer, static_pending_jobs, vt_frame, .. } = self;
+        let Self { device, vt_streamer, vt_pending_jobs, static_streamer, static_pending_jobs, vt_frame, vt_errors, .. } = self;
         let Some(device) = device.as_mut() else {
             return Ok(());
         };
         let frame = *vt_frame;
-        let pairs = [
-            (vt_streamer.as_mut(), device.virtual_texture.as_mut(), vt_pending_jobs),
-            (static_streamer.as_mut(), device.static_texture.as_mut(), static_pending_jobs),
-        ];
         let mut day_layer = None;
         let mut static_layer = None;
-        for (streamer, texture, pending) in pairs {
-            let (Some(streamer), Some(texture)) = (streamer, texture) else { continue };
+        // A streaming error costs that VT's uploads this frame, never the
+        // frame itself; only a lost device propagates.
+        let [day_error, static_error] = vt_errors;
+        for (streamer, texture, pending, last_error) in [
+            (vt_streamer, device.virtual_texture.as_mut(), vt_pending_jobs, day_error),
+            (static_streamer, device.static_texture.as_mut(), static_pending_jobs, static_error),
+        ] {
+            let (Some(stream), Some(texture)) = (streamer.as_mut(), texture) else { continue };
             if texture.layer.is_none() {
                 continue;
             }
-            streamer.dispatch_feedback(frame)?;
-            pump_vt_uploads(streamer, texture, pending, &device.device, device.queue, frame)?;
+            let streamed = stream.dispatch_feedback(frame).map_err(Into::into)
+                .and_then(|_| pump_vt_uploads(stream, texture, pending, &device.device, device.queue, frame));
+            match streamed {
+                Ok(()) => *last_error = None,
+                Err(error) if is_device_lost(error.as_ref()) => return Err(error),
+                Err(error) if matches!(error.downcast_ref::<StreamError>(), Some(StreamError::Closed)) => {
+                    // The I/O worker is gone: stop streaming. Resident tiles
+                    // stay valid; every other page samples the resident
+                    // fallback textures.
+                    eprintln!("earth-native: {:?} virtual texture disabled: {error}; rendering with the fallback textures", texture.kind);
+                    *streamer = None;
+                    pending.clear();
+                    continue;
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    if last_error.as_deref() != Some(message.as_str()) {
+                        eprintln!("earth-native: {:?} virtual-texture streaming error: {message}", texture.kind);
+                        *last_error = Some(message);
+                    }
+                }
+            }
             match texture.kind {
                 VtKind::Day => day_layer = texture.layer,
                 VtKind::Static => static_layer = texture.layer,
