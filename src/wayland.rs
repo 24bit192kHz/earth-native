@@ -1929,7 +1929,7 @@ impl Dispatch<WlPointer, ()> for NativeApp {
             wl_pointer::Event::AxisDiscrete { axis, discrete } => {
                 if state.pointer.output_id == state.controlled_output
                     && matches!(axis, WEnum::Value(wl_pointer::Axis::VerticalScroll))
-                    && state.control_zoom(-(discrete as f32) * NativeApp::INPUT_ZOOM_STEP)
+                    && state.control_zoom(-(discrete as f32) * NativeApp::input_zoom_step(state.ctrl_held))
                 {
                     state.mark_interactive();
                 }
@@ -2059,9 +2059,19 @@ impl NativeApp {
         self.turn_pov(-delta_x * degrees, delta_y * degrees)
     }
 
-    /// Zoom per wheel notch or Q/E press, in `control_zoom` steps: a tenth of
-    /// a step (~1.7 %) so the view creeps in; the IPC `zoom` keeps whole steps.
-    pub(crate) const INPUT_ZOOM_STEP: f32 = 0.1;
+    /// Zoom per wheel notch or Q/E press, in `control_zoom` steps (one step
+    /// scales by 0.84): 3 % per notch, 10 % with Ctrl held. The IPC `zoom`
+    /// keeps whole steps.
+    pub(crate) const INPUT_ZOOM_STEP: f32 = 0.174_7; // ln 0.97 / ln 0.84
+    pub(crate) const INPUT_ZOOM_STEP_CTRL: f32 = 0.604_3; // ln 0.90 / ln 0.84
+
+    pub(crate) fn input_zoom_step(ctrl_held: bool) -> f32 {
+        if ctrl_held {
+            Self::INPUT_ZOOM_STEP_CTRL
+        } else {
+            Self::INPUT_ZOOM_STEP
+        }
+    }
 
     /// Control-mode zoom, positive steps in: the window lens's field of view
     /// (8-120 degrees) from the ISS or a fixed viewpoint, else the orbit.
@@ -2123,12 +2133,12 @@ impl NativeApp {
             103 => self.keyboard_pitch = if pressed { 1.0 } else { 0.0 },
             108 => self.keyboard_pitch = if pressed { -1.0 } else { 0.0 },
             16 if pressed => {
-                if self.control_zoom(-Self::INPUT_ZOOM_STEP) {
+                if self.control_zoom(-Self::input_zoom_step(ctrl_held)) {
                     self.mark_interactive();
                 }
             }
             18 if pressed => {
-                if self.control_zoom(Self::INPUT_ZOOM_STEP) {
+                if self.control_zoom(Self::input_zoom_step(ctrl_held)) {
                     self.mark_interactive();
                 }
             }

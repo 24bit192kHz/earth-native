@@ -432,16 +432,17 @@ impl NativeApp {
                     return Ok(());
                 }
                 self.pointer.output_id = output_id;
+                let ctrl = u16::from(press.state) & u16::from(KeyButMask::CONTROL) != 0;
                 match press.detail {
                     button if button == u8::from(ButtonIndex::M1) => {
                         self.pointer.dragging = true;
                         self.pointer.last_position = Some((f64::from(press.event_x), f64::from(press.event_y)));
                         self.mark_interactive();
                     }
-                    button if button == u8::from(ButtonIndex::M4) && self.control_zoom(-NativeApp::INPUT_ZOOM_STEP) => {
+                    button if button == u8::from(ButtonIndex::M4) && self.control_zoom(-NativeApp::input_zoom_step(ctrl)) => {
                         self.mark_interactive();
                     }
-                    button if button == u8::from(ButtonIndex::M5) && self.control_zoom(NativeApp::INPUT_ZOOM_STEP) => {
+                    button if button == u8::from(ButtonIndex::M5) && self.control_zoom(NativeApp::input_zoom_step(ctrl)) => {
                         self.mark_interactive();
                     }
                     _ => {}
