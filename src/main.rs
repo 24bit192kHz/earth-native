@@ -332,6 +332,7 @@ fn serve(debug_screenshots: bool) -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
     loop_handle.insert_source(Timer::immediate(), |_, _, app| {
+        app.x11_dispatch_events();
         if let Err(error) = app.render_frame() {
             eprintln!("earth-native: render failure: {error}");
         }

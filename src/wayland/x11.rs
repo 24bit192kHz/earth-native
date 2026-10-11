@@ -36,6 +36,7 @@ use crate::{
 /// Linux X servers deliver evdev keycodes offset by 8.
 const EVDEV_OFFSET: u8 = 8;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Monitor {
     name: String,
     x: i16,
@@ -57,6 +58,10 @@ pub struct X11Parts {
     black_pixel: u32,
     windows: BTreeMap<u32, X11Window>,
     atoms: Atoms,
+    /// The monitor layout the windows were built for.
+    monitors: Vec<Monitor>,
+    /// A RandR change arrived; rebuild once the event queue is drained.
+    randr_changed: bool,
 }
 
 struct Atoms {
@@ -198,6 +203,16 @@ impl X11Parts {
                         | EventMask::KEY_RELEASE,
                 ),
         )?;
+        if let Err(error) = self.setup_window(window, monitor) {
+            let _ = connection.destroy_window(window);
+            return Err(error);
+        }
+        Ok(window)
+    }
+
+    /// EWMH desktop properties, map, and pin to the monitor.
+    fn setup_window(&self, window: Window, monitor: &Monitor) -> RendererResult<()> {
+        let connection = &self.connection;
         let atoms = &self.atoms;
         connection.change_property32(
             PropMode::REPLACE,
@@ -242,13 +257,21 @@ impl X11Parts {
                 .height(u32::from(monitor.height))
                 .stack_mode(StackMode::BELOW),
         )?;
-        Ok(window)
+        Ok(())
     }
 }
 
 impl NativeApp {
-    /// Build one desktop window per monitor and hand each to the renderer.
+    /// Build one desktop window per monitor and hand each to the renderer,
+    /// unless the monitor layout (names and geometry) is unchanged.
     fn x11_rebuild_outputs(&mut self) -> RendererResult<()> {
+        // Query first: if RandR fails, the current windows stay.
+        let Some(monitors) = self.x11.as_ref().map(X11Parts::monitors).transpose()? else {
+            return Ok(());
+        };
+        if self.x11.as_ref().is_some_and(|x11| !x11.windows.is_empty() && x11.monitors == monitors) {
+            return Ok(());
+        }
         for output_id in self.x11.as_ref().map(|x11| x11.windows.keys().copied().collect::<Vec<_>>()).unwrap_or_default() {
             self.renderer.destroy_output(output_id);
             if let Some(x11) = self.x11.as_mut() {
@@ -262,16 +285,29 @@ impl NativeApp {
         let Some(x11) = self.x11.as_mut() else {
             return Ok(());
         };
-        let monitors = x11.monitors()?;
+        x11.monitors.clear();
         let mut created = Vec::with_capacity(monitors.len());
         for (index, monitor) in monitors.iter().enumerate() {
             let output_id = index as u32 + 1;
-            let window = x11.create_window(monitor)?;
+            let window = match x11.create_window(monitor) {
+                Ok(window) => window,
+                Err(error) => {
+                    // Leave no half-built set behind; the next RandR event
+                    // (or a restart) tries again from scratch.
+                    for (output_id, window) in created {
+                        x11.windows.remove(&output_id);
+                        let _ = x11.connection.destroy_window(window);
+                    }
+                    let _ = x11.connection.flush();
+                    return Err(error);
+                }
+            };
             x11.windows.insert(output_id, X11Window { window, width: monitor.width, height: monitor.height });
             x11.set_input(output_id, false);
             created.push((output_id, window));
         }
         x11.connection.flush()?;
+        x11.monitors.clone_from(&monitors);
         for ((output_id, window), monitor) in created.into_iter().zip(&monitors) {
             self.outputs.insert(
                 output_id,
@@ -290,6 +326,40 @@ impl NativeApp {
         self.layout_dirty = true;
         self.dirty = true;
         Ok(())
+    }
+
+    /// Handle every X event queued so far, then apply coalesced RandR
+    /// changes with one rebuild. Vulkan's WSI shares the XCB connection and
+    /// can pull events into libxcb's queue without the fd turning readable,
+    /// so the render timer calls this too: a non-blocking poll, no-op
+    /// without X11.
+    pub fn x11_dispatch_events(&mut self) {
+        let mut handled = false;
+        loop {
+            let event = match self.x11.as_ref().map(|x11| x11.connection.poll_for_event()) {
+                Some(Ok(Some(event))) => event,
+                Some(Ok(None)) | None => break,
+                Some(Err(error)) => {
+                    eprintln!("earth-native: X connection error: {error}");
+                    self.request_stop();
+                    return;
+                }
+            };
+            handled = true;
+            if let Err(error) = self.x11_handle_event(event) {
+                eprintln!("earth-native: X event handling failed: {error}");
+            }
+        }
+        if self.x11.as_mut().is_some_and(|x11| std::mem::take(&mut x11.randr_changed)) {
+            if let Err(error) = self.x11_rebuild_outputs() {
+                eprintln!("earth-native: X monitor rebuild failed: {error}");
+            }
+        }
+        if handled {
+            if let Some(x11) = self.x11.as_ref() {
+                let _ = x11.connection.flush();
+            }
+        }
     }
 
     fn x11_configure_surface(&mut self, output_id: u32, window: Window, width: u16, height: u16, name: &str) {
@@ -322,7 +392,11 @@ impl NativeApp {
 
     fn x11_handle_event(&mut self, event: Event) -> RendererResult<()> {
         match event {
-            Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => self.x11_rebuild_outputs()?,
+            Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => {
+                if let Some(x11) = self.x11.as_mut() {
+                    x11.randr_changed = true;
+                }
+            }
             Event::ConfigureNotify(configure) => {
                 let Some(output_id) = self.x11_output_for_window(configure.window) else {
                     return Ok(());
@@ -429,29 +503,15 @@ pub fn attach(app: &mut NativeApp, handle: &LoopHandle<'static, NativeApp>) -> R
         black_pixel,
         windows: BTreeMap::new(),
         atoms,
+        monitors: Vec::new(),
+        randr_changed: false,
     });
     app.x11_rebuild_outputs()?;
     // SAFETY: the fd belongs to the XCB connection owned by `app.x11`, which
     // lives until the event loop (and this source) is dropped at shutdown.
     let source = Generic::new(unsafe { FdWrapper::new(fd) }, Interest::READ, Mode::Level);
     handle.insert_source(source, |_, _, app: &mut NativeApp| {
-        loop {
-            let event = match app.x11.as_ref().map(|x11| x11.connection.poll_for_event()) {
-                Some(Ok(Some(event))) => event,
-                Some(Ok(None)) | None => break,
-                Some(Err(error)) => {
-                    eprintln!("earth-native: X connection error: {error}");
-                    app.request_stop();
-                    break;
-                }
-            };
-            if let Err(error) = app.x11_handle_event(event) {
-                eprintln!("earth-native: X event handling failed: {error}");
-            }
-        }
-        if let Some(x11) = app.x11.as_ref() {
-            let _ = x11.connection.flush();
-        }
+        app.x11_dispatch_events();
         Ok(PostAction::Continue)
     })?;
     Ok(())
