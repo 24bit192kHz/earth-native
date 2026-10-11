@@ -5,13 +5,14 @@ use ash::vk;
 use crate::{camera::SCENE_EARTH_RADIUS, earthvt::TileKey};
 
 use super::{
-    post, unrecoverable_render_error, validate_pinned_bgra_image_support, vk_result, LogicalRect,
-    OnError, OutputTarget, Renderer, SlowWaitTracker, TimestampSlots, REFERENCE_ATMOSPHERE_RADIUS,
-    REFERENCE_SURFACE_RADIUS, SELF_HEAL_CONSECUTIVE_SLOW_WAITS, SLOW_WAIT_THRESHOLD_MS,
-    TIMESTAMP_OUTPUT_SLOTS, TIMESTAMP_QUERIES_PER_OUTPUT,
+    post, unrecoverable_render_error, vk_result, LogicalRect, OnError, OutputTarget, Renderer,
+    SlowWaitTracker, TimestampSlots, REFERENCE_ATMOSPHERE_RADIUS, REFERENCE_SURFACE_RADIUS,
+    SELF_HEAL_CONSECUTIVE_SLOW_WAITS, SLOW_WAIT_THRESHOLD_MS, TIMESTAMP_OUTPUT_SLOTS,
+    TIMESTAMP_QUERIES_PER_OUTPUT,
 };
 use super::exposure::ExposureController;
 use super::frame::{projected_sphere_half_ndc, sky_daylight_gate, FrameUniforms, ShaderFrame};
+use super::textures::validate_pinned_bgra_image_support;
 use super::vt::{VtSlotAllocator, VtSlotState};
 
 #[test]
