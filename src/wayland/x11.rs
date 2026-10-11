@@ -364,15 +364,11 @@ impl NativeApp {
                         self.pointer.last_position = Some((f64::from(press.event_x), f64::from(press.event_y)));
                         self.mark_interactive();
                     }
-                    button if button == u8::from(ButtonIndex::M4) => {
-                        if self.control_zoom(-1.0) {
-                            self.mark_interactive();
-                        }
+                    button if button == u8::from(ButtonIndex::M4) && self.control_zoom(-1.0) => {
+                        self.mark_interactive();
                     }
-                    button if button == u8::from(ButtonIndex::M5) => {
-                        if self.control_zoom(1.0) {
-                            self.mark_interactive();
-                        }
+                    button if button == u8::from(ButtonIndex::M5) && self.control_zoom(1.0) => {
+                        self.mark_interactive();
                     }
                     _ => {}
                 }

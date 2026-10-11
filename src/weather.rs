@@ -143,7 +143,7 @@ pub fn strongest_dark_aurora(fields: &[u8], width: usize, height: usize, sun: [f
                 }
             }
             let probability = sum as f32 / (16.0 * 255.0);
-            if best.map_or(true, |(_, _, p)| probability > p) {
+            if best.is_none_or(|(_, _, p)| probability > p) {
                 best = Some((latitude, longitude, probability));
             }
         }

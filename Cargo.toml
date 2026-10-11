@@ -2,7 +2,7 @@
 name = "earth-native"
 version = "1.2.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.82"
 build = "build.rs"
 description = "Physically based live Earth and planets desktop background for Wayland and Xorg (Vulkan)"
 license = "MIT"
