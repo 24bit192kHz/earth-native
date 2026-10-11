@@ -11,14 +11,32 @@ jobs:
       - name: Toolchain and shader compiler
         run: |
           sudo apt-get update
-          sudo apt-get install -y glslc libwayland-dev pkg-config
-          rustup toolchain install stable --profile minimal
+          sudo apt-get install -y glslc libwayland-dev pkg-config shellcheck
+          rustup toolchain install stable --profile minimal --component clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            tools/earth-bake -> target
       - name: Tests
         run: cargo test --release --locked
       - name: Release build
         run: cargo build --release --locked
+      # Not -D warnings yet: existing warnings are being fixed separately.
+      # No `cargo fmt --check` either: the tree is not rustfmt-formatted.
+      - name: Clippy
+        run: cargo clippy --release --locked --all-targets
+      - name: Texture baker build
+        run: cargo build --manifest-path tools/earth-bake/Cargo.toml --locked
+      - name: Shell scripts
+        run: shellcheck install.sh uninstall.sh tools/package-release
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pipeline/requirements.txt
+      - name: Pipeline dependencies
+        run: python -m pip install --quiet -r pipeline/requirements.txt
       - name: Pipeline unit tests
-        run: |
-          python3 -m pip install --quiet numpy pillow
-          cd pipeline && python3 -m unittest -k block_compression -k polar -k preview -k resize -k atomic -k range -k gmgsi -k seam -k satellite test_data_pipeline
+        working-directory: pipeline
+        run: python -m unittest -v test_data_pipeline
