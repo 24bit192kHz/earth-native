@@ -7,7 +7,8 @@ use std::{io::Cursor, mem::size_of};
 
 use ash::{util::read_spv, vk, Device};
 
-use super::{find_memory_type, find_readback_memory_type, RendererResult};
+use super::memory::{find_memory_type, find_readback_memory_type};
+use super::RendererResult;
 
 pub(super) const HDR_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 /// Exposure metering reads the first pyramid level at most this wide.
