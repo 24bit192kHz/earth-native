@@ -590,6 +590,10 @@ struct ExposureController {
     /// before it.
     stale_frames: u32,
     frame: u32,
+    /// After a cut, allow fast closing while delayed meter frames settle.
+    /// Otherwise a last night-class key in snap_frames can strand a new
+    /// twilight view several stops too bright behind the continuous limiter.
+    cut_settle_seconds: f32,
 }
 
 impl ExposureController {
@@ -600,7 +604,7 @@ impl ExposureController {
     const TIME_CONSTANT_S: f32 = 0.9;
 
     fn new() -> Self {
-        Self { ev: 0.0, target_ev: 0.0, last_update: None, snap_frames: 4, stale_frames: 0, frame: 0 }
+        Self { ev: 0.0, target_ev: 0.0, last_update: None, snap_frames: 4, stale_frames: 0, frame: 0, cut_settle_seconds: 2.0 }
     }
 
     /// Daylight scenes, even dark ocean, are shot near the "sunny 16"
@@ -669,6 +673,8 @@ impl ExposureController {
         self.stale_frames = 2;
         self.ev = 0.0;
         self.target_ev = 0.0;
+        self.last_update = None;
+        self.cut_settle_seconds = 2.0;
     }
 
     fn update(&mut self, reading: Option<post::MeterReading>, sun_cap: Option<f32>, sunrise_in_view: bool, now: Instant) {
@@ -698,7 +704,8 @@ impl ExposureController {
             self.snap_frames -= 1;
             self.ev = self.target_ev;
         } else if self.target_ev < self.ev {
-            if self.target_ev > Self::TWILIGHT_MIN_EV && sun_cap.is_none() && !sunrise_in_view {
+            if self.target_ev > Self::TWILIGHT_MIN_EV && sun_cap.is_none() && !sunrise_in_view
+                && self.cut_settle_seconds <= 0.0 {
                 // The same twilight key can alternate between the two
                 // meter classes as texels average across the cut. Bound
                 // closing as well as opening there. A daylit subject or
@@ -713,6 +720,7 @@ impl ExposureController {
             let opening = (self.target_ev - self.ev) * (1.0 - (-dt / Self::TIME_CONSTANT_S).exp());
             self.ev += opening.min(Self::MAX_TWILIGHT_STOPS_PER_S * dt);
         }
+        self.cut_settle_seconds = (self.cut_settle_seconds - dt).max(0.0);
         self.frame = self.frame.wrapping_add(1);
     }
 
@@ -6662,6 +6670,7 @@ mod tests {
         let mut exposure = ExposureController::new();
         exposure.ev = 9.0;
         exposure.snap_frames = 0;
+        exposure.cut_settle_seconds = 0.0;
         exposure.last_update = Some(start);
         for frame in 1..100 {
             let previous = exposure.ev;
@@ -6684,10 +6693,29 @@ mod tests {
         let mut exposure = ExposureController::new();
         exposure.ev = 12.0;
         exposure.snap_frames = 0;
+        exposure.cut_settle_seconds = 0.0;
         exposure.last_update = Some(start);
         exposure.update(Some(sunrise), None, true, start + Duration::from_millis(50));
         assert!(exposure.target_ev > ExposureController::TWILIGHT_MIN_EV);
         assert!(exposure.ev <= exposure.target_ev + ExposureController::MAX_OVEREXPOSURE_STOPS);
+    }
+
+    #[test]
+    fn delayed_twilight_meter_can_close_quickly_after_a_camera_cut() {
+        let start = Instant::now();
+        let dusk = post::MeterReading { log2_luminance: -10.0, coverage: 1.0, sunlit: 1.0, band_log2: None };
+        let night = post::MeterReading { log2_luminance: -23.0, coverage: 1.0, sunlit: 0.0, band_log2: None };
+        let mut exposure = ExposureController::new();
+        exposure.cut();
+        // The last snap reading belongs to the night class; the next
+        // delayed reading correctly describes twilight. Do not spend tens
+        // of seconds closing an overexposed new view at the shot's slew rate.
+        for frame in 0..8 {
+            exposure.update(Some(night), None, false, start + Duration::from_millis(frame * 50));
+        }
+        assert!(exposure.ev > 15.0);
+        exposure.update(Some(dusk), None, false, start + Duration::from_millis(400));
+        assert!(exposure.ev < 6.0, "cut stranded at {}", exposure.ev);
     }
 
     #[test]
