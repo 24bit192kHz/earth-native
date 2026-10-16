@@ -251,7 +251,7 @@ fn sky_daylight_gate(camera: [f32; 3], sun: [f32; 3]) -> f32 {
 }
 
 impl StarFrame {
-    fn from_uniforms(uniforms: FrameUniforms, viewport: LogicalRect, physical_width: u32, body_selector: f32) -> Self {
+    fn from_uniforms(uniforms: FrameUniforms, viewport: LogicalRect, physical_width: u32, scene_width: u32, body_selector: f32) -> Self {
         // world = M * eqj, so a world-space basis vector b is M^T b in J2000.
         let m = uniforms.star_eqj_to_world;
         let to_eqj = |b: [f32; 3]| -> [f32; 3] {
@@ -275,7 +275,8 @@ impl StarFrame {
             projection_tangents: [uniforms.tan_half_fov_x, uniforms.tan_half_fov_y, uniforms.focus_x, uniforms.focus_y],
             canvas_rect: [uniforms.canvas.x, uniforms.canvas.y, uniforms.canvas.width, uniforms.canvas.height],
             viewport_rect: [viewport.x, viewport.y, viewport.width, viewport.height],
-            params: [years as f32, physical_width as f32 / viewport.width.max(1.0), gate, 0.0],
+            params: [years as f32, physical_width as f32 / viewport.width.max(1.0), gate,
+                physical_width as f32 / scene_width.max(1) as f32],
             observer: [observer[0], observer[1], observer[2], 0.0],
         }
     }
@@ -6428,9 +6429,9 @@ impl OutputTarget {
             // Catalogue stars: one additive quad each, on top of the sky and
             // under the planet (whose opaque disc covers them).
             if let Some(texture) = device.star_texture.as_ref().filter(|texture| texture.star_count > 0) {
-                // Keep the catalogue PSF's angular width unchanged by internal
-                // scale; its small cores may be undersampled at low scales.
-                let star_frame = StarFrame::from_uniforms(uniforms, self.viewport, self.extent.width, body_selector);
+                // The catalogue PSF keeps its angular width at any internal
+                // scale and integrates over the coarser scene pixels (params.w).
+                let star_frame = StarFrame::from_uniforms(uniforms, self.viewport, self.extent.width, self.scene_extent.width, body_selector);
                 let star_bytes = std::slice::from_raw_parts(
                     (&star_frame as *const StarFrame).cast::<u8>(),
                     size_of::<StarFrame>(),

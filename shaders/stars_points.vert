@@ -17,7 +17,8 @@ layout(push_constant) uniform StarFrame {
     vec4 canvas_rect;
     vec4 viewport_rect;
     // x: Julian years since the catalogue epoch; y: physical pixels per canvas
-    // unit; z: sky daylight gate (0 in daylight, 1 at night, see vulkan.rs).
+    // unit; z: sky daylight gate (0 in daylight, 1 at night, see vulkan.rs);
+    // w: output pixels per scene pixel (1 at native internal resolution).
     vec4 params;
     // Camera position in J2000 (scene units, Earth radius 0.78) for the limb
     // extinction of each star's line of sight.
@@ -27,6 +28,7 @@ layout(push_constant) uniform StarFrame {
 layout(location = 0) noperspective out vec2 out_offset_px;
 layout(location = 1) flat out vec4 out_colour_energy;
 layout(location = 2) flat out float out_sigma_px;
+layout(location = 3) flat out float out_footprint_px;
 
 const int stars_per_row = 256;
 const float mas_to_radians = 4.84813681e-9;
@@ -40,6 +42,7 @@ void cull() {
     out_offset_px = vec2(0.0);
     out_colour_energy = vec4(0.0);
     out_sigma_px = 1.0;
+    out_footprint_px = 1.0;
 }
 
 // Sea-level Rayleigh optical depths for R, G, B (lambda^-4 from 0.097 at 550 nm).
@@ -93,7 +96,10 @@ void main() {
     float energy = frame.params.z * 0.35 * exp(0.587787 * (6.5 - vmag));
     vec3 transmission = limb_transmission(frame.observer.xyz, direction);
     float sigma = 0.70 * pow(max(energy, 1.0), 0.2);
-    float radius_px = max(4.0 * sigma, 1.5);
+    // A scene pixel at a reduced internal resolution spans `footprint`
+    // output pixels: the quad reaches every one whose square meets the PSF.
+    float footprint = max(frame.params.w, 1.0);
+    float radius_px = max(4.0 * sigma, 1.5) + 0.5 * (footprint - 1.0);
 
     vec2 global_xy = vec2(
         frame.projection_tangents.z + ndc.x * frame.canvas_rect.z * 0.5,
@@ -114,4 +120,5 @@ void main() {
     c /= dot(c, vec3(0.2126, 0.7152, 0.0722));
     out_colour_energy = vec4(mix(vec3(1.0), c, 0.85) * transmission, energy);
     out_sigma_px = sigma;
+    out_footprint_px = footprint;
 }
