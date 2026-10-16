@@ -34,6 +34,7 @@ use crate::{
 };
 
 mod post;
+mod shader_stats;
 
 use post::{HdrTarget, PostFrame, PostPipeline, HDR_FORMAT};
 
@@ -803,6 +804,7 @@ struct DeviceState {
     timestamp_pool: vk::QueryPool,
     timestamp_period_ns: f32,
     swapchain_loader: ash::khr::swapchain::Device,
+    shader_stats: Option<ash::khr::pipeline_executable_properties::Device>,
     pipeline: Option<Pipeline>,
     star_texture: Option<PinnedStarTexture>,
     // This set-0 material stays resident even when previews are absent. The
@@ -2599,7 +2601,13 @@ impl Renderer {
         let queue_info = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family)
             .queue_priorities(&queue_priorities)];
-        let extensions = [vk::KHR_SWAPCHAIN_NAME.as_ptr()];
+        let shader_stats_enabled = shader_stats::supported(&self.instance, physical_device);
+        let mut extensions = vec![vk::KHR_SWAPCHAIN_NAME.as_ptr()];
+        if shader_stats_enabled {
+            extensions.push(ash::khr::pipeline_executable_properties::NAME.as_ptr());
+        }
+        let mut executable_features = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default()
+            .pipeline_executable_info(true);
         let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true);
@@ -2612,11 +2620,14 @@ impl Renderer {
         if supported.dual_src_blend != vk::TRUE {
             return Err("the GPU lacks dual-source blending (needed for atmospheric transmittance)".into());
         }
-        let create_info = vk::DeviceCreateInfo::default()
+        let mut create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_info)
             .enabled_extension_names(&extensions)
             .enabled_features(&base_features)
             .push_next(&mut features13);
+        if shader_stats_enabled {
+            create_info = create_info.push_next(&mut executable_features);
+        }
         let device = unsafe {
             self.instance
                 .create_device(physical_device, &create_info, None)?
@@ -2641,6 +2652,8 @@ impl Renderer {
                 .timestamp_period
         };
         let swapchain_loader = ash::khr::swapchain::Device::new(&self.instance, &device);
+        let shader_stats = shader_stats_enabled.then(||
+            ash::khr::pipeline_executable_properties::Device::new(&self.instance, &device));
         self.device = Some(DeviceState {
             physical_device,
             memory_properties,
@@ -2651,6 +2664,7 @@ impl Renderer {
             timestamp_pool,
             timestamp_period_ns,
             swapchain_loader,
+            shader_stats,
             pipeline: None,
             star_texture: None,
             day_color_textures: None,
@@ -2754,7 +2768,10 @@ impl Renderer {
         let moon_preview = self.moon_preview.as_ref();
         let planet_previews = &self.planet_previews;
         let saturn_ring_preview = self.saturn_ring_preview.as_ref();
-        let pipeline = Pipeline::create(&device.device, color_format)?;
+        let pipeline = Pipeline::create(&device.device, color_format, device.shader_stats.is_some())?;
+        if let Some(loader) = &device.shader_stats {
+            shader_stats::log(loader, pipeline.earth_textured);
+        }
         let star_resources = StarTextureResources {
             memory_properties,
             max_image_dimension: max_star_image_dimension,
@@ -3106,7 +3123,7 @@ impl Drop for Renderer {
 }
 
 impl Pipeline {
-    fn create(device: &Device, color_format: vk::Format) -> RendererResult<Self> {
+    fn create(device: &Device, color_format: vk::Format, capture_statistics: bool) -> RendererResult<Self> {
         let vertex_code = read_spv(&mut Cursor::new(include_bytes!(concat!(
             env!("OUT_DIR"),
             "/earth.vert.spv"
@@ -3514,13 +3531,14 @@ impl Pipeline {
                 return Err(error);
             }
         };
-        let earth_textured = create_graphics_pipeline(
+        let earth_textured = create_graphics_pipeline_with_flags(
             device,
             vertex_module,
             earth_textured_module,
             layout,
             HDR_FORMAT,
             Blend::Transmittance,
+            if capture_statistics { vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR } else { vk::PipelineCreateFlags::empty() },
         );
         unsafe {
             device.destroy_shader_module(vertex_module, None);
@@ -3672,6 +3690,18 @@ fn create_graphics_pipeline(
     color_format: vk::Format,
     blend: Blend,
 ) -> RendererResult<vk::Pipeline> {
+    create_graphics_pipeline_with_flags(device, vertex_module, fragment_module, layout, color_format, blend, vk::PipelineCreateFlags::empty())
+}
+
+fn create_graphics_pipeline_with_flags(
+    device: &Device,
+    vertex_module: vk::ShaderModule,
+    fragment_module: vk::ShaderModule,
+    layout: vk::PipelineLayout,
+    color_format: vk::Format,
+    blend: Blend,
+    flags: vk::PipelineCreateFlags,
+) -> RendererResult<vk::Pipeline> {
     let entry_name = CString::new("main")?;
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
@@ -3719,6 +3749,7 @@ fn create_graphics_pipeline(
     let mut rendering_info =
         vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&color_formats);
     let pipeline_info = [vk::GraphicsPipelineCreateInfo::default()
+        .flags(flags)
         .push_next(&mut rendering_info)
         .stages(&stages)
         .vertex_input_state(&vertex_input)
