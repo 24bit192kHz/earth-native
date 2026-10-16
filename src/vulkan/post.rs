@@ -14,14 +14,6 @@ pub(super) const HDR_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 const METER_MAX_WIDTH: u32 = 64;
 const MAX_TARGETS: u32 = 32;
 
-/// The optional five-tap spatial sharpen cannot reconstruct detail absent
-/// from the scene. Zero preserves the existing camera path.
-fn parse_sharpen_strength(value: Option<&str>) -> f32 {
-    value.and_then(|value| value.parse::<f32>().ok())
-        .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
-        .unwrap_or(0.0)
-}
-
 /// Push constants of `post.frag`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -149,20 +141,8 @@ impl PostPipeline {
                     return Err(error.into());
                 }
             };
-            let sharpen = parse_sharpen_strength(std::env::var("EARTH_NATIVE_SHARPEN").ok().as_deref());
-            let sharpen_bytes = sharpen.to_ne_bytes();
-            let entries = [vk::SpecializationMapEntry::default()
-                .constant_id(0).offset(0).size(size_of::<f32>())];
-            let specialization = vk::SpecializationInfo::default()
-                .map_entries(&entries).data(&sharpen_bytes);
-            // With strength zero, leave the default specialization untouched.
-            // The driver can remove the sharpen branch and its four reads.
-            let pipeline = super::create_graphics_pipeline_specialized(
-                device, vertex, fragment, layout, swapchain_format, super::Blend::Opaque,
-                vk::PipelineCreateFlags::empty(), (sharpen > 0.0).then_some(&specialization));
-            if sharpen > 0.0 {
-                eprintln!("earth-native: post-sharpen strength={sharpen} (bounded spatial filter)");
-            }
+            let pipeline = super::create_graphics_pipeline(
+                device, vertex, fragment, layout, swapchain_format, super::Blend::Opaque);
             let bloom_pipeline = super::create_graphics_pipeline(
                 device, vertex, bloom_fragment, layout, HDR_FORMAT, super::Blend::Opaque);
             device.destroy_shader_module(vertex, None);
@@ -187,21 +167,6 @@ impl PostPipeline {
         device.destroy_pipeline_layout(self.layout, None);
         device.destroy_descriptor_pool(self.pool, None);
         device.destroy_descriptor_set_layout(self.set_layout, None);
-    }
-}
-
-#[cfg(test)]
-mod sharpen_tests {
-    use super::parse_sharpen_strength;
-
-    #[test]
-    fn sharpen_accepts_only_finite_bounded_strength() {
-        for value in [None, Some("NaN"), Some("inf"), Some("-0.01"), Some("1.01"), Some("bad")] {
-            assert_eq!(parse_sharpen_strength(value), 0.0);
-        }
-        assert_eq!(parse_sharpen_strength(Some("0")), 0.0);
-        assert_eq!(parse_sharpen_strength(Some("0.35")), 0.35);
-        assert_eq!(parse_sharpen_strength(Some("1")), 1.0);
     }
 }
 
@@ -254,7 +219,6 @@ pub(super) struct HdrTarget {
     pub attachment_view: vk::ImageView,
     sampled_view: vk::ImageView,
     pub descriptor_set: vk::DescriptorSet,
-    /// Scene resolution, which may be smaller than the final output.
     pub extent: vk::Extent2D,
     mip_levels: u32,
     /// Bloom (bloom.frag): levels 1-2 at half resolution plus levels 3+

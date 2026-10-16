@@ -20,11 +20,6 @@ layout(location = 0) out vec4 out_color;
 layout(set = 0, binding = 0) uniform sampler2D scene;
 layout(set = 0, binding = 1) uniform sampler2D bloom_map;
 
-// Opt-in bounded spatial sharpening, specialized when the pipeline is built.
-// Zero removes its extra reads. This filter raises local edge contrast; it
-// cannot reconstruct detail discarded at a lower internal resolution.
-layout(constant_id = 0) const float SHARPEN_STRENGTH = 0.0;
-
 layout(push_constant) uniform PostFrame {
     vec4 tone;        // x contrast, y grade strength, z seed, w noise
     vec4 projection;  // tan half-fov x/y, optical centre x/y (canvas units)
@@ -110,20 +105,6 @@ vec3 source_glare(vec3 ray, vec2 pixel_ndc, vec4 source, vec4 light, float starb
 void main() {
     vec2 uv = in_uv;
     vec3 colour = min(textureLod(scene, uv, 0.0).rgb, vec3(65000.0));
-    if (SHARPEN_STRENGTH > 0.0) {
-        vec2 texel = 1.0 / vec2(textureSize(scene, 0));
-        vec3 north = min(textureLod(scene, uv - vec2(0.0, texel.y), 0.0).rgb, vec3(65000.0));
-        vec3 south = min(textureLod(scene, uv + vec2(0.0, texel.y), 0.0).rgb, vec3(65000.0));
-        vec3 west = min(textureLod(scene, uv - vec2(texel.x, 0.0), 0.0).rgb, vec3(65000.0));
-        vec3 east = min(textureLod(scene, uv + vec2(texel.x, 0.0), 0.0).rgb, vec3(65000.0));
-        vec3 low = min(colour, min(min(north, south), min(west, east)));
-        vec3 high = max(colour, max(max(north, south), max(west, east)));
-        // A small linear-HDR unsharp mask, attenuated at bright sources.
-        // Local extrema bound it, keeping the limb/black-sky edge from
-        // acquiring a brighter halo or a negative ring.
-        float gain = 0.5 * SHARPEN_STRENGTH / (1.0 + dot(high, vec3(0.2126, 0.7152, 0.0722)));
-        colour = clamp(colour + gain * (colour - 0.25 * (north + south + west + east)), low, high);
-    }
 
     // Local adaptation, as for the Moon's disc: above 0.5 the luminance is
     // compressed toward 1.2 with the hue kept. At a night exposure the
