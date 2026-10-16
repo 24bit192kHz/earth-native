@@ -321,6 +321,25 @@ def pmon_rows(raw, pid):
     return rows
 
 
+def pmon_sm_percent(raw, pid):
+    """SM activity is per-process driver telemetry, not a GPU-time percentage."""
+    header = None
+    values = []
+    for line in raw.splitlines():
+        fields = line.lstrip("# ").split()
+        if line.lstrip().startswith("#"):
+            if "pid" in fields and "sm" in fields:
+                header = fields
+            continue
+        if not header or len(fields) < len(header):
+            continue
+        if fields[header.index("pid")] == str(pid):
+            value = fields[header.index("sm")]
+            if value.isdigit():
+                values.append(int(value))
+    return values
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--binary", type=Path, required=True)
@@ -389,7 +408,10 @@ def main():
         "binary": str(binary), "binary_sha256": sha256(binary),
         "started_unix_utc": time.time(), "output_size": args.size,
         "environment_overrides": overrides, "continuous": env["EARTH_NATIVE_CONTINUOUS"],
+        "effective_environment": {key: value for key, value in env.items()
+                                  if key.startswith(("EARTH_NATIVE_", "VK_", "MESA_"))},
         "weather_manifest": str(snapshot), "weather_provenance": weather_info,
+        "weather_manifest_sha256": sha256(snapshot) if snapshot.exists() else None,
         "weather": json.loads(snapshot.read_text()) if snapshot.exists() else None,
         "measurement": {"settle_seconds": args.settle, "measure_seconds": args.measure,
                         "sample_interval_seconds": args.sample_interval,
@@ -478,6 +500,7 @@ def main():
                     pmon_log.close()
                     pmon_log = None
                 raw_pmon = pmon_path.read_text() if pmon_path.exists() else ""
+                sm_values = pmon_sm_percent(raw_pmon, process.pid)
                 scene = {
                     "unix": unix, "camera": camera, "measurement_started_unix_utc": wall_started,
                     "measurement_elapsed_seconds": elapsed, "samples": samples,
@@ -492,6 +515,8 @@ def main():
                     "earth_ms": median(samples, "earth_ms"), "post_ms": median(samples, "post_ms"),
                     "status": statuses[-1] if statuses else cli("status"),
                     "process_gpu_raw": raw_pmon, "process_gpu_rows": pmon_rows(raw_pmon, process.pid),
+                    "process_gpu_sm_percent_samples": sm_values,
+                    "process_gpu_sm_percent": statistics.median(sm_values) if sm_values else None,
                 }
                 vram = [float(row["used_gpu_memory"]) for sample in gpu for row in sample.get("process_memory", [])
                         if re.fullmatch(r"\d+(\.\d+)?", row["used_gpu_memory"])]
