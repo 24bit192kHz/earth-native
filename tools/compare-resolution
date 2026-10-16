@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""CPU-only comparison of captured resolution variants against a native control.
+
+tools/compare-resolution --root /path/to/ab --native high-native \
+    --variants high-875,high-875-sharp,high-750,high-750-sharp --out /tmp/quality
+
+This measures similarity to one rendered native-resolution JPEG, not realism or
+photographic truth. Camera, time, lighting, dimensions and weather must match.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+
+SCENES = ["day", "clouds", "night", "limb", "sahara"]
+# Selected once from the native scene, never optimized for a variant.
+ROI_CENTERS = {"day": (.60, .67), "clouds": (.58, .53), "night": (.50, .55),
+               "limb": (.50, .49), "sahara": (.70, .35)}
+UNIFORM_FIELDS = ["unix_seconds", "camera_distance", "camera_position", "forward", "right", "up",
+                  "tan_half_fov_x", "tan_half_fov_y", "canvas", "focus_x", "focus_y", "sun_direction",
+                  "sun_distance_earth_radii", "moon_direction", "moon_distance_earth_radii",
+                  "moon_illuminated_fraction", "moon_phase_angle_radians", "weather_valid_unix_utc",
+                  "aurora_valid_unix_utc", "live_clouds", "live_aerosol", "live_sea_ice",
+                  "nasa_materials", "nasa_clouds"]
+
+
+def read_json(path):
+    return json.loads(path.read_text())
+
+
+def file_hash(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def verify(native, candidate, native_run, candidate_run):
+    differences = []
+    for field in ("width", "height"):
+        if native.get(field) != candidate.get(field):
+            differences.append({"field": field, "native": native.get(field), "candidate": candidate.get(field)})
+    for field in ("body_id", "viewport"):
+        if native["frame"].get(field) != candidate["frame"].get(field):
+            differences.append({"field": "frame." + field, "native": native["frame"].get(field), "candidate": candidate["frame"].get(field)})
+    for field in UNIFORM_FIELDS:
+        a, b = native["frame"]["uniforms"].get(field), candidate["frame"]["uniforms"].get(field)
+        if a is None or b is None or a != b:
+            differences.append({"field": "frame.uniforms." + field, "native": a, "candidate": b})
+    for field in ("weather_manifest_sha256",):
+        a, b = native_run.get(field), candidate_run.get(field)
+        if a != b or a is None:
+            differences.append({"field": "run." + field, "native": a, "candidate": b})
+    return differences
+
+
+def luminance(rgb):
+    # Display-encoded Rec.709 weighted RGB, deliberately not linear radiance.
+    return (rgb[:, :, 0].astype(np.float32) * np.float32(.2126)
+            + rgb[:, :, 1].astype(np.float32) * np.float32(.7152)
+            + rgb[:, :, 2].astype(np.float32) * np.float32(.0722))
+
+
+def metrics(native, candidate):
+    width, height = native.size
+    if native.size != candidate.size:
+        raise ValueError("Image sizes differ despite capture metadata")
+    rgb_absolute_sum, rgb_values = 0, 0
+    block_sums, block_counts = {2: 0., 8: 0.}, {2: 0, 8: 0}
+    # Decode two images once, but do arithmetic on bounded row strips. A 5K
+    # image never expands into several full-frame floating-point arrays.
+    for y in range(0, height, 64):
+        bottom = min(y + 64, height)
+        a = np.asarray(native.crop((0, y, width, bottom)))
+        b = np.asarray(candidate.crop((0, y, width, bottom)))
+        difference = np.abs(a.astype(np.int16) - b.astype(np.int16))
+        rgb_absolute_sum += int(difference.sum(dtype=np.int64))
+        rgb_values += difference.size
+        la, lb = luminance(a), luminance(b)
+        for block in (2, 8):
+            h, w = la.shape[0] // block * block, width // block * block
+            if not h or not w:
+                continue
+            ma = la[:h, :w].reshape(h // block, block, w // block, block).mean(axis=(1, 3))
+            mb = lb[:h, :w].reshape(h // block, block, w // block, block).mean(axis=(1, 3))
+            block_sums[block] += float(np.abs(ma - mb).sum(dtype=np.float64))
+            block_counts[block] += ma.size
+    return {
+        "display_rgb_mae_255": rgb_absolute_sum / rgb_values,
+        "display_rgb_mae_normalized": rgb_absolute_sum / rgb_values / 255,
+        "display_luminance_2x2_mean_mae_255": block_sums[2] / block_counts[2],
+        "display_luminance_8x8_mean_mae_255": block_sums[8] / block_counts[8],
+        "compared_rgb_values": rgb_values,
+        "block_mean_counts": {str(k): value for k, value in block_counts.items()},
+    }
+
+
+def edge_energy(image):
+    luma = luminance(np.asarray(image)) / 255
+    return float((np.abs(np.diff(luma, axis=0)).mean() + np.abs(np.diff(luma, axis=1)).mean()) / 2)
+
+
+def exposure(run, scene):
+    status = run.get("scenes", {}).get(scene, {}).get("status", "")
+    value = re.search(r"\bexposure_ev=([-\d.]+)", status)
+    return float(value.group(1)) if value else None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--native", required=True)
+    parser.add_argument("--variants", required=True, help="Comma-separated capture directory labels")
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--scenes", default=",".join(SCENES))
+    parser.add_argument("--roi-size", type=int, default=256)
+    parser.add_argument("--roi-scale", type=int, default=2)
+    args = parser.parse_args()
+    if not 16 <= args.roi_size <= 1024 or not 1 <= args.roi_scale <= 4:
+        parser.error("ROI size must be16..1024 and scale1..4")
+    labels = [args.native] + args.variants.split(",")
+    names = args.scenes.split(",")
+    root, out = args.root.resolve(), args.out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    report = {
+        "root": str(root), "native_control": args.native, "variants": labels[1:],
+        "metric_definition": "Similarity to a native rendered JPEG; lower MAE is closer to this control, not proof of greater realism.",
+        "display_rgb_mae": "Mean absolute RGB byte error (0..255); also normalized to0..1.",
+        "block_mean_mae": "Rec.709 weighted display-encoded luminance; compare nonoverlapping2x2 and8x8 block means to reduce grain influence.",
+        "roi_edge_energy": "Mean absolute horizontal/vertical display-luminance difference. Includes noise and ringing; higher is not necessarily better.",
+        "roi_selection": "Fixed scene-relative crop centers chosen from native control only; identical pixel rectangle for every variant.",
+        "limitations": ["One JPEG per scene and variant; different temporal sensor-grain seeds and JPEG coding can contribute to differences.",
+                        "Native control is another renderer output, not ground truth or a reference photograph.",
+                        "Exact camera/light/weather metadata matching does not guarantee identical streamed tile residency or exposure convergence.",
+                        "2x2/8x8 averaging reduces noise sensitivity and also hides some fine-detail loss.",
+                        "Contact-sheet crops are magnified with nearest-neighbor sampling; sheets are review aids, original JPEGs remain authoritative."],
+        "all_comparisons_matched": True, "missing": [], "scenes": {},
+    }
+    tile = args.roi_size * args.roi_scale
+    header, row_header = 48, 38
+    sheet = Image.new("RGB", (len(labels) * tile, header + len(names) * (tile + row_header)), "#11151b")
+    draw = ImageDraw.Draw(sheet)
+    try:
+        font = ImageFont.truetype("DejaVuSans.ttf", 21)
+    except OSError:
+        font = ImageFont.load_default()
+    for col, label in enumerate(labels):
+        draw.text((col * tile + 10, 12), label, font=font, fill="white")
+    contexts = []
+    native_run_path = root / args.native / "report.json"
+    if not native_run_path.exists():
+        parser.error(f"Native control report missing: {native_run_path}")
+    native_run = read_json(native_run_path)
+    report["native_binary_sha256"] = native_run.get("binary_sha256")
+    report["native_environment_overrides"] = native_run.get("environment_overrides")
+    for row, scene in enumerate(names):
+        reference_path = root / args.native / f"{scene}-0.jpg"
+        sidecar = reference_path.with_suffix(".json")
+        if not reference_path.exists() or not sidecar.exists():
+            report["missing"].append(str(reference_path))
+            continue
+        reference_meta = read_json(sidecar)
+        with Image.open(reference_path) as source:
+            reference = source.convert("RGB")
+        width, height = reference.size
+        center = ROI_CENTERS.get(scene, (.5, .5))
+        left = max(0, min(width - args.roi_size, round(width * center[0] - args.roi_size / 2)))
+        top = max(0, min(height - args.roi_size, round(height * center[1] - args.roi_size / 2)))
+        rectangle = (left, top, left + args.roi_size, top + args.roi_size)
+        reference_roi = reference.crop(rectangle)
+        scene_report = {"native_image": str(reference_path), "native_image_sha256": file_hash(reference_path),
+                        "native_raw_pixel_sha256": reference_meta.get("raw_pixel_sha256"),
+                        "dimensions": [width, height], "roi_rectangle_xyxy": rectangle,
+                        "native_exposure_ev": exposure(native_run, scene), "comparisons": {}}
+        y = header + row * (tile + row_header)
+        draw.text((10, y + 7), f"{scene} / crop {rectangle}", font=font, fill="#b9cad8")
+        sheet.paste(reference_roi.resize((tile, tile), Image.Resampling.NEAREST), (0, y + row_header))
+        native_edge = edge_energy(reference_roi)
+        scene_report["native_roi_edge_energy"] = native_edge
+        context = reference.copy()
+        context.thumbnail((1000, 420))
+        scale = context.width / width
+        ImageDraw.Draw(context).rectangle(tuple(round(x * scale) for x in rectangle), outline="#ff594f", width=3)
+        context_row = Image.new("RGB", (1000, 455), "#11151b")
+        ImageDraw.Draw(context_row).text((10, 5), scene, font=font, fill="white")
+        context_row.paste(context, (0, 35))
+        contexts.append(context_row)
+        for col, label in enumerate(labels[1:], 1):
+            image_path = root / label / f"{scene}-0.jpg"
+            metadata_path, run_path = image_path.with_suffix(".json"), root / label / "report.json"
+            if not image_path.exists() or not metadata_path.exists() or not run_path.exists():
+                report["missing"].append(str(image_path))
+                draw.text((col * tile + 12, y + row_header + 12), "Not captured yet", font=font, fill="#ddbc72")
+                continue
+            candidate_meta, candidate_run = read_json(metadata_path), read_json(run_path)
+            differences = verify(reference_meta, candidate_meta, native_run, candidate_run)
+            result = {"image": str(image_path), "image_sha256": file_hash(image_path),
+                      "raw_pixel_sha256": candidate_meta.get("raw_pixel_sha256"),
+                      "binary_sha256": candidate_run.get("binary_sha256"),
+                      "environment_overrides": candidate_run.get("environment_overrides"),
+                      "matched": not differences, "metadata_differences": differences,
+                      "exposure_ev": exposure(candidate_run, scene)}
+            result["exposure_delta_ev"] = (result["exposure_ev"] - scene_report["native_exposure_ev"]
+                                           if result["exposure_ev"] is not None and scene_report["native_exposure_ev"] is not None else None)
+            if differences:
+                report["all_comparisons_matched"] = False
+                draw.text((col * tile + 12, y + row_header + 12), "METADATA MISMATCH", font=font, fill="#ff7777")
+                scene_report["comparisons"][label] = result
+                continue
+            with Image.open(image_path) as source:
+                candidate = source.convert("RGB")
+            result.update(metrics(reference, candidate))
+            roi = candidate.crop(rectangle)
+            result["roi_metrics"] = metrics(reference_roi, roi)
+            result["roi_edge_energy"] = edge_energy(roi)
+            result["roi_edge_energy_delta_from_native"] = result["roi_edge_energy"] - native_edge
+            sheet.paste(roi.resize((tile, tile), Image.Resampling.NEAREST), (col * tile, y + row_header))
+            roi.save(out / f"{scene}-{label}-roi.png")
+            scene_report["comparisons"][label] = result
+            candidate.close()
+            print(f"{scene}/{label}: MAE {result['display_rgb_mae_255']:.4f}/255; "
+                  f"8x8-luma MAE {result['display_luminance_8x8_mean_mae_255']:.4f}/255", flush=True)
+        reference_roi.save(out / f"{scene}-{args.native}-roi.png")
+        report["scenes"][scene] = scene_report
+        reference.close()
+    sheet_path = out / "contact-roi.jpg"
+    sheet.save(sheet_path, quality=96, subsampling=0)
+    report["contact_sheet"] = str(sheet_path)
+    if contexts:
+        context_sheet = Image.new("RGB", (1000, 455 * len(contexts)), "#11151b")
+        for index, context in enumerate(contexts):
+            context_sheet.paste(context, (0, index * 455))
+        context_path = out / "contact-context.jpg"
+        context_sheet.save(context_path, quality=92)
+        report["context_sheet"] = str(context_path)
+    if report["missing"]:
+        # A comparison that could not be made did not match.
+        report["all_comparisons_matched"] = False
+    (out / "quality-analysis.json").write_text(json.dumps(report, indent=2) + "\n")
+    if not report["all_comparisons_matched"]:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

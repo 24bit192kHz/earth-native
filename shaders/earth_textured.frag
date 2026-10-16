@@ -115,6 +115,18 @@ float preexposure() {
     return frame.camera_position_distance.w;
 }
 
+// 0: the camera's image. 1 and 2: the exposure meter's two small draws
+// (post.rs read_meter), in scene luminance with no exposure applied: the
+// night side at its own brightness (1) and without it (2). Their ratio is
+// how far a texel is sunlit, which no exposure changes. The meter once read
+// the camera's image and undid each texel's gain by a lit/night flag; a
+// texel holding both twilight and night light read up to 8 stops wrong,
+// and the flag itself moved with the exposure: at dusk the camera opened
+// until the twilight outshone the airglow, the key jumped 7 stops, the
+// camera shut and the flag fell back, a 5-frame cycle between EV 7.6 and
+// 10 (nadir dusk replay, 20 N 60 E, 2026-10-16).
+layout(constant_id = 0) const int METER_MODE = 0;
+
 // Pre-exposure of the night series, EV 16 (post.rs holds the same number for
 // the meter, and a test keeps the two equal).
 const float NIGHT_SERIES_PREEXPOSURE = 65536.0;
@@ -125,12 +137,18 @@ const float NIGHT_SERIES_PREEXPOSURE = 65536.0;
 // (EV 16) records them. They stay visible beside the daylit Earth and
 // under a sunrise. At a night exposure the factor is one.
 float night_gain() {
+    if (METER_MODE != 0) {
+        return METER_MODE == 1 ? 1.0 : 0.0;
+    }
     return max(1.0, NIGHT_SERIES_PREEXPOSURE / preexposure());
 }
 
 // The same gain eased in through twilight (in stops, so it has no edge):
 // none where the Sun is up, all of it once the Sun is 14 degrees down.
 float night_gain(float mu_sun) {
+    if (METER_MODE != 0) {
+        return night_gain();
+    }
     return pow(night_gain(), 1.0 - smoothstep(-0.25, -0.03, mu_sun));
 }
 
@@ -1047,6 +1065,15 @@ const float AIRGLOW_GAIN = 15.0;
 // red 630 nm band.
 const float AIRGLOW_DISPLAY_PREEXPOSURE = 131072.0;
 
+// Airglow keeps its display brightness at any exposure. The meter counts
+// it in the night series' units, as night_gain() does the rest of the night.
+float airglow_display_gain(float exposure) {
+    if (METER_MODE != 0) {
+        return METER_MODE == 1 ? AIRGLOW_DISPLAY_PREEXPOSURE / NIGHT_SERIES_PREEXPOSURE : 0.0;
+    }
+    return AIRGLOW_DISPLAY_PREEXPOSURE / exposure;
+}
+
 // Geomagnetic north pole (IGRF dipole, 80.8 N 72.6 W) in the scene's
 // mirrored frame (east longitude = -atan(y, x), see sphere_uv).
 const vec3 GEOMAGNETIC_POLE = vec3(0.0478, 0.1526, 0.9871);
@@ -1315,7 +1342,11 @@ void main() {
     float moon_irradiance = moonlight_scale();
     float exposure = preexposure();
     // Moonlight matters only once the camera has opened up for the night.
-    bool with_moon = moon_irradiance * exposure > 2.0e-4;
+    // The meter's first draw always counts it (a reading that changed with
+    // the exposure would feed back into it); its sunlit draw never does:
+    // moonlit air read as sunlit gave a moonlit view the dusk compensation,
+    // 2.6 stops under the night exposure.
+    bool with_moon = METER_MODE == 1 || (METER_MODE == 0 && moon_irradiance * exposure > 2.0e-4);
     float view_sun = dot(ray, sun);
     float view_moon = dot(ray, moon);
     // Scattered radiance per unit irradiance is per steradian; the scene
@@ -1331,13 +1362,17 @@ void main() {
     vec3 radiance = vec3(0.0);
     vec3 transmittance = vec3(1.0);
     float coverage = 0.0;
-    // For the meter (post.rs read_meter), which sees this texel scaled by
-    // the camera's exposure: true where it is (sunlit ground or air), false
-    // where night_gain holds it at the night series' EV 16 instead. The meter
-    // must undo that gain, or the night side looks darker to it at every
-    // stop the camera opens up and the exposure chases itself. Only the sign
-    // of the alpha carries it: its size stays the coverage.
-    bool metered_lit = true;
+    // The alpha's sign: negative on ground with the Sun over 9 degrees
+    // down. Nothing reads it since the meter has draws of its own, but
+    // without it the driver (NVIDIA 610.57) gives this shader 72 registers
+    // instead of 64, a scheduling choice and no extra work: check
+    // EARTH_NATIVE_SHADER_STATS=1 before removing it.
+    bool lit_ground = true;
+    // The meter's sunlit draw counts twilight as the night side's once the
+    // Sun is ~9 degrees down (eased over 7.5-11 degrees), as the footage
+    // keeps its night exposure until sunrise: counted as sunlit all the way,
+    // the camera closed ~70 s early at ISS dawn and dimmed the lights.
+    float meter_sunlit = 1.0;
 
     if (earth_distance > 0.0) {
         float t_ground = earth_distance * KM_PER_UNIT;
@@ -1349,13 +1384,10 @@ void main() {
         vec3 shading_normal = relief_normal(normal, map_uv, map_dx, map_dy);
         float mu_sun = dot(normal, sun);
         float mu_moon = dot(normal, moon);
-        // Sunlit or twilit ground: until the Sun is ~9 degrees down, the
-        // sunlit air above the ground (over ~80 km) still outshines the night
-        // terms at a twilight exposure. Cut at -0.10, that air read 2^(16-EV)
-        // too dark to the meter, which then jumped to the night exposure at
-        // dusk while the twilit side of the frame blew out.
-        metered_lit = mu_sun > -0.16;
-
+        lit_ground = mu_sun > -0.16;
+        if (METER_MODE == 2) {
+            meter_sunlit = smoothstep(-0.19, -0.13, mu_sun);
+        }
         // Cloud shadows: march the sun-leg from the surface into the cloud
         // shell and attenuate direct sun by the density found there.
         float cloud_shadow = 0.0;
@@ -1553,32 +1585,29 @@ void main() {
         march(origin_km, ray, t_entry, t_exit, t_closest, 32, sun_light, moon_light, with_moon,
             radiance, transmittance);
         coverage = 1.0 - dot(transmittance, vec3(0.2126, 0.7152, 0.0722));
-        // Sunlit air: the ray's closest approach lies outside the Earth's
-        // shadow, eased over the lowest 60 km, where the higher air along
-        // the ray still catches the Sun. Otherwise only the airglow and the
-        // aurora light it, at the night gain. (A deeper cut made the twilit
-        // limb of a night view read as a daylit crescent, and the meter
-        // exposed for it: aurora and lights went dim.)
-        vec3 tangent = origin_km + ray * clamp(t_closest, t_entry, t_exit);
-        float r_tangent = length(tangent);
-        float mu_tangent = dot(tangent, sun) / r_tangent;
-        float shadow_axis = r_tangent * sqrt(max(1.0 - mu_tangent * mu_tangent, 0.0));
-        metered_lit = mu_tangent >= 0.0 || shadow_axis > R_GROUND - 30.0;
+        if (METER_MODE == 2) {
+            // Air seen past the limb is sunlit where its closest approach
+            // clears the Earth's shadow, eased over the lowest 60 km.
+            vec3 tangent = origin_km + ray * clamp(t_closest, t_entry, t_exit);
+            float r_tangent = length(tangent);
+            float mu_tangent = dot(tangent, sun) / r_tangent;
+            float shadow_axis = r_tangent * sqrt(max(1.0 - mu_tangent * mu_tangent, 0.0));
+            meter_sunlit = mu_tangent >= 0.0 ? 1.0 : smoothstep(R_GROUND - 60.0, R_GROUND, shadow_axis);
+        }
     }
     float far_half = 0.5 + 0.5 * dot(transmittance, vec3(0.2126, 0.7152, 0.0722));
     vec3 night_sky = AURORA_GAIN * aurora_emission(camera, ray, sun, earth_distance) * night_gain()
         + night_airglow(camera, ray, sun, earth_distance, far_half)
-        * (night_sky_gate(camera, sun) * AIRGLOW_DISPLAY_PREEXPOSURE / exposure);
-    // Aurora and airglow keep their display brightness at any exposure: where
-    // they outshine the sunlit or twilit light, the meter must read the
-    // texel as night. Read as lit, it looked a stop darker for every stop the
-    // camera opened, so the exposure chased itself up until the key fell to
-    // the night side, the sunrise band shut it again: a 1.4 s sawtooth that
-    // pulsed the limb arc 2.5x (dusk pov over Kansas, 2026-10-16).
-    metered_lit = metered_lit && dot(radiance - night_sky, vec3(0.2126, 0.7152, 0.0722)) > 0.0;
+        * (night_sky_gate(camera, sun) * airglow_display_gain(exposure));
     radiance += night_sky;
-    // The coverage's sign is the meter's flag (see metered_lit); the blend
-    // passes it through (stars leave alpha 0) and nothing else reads it.
-    out_color = vec4(min(radiance * exposure, vec3(30000.0)), metered_lit ? coverage : -coverage);
+    if (METER_MODE != 0) {
+        // The meter's draws: scene luminance (draw 1 keeps red, draw 2
+        // green, by write mask) and coverage. Clamped as the image is at a
+        // day exposure; the target is cleared, so the blend adds nothing.
+        float luminance = dot(min(radiance, vec3(30000.0)), vec3(0.2126, 0.7152, 0.0722)) * meter_sunlit;
+        out_color = vec4(luminance, luminance, 0.0, coverage);
+    } else {
+        out_color = vec4(min(radiance * exposure, vec3(30000.0)), lit_ground ? coverage : -coverage);
+    }
     out_transmittance = vec4(transmittance, 1.0);
 }

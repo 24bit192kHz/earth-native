@@ -34,6 +34,7 @@ use crate::{
 };
 
 mod post;
+mod shader_stats;
 
 use post::{HdrTarget, PostFrame, PostPipeline, HDR_FORMAT};
 
@@ -250,7 +251,7 @@ fn sky_daylight_gate(camera: [f32; 3], sun: [f32; 3]) -> f32 {
 }
 
 impl StarFrame {
-    fn from_uniforms(uniforms: FrameUniforms, viewport: LogicalRect, physical_width: u32, body_selector: f32) -> Self {
+    fn from_uniforms(uniforms: FrameUniforms, viewport: LogicalRect, physical_width: u32, scene_width: u32, body_selector: f32) -> Self {
         // world = M * eqj, so a world-space basis vector b is M^T b in J2000.
         let m = uniforms.star_eqj_to_world;
         let to_eqj = |b: [f32; 3]| -> [f32; 3] {
@@ -274,7 +275,8 @@ impl StarFrame {
             projection_tangents: [uniforms.tan_half_fov_x, uniforms.tan_half_fov_y, uniforms.focus_x, uniforms.focus_y],
             canvas_rect: [uniforms.canvas.x, uniforms.canvas.y, uniforms.canvas.width, uniforms.canvas.height],
             viewport_rect: [viewport.x, viewport.y, viewport.width, viewport.height],
-            params: [years as f32, physical_width as f32 / viewport.width.max(1.0), gate, 0.0],
+            params: [years as f32, physical_width as f32 / viewport.width.max(1.0), gate,
+                physical_width as f32 / scene_width.max(1) as f32],
             observer: [observer[0], observer[1], observer[2], 0.0],
         }
     }
@@ -589,6 +591,15 @@ struct ExposureController {
     /// before it.
     stale_frames: u32,
     frame: u32,
+    /// After a cut, allow fast closing while delayed meter frames settle.
+    /// Otherwise a last night-class key in snap_frames can strand a new
+    /// twilight view several stops too bright behind the continuous limiter.
+    cut_settle_seconds: f32,
+    /// While the user steers the camera (drag, look/fly keys, zoom) the
+    /// subject itself changes: adapt at the camera's own pace, not the
+    /// twilight limiter's, which took ~35 s to open onto the night side and
+    /// left a pan from night onto dusk-lit ground up to 15 stops too bright.
+    steering_seconds: f32,
 }
 
 impl ExposureController {
@@ -599,7 +610,7 @@ impl ExposureController {
     const TIME_CONSTANT_S: f32 = 0.9;
 
     fn new() -> Self {
-        Self { ev: 0.0, target_ev: 0.0, last_update: None, snap_frames: 4, stale_frames: 0, frame: 0 }
+        Self { ev: 0.0, target_ev: 0.0, last_update: None, snap_frames: 4, stale_frames: 0, frame: 0, cut_settle_seconds: 2.0, steering_seconds: 0.0 }
     }
 
     /// Daylight scenes, even dark ocean, are shot near the "sunny 16"
@@ -648,6 +659,22 @@ impl ExposureController {
     /// after a look at the night sky (EV 17 -> 0 at ~1 stop per second).
     const LIGHT_TIME_CONSTANT_S: f32 = 0.12;
     const MAX_OVEREXPOSURE_STOPS: f32 = 1.5;
+    // At the twilight/night metering boundary the decoded key can fall by
+    // several stops in one frame. A camera opening onto darkness should
+    // not visibly jump with that classification. Keep the existing easing
+    // near the target, but bound changes during a continuous twilight shot.
+    // Explicit camera/time cuts still snap to their newly metered exposure.
+    const MAX_TWILIGHT_STOPS_PER_S: f32 = 0.5;
+    // A key within the ordinary day lift plus highlight-protection latitude
+    // is bright enough to require fast closing instead of twilight easing.
+    const TWILIGHT_MIN_EV: f32 = Self::DAY_MAX_LIFT_STOPS + Self::MAX_OVEREXPOSURE_STOPS;
+    // Unlimited adaptation outlasts the steering input by this much: ~2
+    // dark-adaptation time constants, so a pan ends near its new exposure.
+    const STEERING_HOLD_S: f32 = 2.0;
+
+    fn steer(&mut self) {
+        self.steering_seconds = Self::STEERING_HOLD_S;
+    }
 
     /// A cut to another view. The readings of the next frames were metered
     /// on the old view: a night exposure carried into a daylit view was a
@@ -659,6 +686,8 @@ impl ExposureController {
         self.stale_frames = 2;
         self.ev = 0.0;
         self.target_ev = 0.0;
+        self.last_update = None;
+        self.cut_settle_seconds = 2.0;
     }
 
     fn update(&mut self, reading: Option<post::MeterReading>, sun_cap: Option<f32>, sunrise_in_view: bool, now: Instant) {
@@ -688,11 +717,24 @@ impl ExposureController {
             self.snap_frames -= 1;
             self.ev = self.target_ev;
         } else if self.target_ev < self.ev {
-            self.ev = self.ev.min(self.target_ev + Self::MAX_OVEREXPOSURE_STOPS);
-            self.ev += (self.target_ev - self.ev) * (1.0 - (-dt / Self::LIGHT_TIME_CONSTANT_S).exp());
+            if self.target_ev > Self::TWILIGHT_MIN_EV && sun_cap.is_none() && !sunrise_in_view
+                && self.cut_settle_seconds <= 0.0 && self.steering_seconds <= 0.0 {
+                // The same twilight key can alternate between the two
+                // meter classes as texels average across the cut. Bound
+                // closing as well as opening there. A daylit subject or
+                // visible Sun keeps fast highlight protection below.
+                let closing = (self.ev - self.target_ev) * (1.0 - (-dt / Self::LIGHT_TIME_CONSTANT_S).exp());
+                self.ev -= closing.min(Self::MAX_TWILIGHT_STOPS_PER_S * dt);
+            } else {
+                self.ev = self.ev.min(self.target_ev + Self::MAX_OVEREXPOSURE_STOPS);
+                self.ev += (self.target_ev - self.ev) * (1.0 - (-dt / Self::LIGHT_TIME_CONSTANT_S).exp());
+            }
         } else {
-            self.ev += (self.target_ev - self.ev) * (1.0 - (-dt / Self::TIME_CONSTANT_S).exp());
+            let opening = (self.target_ev - self.ev) * (1.0 - (-dt / Self::TIME_CONSTANT_S).exp());
+            self.ev += if self.steering_seconds > 0.0 { opening } else { opening.min(Self::MAX_TWILIGHT_STOPS_PER_S * dt) };
         }
+        self.cut_settle_seconds = (self.cut_settle_seconds - dt).max(0.0);
+        self.steering_seconds = (self.steering_seconds - dt).max(0.0);
         self.frame = self.frame.wrapping_add(1);
     }
 
@@ -803,6 +845,7 @@ struct DeviceState {
     timestamp_pool: vk::QueryPool,
     timestamp_period_ns: f32,
     swapchain_loader: ash::khr::swapchain::Device,
+    shader_stats: Option<ash::khr::pipeline_executable_properties::Device>,
     pipeline: Option<Pipeline>,
     star_texture: Option<PinnedStarTexture>,
     // This set-0 material stays resident even when previews are absent. The
@@ -825,11 +868,54 @@ struct Pipeline {
     stars_textured: vk::Pipeline,
     earth_procedural: vk::Pipeline,
     earth_textured: vk::Pipeline,
+    meter: MeterPipelines,
     /// One additive quad per catalogue star, with its own push-constant block.
     star_points_layout: vk::PipelineLayout,
     star_points: vk::Pipeline,
     /// Camera stage: HDR scene target -> swapchain.
     post: PostPipeline,
+}
+
+/// The exposure meter's draws (post.rs `read_meter`): each Earth material
+/// specialised to scene luminance with its night side (index 0) and
+/// without it (1).
+struct MeterPipelines {
+    textured: [vk::Pipeline; 2],
+    procedural: [vk::Pipeline; 2],
+}
+
+impl MeterPipelines {
+    fn create(
+        device: &Device,
+        vertex_module: vk::ShaderModule,
+        textured_module: vk::ShaderModule,
+        procedural_module: vk::ShaderModule,
+        layout: vk::PipelineLayout,
+    ) -> RendererResult<Self> {
+        let mut created = Vec::with_capacity(4);
+        for (module, mode) in [(textured_module, 1), (textured_module, 2), (procedural_module, 1), (procedural_module, 2)] {
+            match create_graphics_pipeline_with_flags(device, vertex_module, module, layout, HDR_FORMAT,
+                Blend::Transmittance, vk::PipelineCreateFlags::empty(), mode)
+            {
+                Ok(pipeline) => created.push(pipeline),
+                Err(error) => {
+                    unsafe {
+                        for pipeline in created {
+                            device.destroy_pipeline(pipeline, None);
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(Self { textured: [created[0], created[1]], procedural: [created[2], created[3]] })
+    }
+
+    unsafe fn destroy(&self, device: &Device) {
+        for pipeline in self.textured.iter().chain(&self.procedural) {
+            device.destroy_pipeline(*pipeline, None);
+        }
+    }
 }
 
 #[repr(C)]
@@ -1606,6 +1692,8 @@ struct OutputTarget {
     swapchain: vk::SwapchainKHR,
     format: vk::Format,
     extent: vk::Extent2D,
+    /// Internal scene resolution; the camera stage still fills `extent`.
+    scene_extent: vk::Extent2D,
     images: Vec<vk::Image>,
     views: Vec<vk::ImageView>,
     command_buffers: Vec<vk::CommandBuffer>,
@@ -1746,6 +1834,7 @@ impl DebugCapture {
         &mut self,
         device: &Device,
         extent: vk::Extent2D,
+        scene_extent: vk::Extent2D,
         uniforms: FrameUniforms,
         body_selector: f32,
         viewport: LogicalRect,
@@ -1762,6 +1851,8 @@ impl DebugCapture {
         if !debug_capture::submit_frame(&self.output_name, extent.width, extent.height,
             pixels, self.pixel_order, serde_json::json!({"uniforms": uniforms,
                 "body_id": body_selector, "viewport": viewport,
+                // The internal scene raster (EARTH_NATIVE_RENDER_SCALE).
+                "scene_extent": [scene_extent.width, scene_extent.height],
                 "body_radius_km": crate::body::Body::ALL[body_selector as usize].equatorial_radius_km(),
                 "camera_altitude_km": (uniforms.camera_distance as f64 / SCENE_EARTH_RADIUS as f64 - 1.0)
                     * crate::body::Body::ALL[body_selector as usize].equatorial_radius_km(),
@@ -2421,6 +2512,12 @@ impl Renderer {
         self.exposure.cut();
     }
 
+    /// The user is steering the camera this frame: a pan to another subject
+    /// adapts at full speed instead of through the twilight limiter.
+    pub fn steer_exposure(&mut self) {
+        self.exposure.steer();
+    }
+
     pub fn exposure_ev(&self) -> f32 {
         self.exposure.ev
     }
@@ -2496,7 +2593,7 @@ impl Renderer {
             .map(|(output_id, target)| OutputDescriptor {
                 output_id: *output_id,
                 viewport: target.viewport,
-                physical_extent: [target.extent.width, target.extent.height],
+                physical_extent: [target.scene_extent.width, target.scene_extent.height],
             })
             .collect::<Vec<_>>();
         // One pass over the rays serves both textures. The static layer gets
@@ -2599,7 +2696,13 @@ impl Renderer {
         let queue_info = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family)
             .queue_priorities(&queue_priorities)];
-        let extensions = [vk::KHR_SWAPCHAIN_NAME.as_ptr()];
+        let shader_stats_enabled = shader_stats::supported(&self.instance, physical_device);
+        let mut extensions = vec![vk::KHR_SWAPCHAIN_NAME.as_ptr()];
+        if shader_stats_enabled {
+            extensions.push(ash::khr::pipeline_executable_properties::NAME.as_ptr());
+        }
+        let mut executable_features = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default()
+            .pipeline_executable_info(true);
         let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true);
@@ -2612,11 +2715,14 @@ impl Renderer {
         if supported.dual_src_blend != vk::TRUE {
             return Err("the GPU lacks dual-source blending (needed for atmospheric transmittance)".into());
         }
-        let create_info = vk::DeviceCreateInfo::default()
+        let mut create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_info)
             .enabled_extension_names(&extensions)
             .enabled_features(&base_features)
             .push_next(&mut features13);
+        if shader_stats_enabled {
+            create_info = create_info.push_next(&mut executable_features);
+        }
         let device = unsafe {
             self.instance
                 .create_device(physical_device, &create_info, None)?
@@ -2641,6 +2747,8 @@ impl Renderer {
                 .timestamp_period
         };
         let swapchain_loader = ash::khr::swapchain::Device::new(&self.instance, &device);
+        let shader_stats = shader_stats_enabled.then(||
+            ash::khr::pipeline_executable_properties::Device::new(&self.instance, &device));
         self.device = Some(DeviceState {
             physical_device,
             memory_properties,
@@ -2651,6 +2759,7 @@ impl Renderer {
             timestamp_pool,
             timestamp_period_ns,
             swapchain_loader,
+            shader_stats,
             pipeline: None,
             star_texture: None,
             day_color_textures: None,
@@ -2754,7 +2863,10 @@ impl Renderer {
         let moon_preview = self.moon_preview.as_ref();
         let planet_previews = &self.planet_previews;
         let saturn_ring_preview = self.saturn_ring_preview.as_ref();
-        let pipeline = Pipeline::create(&device.device, color_format)?;
+        let pipeline = Pipeline::create(&device.device, color_format, device.shader_stats.is_some())?;
+        if let Some(loader) = &device.shader_stats {
+            shader_stats::log(loader, pipeline.earth_textured);
+        }
         let star_resources = StarTextureResources {
             memory_properties,
             max_image_dimension: max_star_image_dimension,
@@ -3106,7 +3218,7 @@ impl Drop for Renderer {
 }
 
 impl Pipeline {
-    fn create(device: &Device, color_format: vk::Format) -> RendererResult<Self> {
+    fn create(device: &Device, color_format: vk::Format, capture_statistics: bool) -> RendererResult<Self> {
         let vertex_code = read_spv(&mut Cursor::new(include_bytes!(concat!(
             env!("OUT_DIR"),
             "/earth.vert.spv"
@@ -3514,14 +3626,18 @@ impl Pipeline {
                 return Err(error);
             }
         };
-        let earth_textured = create_graphics_pipeline(
+        let earth_textured = create_graphics_pipeline_with_flags(
             device,
             vertex_module,
             earth_textured_module,
             layout,
             HDR_FORMAT,
             Blend::Transmittance,
+            if capture_statistics { vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR } else { vk::PipelineCreateFlags::empty() },
+            0,
         );
+        // The exposure meter's two draws of each Earth material.
+        let meter = MeterPipelines::create(device, vertex_module, earth_textured_module, earth_module, layout);
         unsafe {
             device.destroy_shader_module(vertex_module, None);
             device.destroy_shader_module(stars_procedural_module, None);
@@ -3533,9 +3649,27 @@ impl Pipeline {
             Ok(pipeline) => pipeline,
             Err(error) => {
                 unsafe {
+                    if let Ok(meter) = &meter {
+                        meter.destroy(device);
+                    }
                     device.destroy_pipeline(stars_procedural, None);
                     device.destroy_pipeline(stars_textured, None);
                     device.destroy_pipeline(earth_procedural, None);
+                    device.destroy_pipeline_layout(layout, None);
+                    device.destroy_descriptor_pool(star_descriptor_pool, None);
+                    device.destroy_descriptor_set_layout(star_descriptor_set_layout, None);
+                }
+                return Err(error);
+            }
+        };
+        let meter = match meter {
+            Ok(meter) => meter,
+            Err(error) => {
+                unsafe {
+                    device.destroy_pipeline(stars_procedural, None);
+                    device.destroy_pipeline(stars_textured, None);
+                    device.destroy_pipeline(earth_procedural, None);
+                    device.destroy_pipeline(earth_textured, None);
                     device.destroy_pipeline_layout(layout, None);
                     device.destroy_descriptor_pool(star_descriptor_pool, None);
                     device.destroy_descriptor_set_layout(star_descriptor_set_layout, None);
@@ -3548,6 +3682,7 @@ impl Pipeline {
                 Ok(created) => created,
                 Err(error) => {
                     unsafe {
+                        meter.destroy(device);
                         device.destroy_pipeline(stars_procedural, None);
                         device.destroy_pipeline(stars_textured, None);
                         device.destroy_pipeline(earth_procedural, None);
@@ -3563,6 +3698,7 @@ impl Pipeline {
             Ok(post) => post,
             Err(error) => {
                 unsafe {
+                    meter.destroy(device);
                     device.destroy_pipeline(stars_procedural, None);
                     device.destroy_pipeline(stars_textured, None);
                     device.destroy_pipeline(earth_procedural, None);
@@ -3590,11 +3726,13 @@ impl Pipeline {
             stars_textured,
             earth_procedural,
             earth_textured,
+            meter,
         })
     }
 
     unsafe fn destroy(&self, device: &Device) {
         self.post.destroy(device);
+        self.meter.destroy(device);
         device.destroy_pipeline(self.stars_procedural, None);
         device.destroy_pipeline(self.stars_textured, None);
         device.destroy_pipeline(self.earth_procedural, None);
@@ -3672,16 +3810,40 @@ fn create_graphics_pipeline(
     color_format: vk::Format,
     blend: Blend,
 ) -> RendererResult<vk::Pipeline> {
+    create_graphics_pipeline_with_flags(device, vertex_module, fragment_module, layout, color_format, blend, vk::PipelineCreateFlags::empty(), 0)
+}
+
+/// `meter_mode` 1 or 2 specialises an Earth shader (constant 0,
+/// `METER_MODE`) into one of the exposure meter's draws, writing only its
+/// channel (red or green) and the coverage (alpha, draw 1).
+#[allow(clippy::too_many_arguments)]
+fn create_graphics_pipeline_with_flags(
+    device: &Device,
+    vertex_module: vk::ShaderModule,
+    fragment_module: vk::ShaderModule,
+    layout: vk::PipelineLayout,
+    color_format: vk::Format,
+    blend: Blend,
+    flags: vk::PipelineCreateFlags,
+    meter_mode: i32,
+) -> RendererResult<vk::Pipeline> {
     let entry_name = CString::new("main")?;
+    let meter_entries = [vk::SpecializationMapEntry::default().constant_id(0).offset(0).size(4)];
+    let meter_data = meter_mode.to_ne_bytes();
+    let meter_specialization = vk::SpecializationInfo::default().map_entries(&meter_entries).data(&meter_data);
+    let mut fragment_stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::FRAGMENT)
+        .module(fragment_module)
+        .name(&entry_name);
+    if meter_mode != 0 {
+        fragment_stage = fragment_stage.specialization_info(&meter_specialization);
+    }
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
             .module(vertex_module)
             .name(&entry_name),
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::FRAGMENT)
-            .module(fragment_module)
-            .name(&entry_name),
+        fragment_stage,
     ];
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
     let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
@@ -3709,7 +3871,11 @@ fn create_graphics_pipeline(
         .src_alpha_blend_factor(src_alpha)
         .dst_alpha_blend_factor(dst_alpha)
         .alpha_blend_op(vk::BlendOp::ADD)
-        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        .color_write_mask(match meter_mode {
+            0 => vk::ColorComponentFlags::RGBA,
+            1 => vk::ColorComponentFlags::R | vk::ColorComponentFlags::A,
+            _ => vk::ColorComponentFlags::G,
+        })];
     let color_blend =
         vk::PipelineColorBlendStateCreateInfo::default().attachments(&color_attachment);
     let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
@@ -3719,6 +3885,7 @@ fn create_graphics_pipeline(
     let mut rendering_info =
         vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&color_formats);
     let pipeline_info = [vk::GraphicsPipelineCreateInfo::default()
+        .flags(flags)
         .push_next(&mut rendering_info)
         .stages(&stages)
         .vertex_input_state(&vertex_input)
@@ -5763,6 +5930,163 @@ fn find_memory_type(
     Err("no Vulkan memory type supports the required texture allocation properties".into())
 }
 
+/// Validate the opt-in scene scale without accepting NaN, infinities or a
+/// larger-than-output allocation. Missing/invalid values preserve native size.
+fn parse_render_scale(value: Option<&str>) -> f32 {
+    value.and_then(|value| value.parse::<f32>().ok())
+        .filter(|value| value.is_finite() && (0.5..=1.0).contains(value))
+        .unwrap_or(1.0)
+}
+
+fn scaled_render_extent(output: vk::Extent2D, scale: f32) -> vk::Extent2D {
+    let scale = if scale.is_finite() && (0.5..=1.0).contains(&scale) { scale } else { 1.0 };
+    let dimension = |pixels: u32| {
+        (f64::from(pixels) * f64::from(scale)).round().max(1.0).min(f64::from(pixels.max(1))) as u32
+    };
+    vk::Extent2D { width: dimension(output.width), height: dimension(output.height) }
+}
+
+/// Express every scene-space pixel coordinate in the internal raster's units.
+/// Scaling both sides of the projection ratios keeps rays unchanged, while
+/// the existing atmospheric pixel-footprint calculations see the lower sample
+/// density. Catalogue stars and the final camera pass keep output coordinates.
+fn scale_scene_coordinates(frame: &mut ShaderFrame, output: vk::Extent2D, scene: vk::Extent2D) {
+    if scene == output {
+        return;
+    }
+    let sx = scene.width as f32 / output.width.max(1) as f32;
+    let sy = scene.height as f32 / output.height.max(1) as f32;
+    for rect in [&mut frame.viewport_rect, &mut frame.canvas_rect] {
+        rect[0] *= sx;
+        rect[1] *= sy;
+        rect[2] *= sx;
+        rect[3] *= sy;
+    }
+    // The first two lanes are FOV tangents; only z/w are pixel coordinates.
+    frame.projection_tangents[2] *= sx;
+    frame.projection_tangents[3] *= sy;
+}
+
+/// Conservatively cover the same projected body after changing raster size.
+/// Integer floor/ceil keeps the limb inside odd-sized/scaled output bounds.
+fn scaled_render_scissor(rect: vk::Rect2D, output: vk::Extent2D, scene: vk::Extent2D) -> vk::Rect2D {
+    let axis = |offset: i32, length: u32, source: u32, destination: u32| {
+        let source = u64::from(source.max(1));
+        let destination = u64::from(destination);
+        let start = i64::from(offset).clamp(0, source as i64) as u64;
+        let end = (i64::from(offset) + i64::from(length)).clamp(0, source as i64) as u64;
+        let first = start * destination / source;
+        let last = (end * destination).div_ceil(source).min(destination);
+        (first as i32, (last - first) as u32)
+    };
+    let (x, width) = axis(rect.offset.x, rect.extent.width, output.width, scene.width);
+    let (y, height) = axis(rect.offset.y, rect.extent.height, output.height, scene.height);
+    vk::Rect2D { offset: vk::Offset2D { x, y }, extent: vk::Extent2D { width, height } }
+}
+
+#[cfg(test)]
+mod render_scale_tests {
+    use super::*;
+
+    #[test]
+    fn scale_validates_finite_bounded_values() {
+        for value in [None, Some("NaN"), Some("inf"), Some("-1"), Some("0.49"), Some("1.01"), Some("bad")] {
+            assert_eq!(parse_render_scale(value), 1.0);
+        }
+        assert_eq!(parse_render_scale(Some("0.5")), 0.5);
+        assert_eq!(parse_render_scale(Some("0.875")), 0.875);
+    }
+
+    #[test]
+    fn scene_extent_preserves_native_and_never_exceeds_output() {
+        let output = vk::Extent2D { width: 3840, height: 2160 };
+        assert!(scaled_render_extent(output, 1.0) == output);
+        assert!(scaled_render_extent(output, f32::NAN) == output);
+        assert!(scaled_render_extent(output, 0.75) == vk::Extent2D { width: 2880, height: 1620 });
+        assert!(scaled_render_extent(output, 0.875) == vk::Extent2D { width: 3360, height: 1890 });
+        let tiny = vk::Extent2D { width: 1, height: 1 };
+        assert!(scaled_render_extent(tiny, 0.5) == tiny);
+        let largest = vk::Extent2D { width: u32::MAX, height: u32::MAX };
+        assert!(scaled_render_extent(largest, 1.0) == largest);
+    }
+
+    #[test]
+    fn scissor_rounds_outward_and_stays_inside_odd_sized_scene() {
+        let output = vk::Extent2D { width: 11, height: 9 };
+        let scene = scaled_render_extent(output, 0.75);
+        let rect = vk::Rect2D { offset: vk::Offset2D { x: 3, y: 2 }, extent: vk::Extent2D { width: 8, height: 7 } };
+        assert!(scaled_render_scissor(rect, output, output) == rect);
+        let scaled = scaled_render_scissor(rect, output, scene);
+        assert!(scaled.offset == vk::Offset2D { x: 2, y: 1 });
+        assert!(scaled.extent == vk::Extent2D { width: 6, height: 6 });
+        assert_eq!(scaled.offset.x as u32 + scaled.extent.width, scene.width);
+        assert_eq!(scaled.offset.y as u32 + scaled.extent.height, scene.height);
+        let clipped = vk::Rect2D { offset: vk::Offset2D { x: -3, y: -2 }, extent: vk::Extent2D { width: 20, height: 20 } };
+        assert!(scaled_render_scissor(clipped, output, scene) == vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 }, extent: scene,
+        });
+    }
+
+    #[test]
+    fn scene_coordinate_scaling_preserves_projection_and_pixel_footprint() {
+        let output = vk::Extent2D { width: 3441, height: 1441 };
+        let uniforms = FrameUniforms {
+            canvas: LogicalRect { x: -129.25, y: 70.75, width: 4521.0, height: 2561.0 },
+            focus_x: 2810.5, focus_y: 1180.25,
+            tan_half_fov_x: 0.81, tan_half_fov_y: 0.46,
+            ..FrameUniforms::default()
+        };
+        let viewport = LogicalRect { x: 1080.0, y: 757.0, width: 3441.0, height: 1441.0 };
+        let original = ShaderFrame::from_uniforms(uniforms, viewport, 0.0);
+        let coordinates = |frame: &ShaderFrame, uv: [f32; 2]| {
+            let x = frame.viewport_rect[0] + uv[0] * frame.viewport_rect[2];
+            let y = frame.viewport_rect[1] + uv[1] * frame.viewport_rect[3];
+            [
+                2.0 * (x - frame.projection_tangents[2]) / frame.canvas_rect[2],
+                2.0 * (frame.projection_tangents[3] - y) / frame.canvas_rect[3],
+                (x - frame.canvas_rect[0]) / frame.canvas_rect[2],
+                (y - frame.canvas_rect[1]) / frame.canvas_rect[3],
+            ]
+        };
+        for scale in [0.875, 0.75] {
+            let scene = scaled_render_extent(output, scale);
+            let mut frame = original;
+            scale_scene_coordinates(&mut frame, output, scene);
+            assert_eq!(frame.projection_tangents[..2], original.projection_tangents[..2]);
+            assert_eq!(frame.camera_position_distance, original.camera_position_distance);
+            assert_eq!(frame.camera_forward, original.camera_forward);
+            for uv in [[0.0, 0.0], [0.123, 0.987], [0.5, 0.5], [1.0, 1.0]] {
+                for (before, after) in coordinates(&original, uv).into_iter().zip(coordinates(&frame, uv)) {
+                    assert!((before - after).abs() < 1.0e-6, "scale {scale}: {before} != {after}");
+                }
+            }
+            let original_pixel_angle = 2.0 * original.projection_tangents[1] / original.canvas_rect[3];
+            let scaled_pixel_angle = 2.0 * frame.projection_tangents[1] / frame.canvas_rect[3];
+            let expected_ratio = output.height as f32 / scene.height as f32;
+            assert!((scaled_pixel_angle / original_pixel_angle - expected_ratio).abs() < 1.0e-6);
+            let mut single_output = original;
+            single_output.canvas_rect[3] = output.height as f32;
+            scale_scene_coordinates(&mut single_output, output, scene);
+            assert!((single_output.canvas_rect[3] - scene.height as f32).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn native_scene_coordinate_path_is_unchanged() {
+        let output = vk::Extent2D { width: 3441, height: 1441 };
+        let original = ShaderFrame::from_uniforms(FrameUniforms::default(),
+            LogicalRect { x: 1080.0, y: 757.0, width: 3441.0, height: 1441.0 }, 0.0);
+        let mut frame = original;
+        scale_scene_coordinates(&mut frame, output, output);
+        // ShaderFrame is repr(C), entirely arrays of four f32 values: no
+        // padding, so this checks every unchanged push-constant byte.
+        let bytes = |frame: &ShaderFrame| unsafe {
+            std::slice::from_raw_parts((frame as *const ShaderFrame).cast::<u8>(), size_of::<ShaderFrame>()).to_vec()
+        };
+        assert_eq!(bytes(&frame), bytes(&original));
+    }
+}
+
 impl OutputTarget {
     fn create(
         surface_loader: &ash::khr::surface::Instance,
@@ -5925,11 +6249,18 @@ impl OutputTarget {
                 )
             })
             .transpose()?;
+        let render_scale = parse_render_scale(env::var("EARTH_NATIVE_RENDER_SCALE").ok().as_deref());
+        let scene_extent = scaled_render_extent(extent, render_scale);
+        if scene_extent != extent {
+            eprintln!("earth-native: render-scale output={}x{} scene={}x{} scale={render_scale}",
+                extent.width, extent.height, scene_extent.width, scene_extent.height);
+        }
         Ok(Self {
             surface,
             swapchain,
             format: surface_format.format,
             extent,
+            scene_extent,
             images,
             views,
             command_buffers,
@@ -6030,11 +6361,11 @@ impl OutputTarget {
                     self.last_meter = hdr.read_meter();
                 }
             }
-            if self.hdr.as_ref().map(|hdr| hdr.extent) != Some(self.extent) {
+            if self.hdr.as_ref().map(|hdr| hdr.extent) != Some(self.scene_extent) {
                 if let Some(old) = self.hdr.take() {
                     old.destroy(&device.device);
                 }
-                self.hdr = Some(HdrTarget::create(&device.device, device.memory_properties, &pipeline.post, self.extent)?);
+                self.hdr = Some(HdrTarget::create(&device.device, device.memory_properties, &pipeline.post, self.scene_extent)?);
                 self.last_meter = None;
             }
             let hdr = self.hdr.as_ref().expect("HDR target created above");
@@ -6127,7 +6458,7 @@ impl OutputTarget {
             let rendering_info = vk::RenderingInfo::default()
                 .render_area(vk::Rect2D {
                     offset: vk::Offset2D { x: 0, y: 0 },
-                    extent: self.extent,
+                    extent: self.scene_extent,
                 })
                 .layer_count(1)
                 .color_attachments(&color_attachment);
@@ -6137,16 +6468,17 @@ impl OutputTarget {
             let viewport = [vk::Viewport {
                 x: 0.0,
                 y: 0.0,
-                width: self.extent.width as f32,
-                height: self.extent.height as f32,
+                width: self.scene_extent.width as f32,
+                height: self.scene_extent.height as f32,
                 min_depth: 0.0,
                 max_depth: 1.0,
             }];
             let scissor = [vk::Rect2D {
                 offset: vk::Offset2D { x: 0, y: 0 },
-                extent: self.extent,
+                extent: self.scene_extent,
             }];
             let mut shader_frame = ShaderFrame::from_uniforms(uniforms, self.viewport, body_selector);
+            scale_scene_coordinates(&mut shader_frame, self.extent, self.scene_extent);
             // The otherwise unused .w lane carries the camera pre-exposure.
             shader_frame.camera_position_distance[3] = camera.preexposure;
             let bytes = std::slice::from_raw_parts(
@@ -6184,7 +6516,9 @@ impl OutputTarget {
             // Catalogue stars: one additive quad each, on top of the sky and
             // under the planet (whose opaque disc covers them).
             if let Some(texture) = device.star_texture.as_ref().filter(|texture| texture.star_count > 0) {
-                let star_frame = StarFrame::from_uniforms(uniforms, self.viewport, self.extent.width, body_selector);
+                // The catalogue PSF keeps its angular width at any internal
+                // scale and integrates over the coarser scene pixels (params.w).
+                let star_frame = StarFrame::from_uniforms(uniforms, self.viewport, self.extent.width, self.scene_extent.width, body_selector);
                 let star_bytes = std::slice::from_raw_parts(
                     (&star_frame as *const StarFrame).cast::<u8>(),
                     size_of::<StarFrame>(),
@@ -6233,7 +6567,9 @@ impl OutputTarget {
                     self.query_base + 1,
                 );
             }
-            if let Some(earth_scissor) = self.earth_scissor(uniforms, body_selector) {
+            let mut meter_draw = None;
+            if let Some(output_scissor) = self.earth_scissor(uniforms, body_selector) {
+                let earth_scissor = scaled_render_scissor(output_scissor, self.extent, self.scene_extent);
                 device
                     .device
                     .cmd_set_scissor(command_buffer, 0, &[earth_scissor]);
@@ -6263,8 +6599,41 @@ impl OutputTarget {
                     earth_pipeline,
                 );
                 device.device.cmd_draw(command_buffer, 3, 1, 0, 0);
+                let meter_pipelines = if earth_pipeline == pipeline.earth_textured {
+                    pipeline.meter.textured
+                } else {
+                    pipeline.meter.procedural
+                };
+                meter_draw = Some((meter_pipelines, output_scissor));
             }
             device.device.cmd_end_rendering(command_buffer);
+            // The exposure meter's own small draws of the Earth (post.rs
+            // read_meter), with the descriptor sets the Earth pass bound.
+            // Without the Earth in frame they leave the meter empty.
+            hdr.record_meter_begin(&device.device, command_buffer);
+            if let Some((meter_pipelines, output_scissor)) = meter_draw {
+                let meter_extent = hdr.meter_render_extent();
+                device.device.cmd_set_viewport(command_buffer, 0, &[vk::Viewport {
+                    x: 0.0, y: 0.0,
+                    width: meter_extent.width as f32, height: meter_extent.height as f32,
+                    min_depth: 0.0, max_depth: 1.0,
+                }]);
+                device.device.cmd_set_scissor(command_buffer, 0,
+                    &[scaled_render_scissor(output_scissor, self.extent, meter_extent)]);
+                let mut meter_frame = ShaderFrame::from_uniforms(uniforms, self.viewport, body_selector);
+                scale_scene_coordinates(&mut meter_frame, self.extent, meter_extent);
+                meter_frame.camera_position_distance[3] = camera.preexposure;
+                let meter_bytes = std::slice::from_raw_parts(
+                    (&meter_frame as *const ShaderFrame).cast::<u8>(),
+                    size_of::<ShaderFrame>(),
+                );
+                device.device.cmd_push_constants(command_buffer, pipeline.layout, vk::ShaderStageFlags::FRAGMENT, 0, meter_bytes);
+                for meter_pipeline in meter_pipelines {
+                    device.device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, meter_pipeline);
+                    device.device.cmd_draw(command_buffer, 3, 1, 0, 0);
+                }
+            }
+            hdr.record_meter_end(&device.device, command_buffer);
             if sample_gpu {
                 device.device.cmd_write_timestamp(
                     command_buffer,
@@ -6304,8 +6673,15 @@ impl OutputTarget {
                 .layer_count(1)
                 .color_attachments(&present_attachment);
             device.device.cmd_begin_rendering(command_buffer, &present_info);
-            device.device.cmd_set_viewport(command_buffer, 0, &viewport);
-            device.device.cmd_set_scissor(command_buffer, 0, &scissor);
+            // The camera and procedural sensor noise run at final output
+            // resolution; the scene sampler provides bilinear reconstruction.
+            device.device.cmd_set_viewport(command_buffer, 0, &[vk::Viewport {
+                width: self.extent.width as f32, height: self.extent.height as f32,
+                ..viewport[0]
+            }]);
+            device.device.cmd_set_scissor(command_buffer, 0, &[vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 }, extent: self.extent,
+            }]);
             let mut post_frame = camera.post;
             post_frame.projection = [uniforms.tan_half_fov_x, uniforms.tan_half_fov_y, uniforms.focus_x, uniforms.focus_y];
             post_frame.canvas = [uniforms.canvas.x, uniforms.canvas.y, uniforms.canvas.width, uniforms.canvas.height];
@@ -6460,7 +6836,7 @@ impl OutputTarget {
                 {
                     Ok(()) => {
                         if let Some(capture) = self.debug_capture.as_mut() {
-                            capture.write_jpeg(&device.device, self.extent, uniforms, body_selector, self.viewport)?;
+                            capture.write_jpeg(&device.device, self.extent, self.scene_extent, uniforms, body_selector, self.viewport)?;
                         }
                         if self.debug_capture.as_ref().is_some_and(|capture| !capture.periodic && !capture.pending) {
                             if let Some(mut capture) = self.debug_capture.take() {
@@ -6579,6 +6955,122 @@ impl OutputTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn twilight_to_night_key_cannot_jump_the_continuous_exposure() {
+        let start = Instant::now();
+        let dusk = post::MeterReading { log2_luminance: -10.0, coverage: 1.0, sunlit: 1.0, band_log2: None };
+        let night = post::MeterReading { log2_luminance: -23.0, coverage: 1.0, sunlit: 0.0, band_log2: None };
+        let mut exposure = ExposureController::new();
+        for frame in 0..10 {
+            exposure.update(Some(dusk), None, false, start + Duration::from_millis(frame * 50));
+        }
+        let before = exposure.ev;
+        for frame in 10..50 {
+            let previous = exposure.ev;
+            exposure.update(Some(night), None, false, start + Duration::from_millis(frame * 50));
+            assert!(exposure.ev - previous <= 0.02501, "night cut: {previous} -> {}", exposure.ev);
+        }
+        assert!(exposure.ev > before + 0.9, "camera should still open toward night");
+        exposure.cut();
+        for frame in 50..62 {
+            exposure.update(Some(night), None, false, start + Duration::from_millis(frame * 50));
+        }
+        assert!((exposure.ev - ExposureController::target_for(night.log2_luminance, 0.0)).abs() < 0.01,
+            "explicit cuts should still settle immediately");
+    }
+
+    #[test]
+    fn alternating_twilight_meter_classes_cannot_close_exposure_in_a_step() {
+        let start = Instant::now();
+        let dusk = post::MeterReading { log2_luminance: -10.0, coverage: 1.0, sunlit: 1.0, band_log2: None };
+        let night = post::MeterReading { log2_luminance: -23.0, coverage: 1.0, sunlit: 0.0, band_log2: None };
+        let mut exposure = ExposureController::new();
+        exposure.ev = 9.0;
+        exposure.snap_frames = 0;
+        exposure.cut_settle_seconds = 0.0;
+        exposure.last_update = Some(start);
+        for frame in 1..100 {
+            let previous = exposure.ev;
+            exposure.update(Some(if frame % 2 == 0 { night } else { dusk }), None, false,
+                start + Duration::from_millis(frame * 50));
+            assert!((exposure.ev - previous).abs() <= 0.02501, "{previous} -> {}", exposure.ev);
+        }
+        // A genuinely daylit subject must retain the fast protection.
+        let day = post::MeterReading { log2_luminance: ExposureController::DAY_LUMINANCE_LOG2,
+            coverage: 1.0, sunlit: 1.0, band_log2: None };
+        exposure.update(Some(day), None, false, start + Duration::from_millis(5000));
+        assert!(exposure.ev <= 1.5, "daylight protection: {}", exposure.ev);
+    }
+
+    #[test]
+    fn sunrise_band_keeps_fast_protection_even_above_the_twilight_threshold() {
+        let start = Instant::now();
+        let sunrise = post::MeterReading { log2_luminance: -23.0, coverage: 1.0,
+            sunlit: 0.0, band_log2: Some(-6.0) };
+        let mut exposure = ExposureController::new();
+        exposure.ev = 12.0;
+        exposure.snap_frames = 0;
+        exposure.cut_settle_seconds = 0.0;
+        exposure.last_update = Some(start);
+        exposure.update(Some(sunrise), None, true, start + Duration::from_millis(50));
+        assert!(exposure.target_ev > ExposureController::TWILIGHT_MIN_EV);
+        assert!(exposure.ev <= exposure.target_ev + ExposureController::MAX_OVEREXPOSURE_STOPS);
+    }
+
+    #[test]
+    fn steering_the_camera_adapts_at_full_speed() {
+        let start = Instant::now();
+        let day = post::MeterReading { log2_luminance: ExposureController::DAY_LUMINANCE_LOG2,
+            coverage: 1.0, sunlit: 1.0, band_log2: None };
+        let dusk = post::MeterReading { log2_luminance: -10.0, coverage: 1.0, sunlit: 1.0, band_log2: None };
+        let night = post::MeterReading { log2_luminance: -23.0, coverage: 1.0, sunlit: 0.0, band_log2: None };
+        let settle = |reading, ms: &mut u64, exposure: &mut ExposureController| {
+            for _ in 0..300 {
+                exposure.update(Some(reading), None, false, start + Duration::from_millis(*ms));
+                *ms += 33;
+            }
+        };
+        // Drag from the day side onto the night side: the steering input
+        // lasts half a second; the exposure is close by three seconds.
+        let (mut exposure, mut ms) = (ExposureController::new(), 0);
+        settle(day, &mut ms, &mut exposure);
+        for frame in 0..91 {
+            if frame < 15 {
+                exposure.steer();
+            }
+            exposure.update(Some(night), None, false, start + Duration::from_millis(ms));
+            ms += 33;
+        }
+        let night_ev = ExposureController::target_for(night.log2_luminance, night.sunlit);
+        assert!(night_ev - exposure.ev < 1.0, "pan to night stuck at {}", exposure.ev);
+        // Drag from the night side onto dusk-lit ground: highlight
+        // protection holds, never more than its 1.5 stops over.
+        settle(night, &mut ms, &mut exposure);
+        exposure.steer();
+        exposure.update(Some(dusk), None, false, start + Duration::from_millis(ms));
+        let dusk_ev = ExposureController::target_for(dusk.log2_luminance, dusk.sunlit);
+        assert!(exposure.ev <= dusk_ev + ExposureController::MAX_OVEREXPOSURE_STOPS + 1.0e-4,
+            "pan to dusk left {} over {dusk_ev}", exposure.ev);
+    }
+
+    #[test]
+    fn delayed_twilight_meter_can_close_quickly_after_a_camera_cut() {
+        let start = Instant::now();
+        let dusk = post::MeterReading { log2_luminance: -10.0, coverage: 1.0, sunlit: 1.0, band_log2: None };
+        let night = post::MeterReading { log2_luminance: -23.0, coverage: 1.0, sunlit: 0.0, band_log2: None };
+        let mut exposure = ExposureController::new();
+        exposure.cut();
+        // The last snap reading belongs to the night class; the next
+        // delayed reading correctly describes twilight. Do not spend tens
+        // of seconds closing an overexposed new view at the shot's slew rate.
+        for frame in 0..8 {
+            exposure.update(Some(night), None, false, start + Duration::from_millis(frame * 50));
+        }
+        assert!(exposure.ev > 15.0);
+        exposure.update(Some(dusk), None, false, start + Duration::from_millis(400));
+        assert!(exposure.ev < 6.0, "cut stranded at {}", exposure.ev);
+    }
 
     #[test]
     fn dusk_compensation_fades_with_the_sunlit_weight() {
@@ -6878,23 +7370,24 @@ mod tests {
     }
 
     #[test]
-    fn meter_and_shader_agree_on_the_night_series() {
+    fn meter_draws_read_scene_luminance_without_the_exposure() {
         let shader = include_str!("../shaders/earth_textured.frag");
-        // One number, in both places: the meter undoes the gain the shader applies.
-        let definition = format!("const float NIGHT_SERIES_PREEXPOSURE = {:.1};", post::NIGHT_SERIES_PREEXPOSURE);
-        assert!(shader.contains(&definition), "the shader's night series is not the meter's: {definition}");
+        assert!(shader.contains("layout(constant_id = 0) const int METER_MODE = 0;"));
+        // Draw 1 keeps the night side at its own brightness, draw 2 drops it;
+        // the camera's image keeps the night series' gain.
+        assert!(shader.contains("return METER_MODE == 1 ? 1.0 : 0.0;"));
         assert!(shader.contains("max(1.0, NIGHT_SERIES_PREEXPOSURE / preexposure())"));
         // Flashes are held 1.5 stops back from the camera at EV 19 (flash_gain).
         assert!(shader.contains("min(1.0, 2.8 * NIGHT_SERIES_PREEXPOSURE / preexposure())"));
         assert!(!shader.contains("65536.0 /"), "the night series' exposure must not be written out again");
-        // The flag is the alpha's sign alone: a smooth ramp left the meter a
-        // coverage that was not one across the twilight band.
-        assert!(shader.contains("bool metered_lit = true;"));
-        assert!(shader.contains("metered_lit ? coverage : -coverage"));
-        assert!(!shader.contains("2.0 * metered_lit"));
-        // Aurora and airglow are drawn at a fixed display brightness: a
-        // texel they dominate is night to the meter, or it chases itself.
-        assert!(shader.contains("metered_lit = metered_lit && dot(radiance - night_sky,"));
+        // No exposure in the meter's output, and no lit/night flag anywhere:
+        // a flag that moves with the exposure fed back into it.
+        assert!(shader.contains("out_color = vec4(luminance, luminance, 0.0, coverage);"));
+        assert!(!shader.contains("metered_lit"));
+        // Kept only for the driver's register allocation (64, not 72).
+        assert!(shader.contains("lit_ground ? coverage : -coverage"));
+        let procedural = include_str!("../shaders/earth.frag");
+        assert!(procedural.contains("layout(constant_id = 0) const int METER_MODE = 0;"));
     }
 
     #[test]

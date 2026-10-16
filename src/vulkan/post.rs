@@ -12,6 +12,9 @@ use super::{find_memory_type, find_readback_memory_type, RendererResult};
 pub(super) const HDR_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 /// Exposure metering reads the first pyramid level at most this wide.
 const METER_MAX_WIDTH: u32 = 64;
+/// The meter's draws render this many pixels per meter texel along each
+/// axis; box-filtered mip levels average them down to the meter grid.
+const METER_SUPERSAMPLE_LEVELS: u32 = 2;
 const MAX_TARGETS: u32 = 32;
 
 /// Push constants of `post.frag`.
@@ -194,18 +197,41 @@ pub(super) struct MeterReading {
 }
 
 /// One meter texel of the Earth: its scene luminance, its weight (coverage,
-/// centre-weighted) and whether it is sunlit (scaled by the camera's
-/// exposure) or drawn at the night side's own exposure.
+/// centre-weighted) and how much of its light is sunlit or twilit rather
+/// than the night side's own (0-1).
 struct MeterSample {
     luminance: f32,
     weight: f32,
-    lit: bool,
+    lit: f32,
 }
 
-/// Pre-exposure of the night series the night side is drawn at (EV 16,
-/// `NIGHT_SERIES_PREEXPOSURE` in earth_textured.frag; a test in vulkan.rs
-/// keeps the two equal).
-pub(super) const NIGHT_SERIES_PREEXPOSURE: f32 = 65536.0;
+/// The key's share of the Earth's metering weight: the luminance at the
+/// 85th percentile, averaged in stops over the 80th-90th so that it slides
+/// instead of jumping when that percentile crosses from one kind of light
+/// to another (twilight to night is ~3 stops between neighbouring texels).
+/// Returns the key and how sunlit it is. `samples` are sorted by luminance.
+fn windowed_key(samples: &[MeterSample], total: f32) -> (f32, f32) {
+    const WINDOW: (f32, f32) = (0.80, 0.90);
+    let (mut accumulated, mut log_sum, mut lit_sum, mut window_weight) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+    for sample in samples {
+        let start = accumulated.max(WINDOW.0 * total);
+        accumulated += sample.weight;
+        let end = accumulated.min(WINDOW.1 * total);
+        if end > start {
+            let share = end - start;
+            log_sum += share * sample.luminance.log2();
+            lit_sum += share * sample.lit;
+            window_weight += share;
+        }
+        if accumulated >= WINDOW.1 * total {
+            break;
+        }
+    }
+    if window_weight <= 0.0 {
+        return samples.last().map_or((1.0, 1.0), |s| (s.luminance, s.lit));
+    }
+    ((log_sum / window_weight).exp2(), lit_sum / window_weight)
+}
 
 /// Scene luminance above which a meter texel holds sunlit Earth: a tenth
 /// of a percent of white under a zenith Sun, far over moonlit cloud
@@ -225,8 +251,12 @@ pub(super) struct HdrTarget {
     /// from a one-eighth-resolution pass; each with the set its pass reads.
     bloom: BloomImage,
     coarse: BloomImage,
-    meter_level: u32,
     meter_extent: vk::Extent2D,
+    /// The meter's own scene-luminance image (earth_textured.frag
+    /// METER_MODE): level 0 is drawn, the last level is the meter grid.
+    meter_image: vk::Image,
+    meter_image_memory: vk::DeviceMemory,
+    meter_view: vk::ImageView,
     meter_buffer: vk::Buffer,
     meter_memory: vk::DeviceMemory,
     meter_ptr: *const u16,
@@ -398,8 +428,10 @@ impl HdrTarget {
                 descriptor_set,
                 extent,
                 mip_levels,
-                meter_level,
                 meter_extent,
+                meter_image: vk::Image::null(),
+                meter_image_memory: vk::DeviceMemory::null(),
+                meter_view: vk::ImageView::null(),
                 meter_buffer,
                 meter_memory,
                 meter_ptr,
@@ -408,7 +440,9 @@ impl HdrTarget {
                 bloom: BloomImage::empty(extent, 2),
                 coarse: BloomImage::empty(extent, 8),
             };
-            if let Err(error) = target.create_bloom(device, memory_properties, post) {
+            if let Err(error) = target.create_bloom(device, memory_properties, post)
+                .and_then(|()| target.create_meter_image(device, memory_properties))
+            {
                 target.destroy(device);
                 return Err(error);
             }
@@ -445,9 +479,136 @@ impl HdrTarget {
         self.bloom.record(device, command_buffer, post, 0.0);
     }
 
+    unsafe fn create_meter_image(&mut self, device: &Device, memory_properties: vk::PhysicalDeviceMemoryProperties) -> RendererResult<()> {
+        let extent = self.meter_render_extent();
+        self.meter_image = device.create_image(
+            &vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(HDR_FORMAT)
+                .extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 })
+                .mip_levels(METER_SUPERSAMPLE_LEVELS + 1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED),
+            None,
+        )?;
+        let requirements = device.get_image_memory_requirements(self.meter_image);
+        let index = find_memory_type(memory_properties, requirements.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        self.meter_image_memory = device.allocate_memory(
+            &vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(index), None)?;
+        device.bind_image_memory(self.meter_image, self.meter_image_memory, 0)?;
+        self.meter_view = device.create_image_view(
+            &vk::ImageViewCreateInfo::default()
+                .image(self.meter_image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(HDR_FORMAT)
+                .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1)),
+            None,
+        )?;
+        Ok(())
+    }
+
+    /// The meter's draws cover this raster (the meter grid, supersampled).
+    pub fn meter_render_extent(&self) -> vk::Extent2D {
+        vk::Extent2D {
+            width: self.meter_extent.width << METER_SUPERSAMPLE_LEVELS,
+            height: self.meter_extent.height << METER_SUPERSAMPLE_LEVELS,
+        }
+    }
+
+    /// Clears the meter image and begins rendering into it; the caller
+    /// draws the Earth's meter pipelines, then `record_meter_end`.
+    pub unsafe fn record_meter_begin(&self, device: &Device, command_buffer: vk::CommandBuffer) {
+        let barrier = vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::empty())
+            .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .image(self.meter_image)
+            .subresource_range(self.levels(0, 1));
+        device.cmd_pipeline_barrier(command_buffer, vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::DependencyFlags::empty(), &[], &[], &[barrier]);
+        let attachment = [vk::RenderingAttachmentInfo::default()
+            .image_view(self.meter_view)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.0; 4] } })];
+        device.cmd_begin_rendering(command_buffer, &vk::RenderingInfo::default()
+            .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: self.meter_render_extent() })
+            .layer_count(1)
+            .color_attachments(&attachment));
+    }
+
+    /// Ends the meter's draws, box-filters them down to the meter grid and
+    /// copies that to the host-visible buffer `read_meter` reads.
+    pub unsafe fn record_meter_end(&self, device: &Device, command_buffer: vk::CommandBuffer) {
+        device.cmd_end_rendering(command_buffer);
+        let to_source = vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+            .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+            .image(self.meter_image)
+            .subresource_range(self.levels(0, 1));
+        device.cmd_pipeline_barrier(command_buffer, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[to_source]);
+        let render = self.meter_render_extent();
+        for level in 1..=METER_SUPERSAMPLE_LEVELS {
+            let to_destination = vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::empty())
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .image(self.meter_image)
+                .subresource_range(self.levels(level, 1));
+            device.cmd_pipeline_barrier(command_buffer, vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[to_destination]);
+            let corner = |mip: u32| vk::Offset3D { x: (render.width >> mip) as i32, y: (render.height >> mip) as i32, z: 1 };
+            let layers = |mip| vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(mip).layer_count(1);
+            let blit = [vk::ImageBlit::default()
+                .src_subresource(layers(level - 1))
+                .src_offsets([vk::Offset3D::default(), corner(level - 1)])
+                .dst_subresource(layers(level))
+                .dst_offsets([vk::Offset3D::default(), corner(level)])];
+            device.cmd_blit_image(command_buffer, self.meter_image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                self.meter_image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &blit, vk::Filter::LINEAR);
+            let to_next_source = vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .image(self.meter_image)
+                .subresource_range(self.levels(level, 1));
+            device.cmd_pipeline_barrier(command_buffer, vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[to_next_source]);
+        }
+        let copy = [vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .mip_level(METER_SUPERSAMPLE_LEVELS)
+                .layer_count(1))
+            .image_extent(vk::Extent3D { width: self.meter_extent.width, height: self.meter_extent.height, depth: 1 })];
+        device.cmd_copy_image_to_buffer(command_buffer, self.meter_image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            self.meter_buffer, &copy);
+        let host_read = [vk::BufferMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ)
+            .buffer(self.meter_buffer)
+            .size(vk::WHOLE_SIZE)];
+        device.cmd_pipeline_barrier(command_buffer, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST,
+            vk::DependencyFlags::empty(), &[], &host_read, &[]);
+    }
+
     pub unsafe fn destroy(&self, device: &Device) {
         self.bloom.destroy(device, self.pool);
         self.coarse.destroy(device, self.pool);
+        device.destroy_image_view(self.meter_view, None);
+        device.destroy_image(self.meter_image, None);
+        device.free_memory(self.meter_image_memory, None);
         device.unmap_memory(self.meter_memory);
         device.destroy_buffer(self.meter_buffer, None);
         device.free_memory(self.meter_memory, None);
@@ -487,8 +648,7 @@ impl HdrTarget {
         );
     }
 
-    /// Box-filtered pyramid, metering copy, then every level readable by the
-    /// camera pass.
+    /// Box-filtered pyramid, then every level readable by the camera pass.
     pub unsafe fn record_resolve(&self, device: &Device, command_buffer: vk::CommandBuffer) {
         let to_source = vk::ImageMemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
@@ -546,19 +706,6 @@ impl HdrTarget {
             device.cmd_pipeline_barrier(command_buffer, vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[to_next_source]);
         }
-        let copy = [vk::BufferImageCopy::default()
-            .image_subresource(vk::ImageSubresourceLayers::default()
-                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                .mip_level(self.meter_level)
-                .layer_count(1))
-            .image_extent(vk::Extent3D { width: self.meter_extent.width, height: self.meter_extent.height, depth: 1 })];
-        device.cmd_copy_image_to_buffer(command_buffer, self.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-            self.meter_buffer, &copy);
-        let host_read = [vk::BufferMemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-            .dst_access_mask(vk::AccessFlags::HOST_READ)
-            .buffer(self.meter_buffer)
-            .size(vk::WHOLE_SIZE)];
         let to_shader = vk::ImageMemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::TRANSFER_READ)
             .dst_access_mask(vk::AccessFlags::SHADER_READ)
@@ -567,8 +714,7 @@ impl HdrTarget {
             .image(self.image)
             .subresource_range(self.levels(0, self.mip_levels));
         device.cmd_pipeline_barrier(command_buffer, vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::HOST,
-            vk::DependencyFlags::empty(), &[], &host_read, &[to_shader]);
+            vk::PipelineStageFlags::FRAGMENT_SHADER, vk::DependencyFlags::empty(), &[], &[], &[to_shader]);
     }
 
     /// Reads the metering level of the last completed frame. Call only after
@@ -588,14 +734,12 @@ impl HdrTarget {
     /// rim. A frame without the Earth is a starfield.
     ///
     /// The Earth's night side is drawn at an exposure of its own (EV 16,
-    /// `night_gain` in earth_textured.frag), so its texels do not scale
-    /// with the camera's. The shader flags them with a negative coverage
-    /// and the meter undoes the gain: read as scene luminance they are the
-    /// same at every camera exposure. Read naively they looked a stop darker
-    /// for every stop the camera opened, the target chased the exposure,
-    /// and once they fell under the subject cut the key jumped to the lit
-    /// limb: a sawtooth between EV 8 and 13 every two seconds, with the blue
-    /// twilight arc blooming and fading in step.
+    /// `night_gain` in earth_textured.frag), so the camera's image cannot be
+    /// metered: no single factor undoes a texel that holds both twilight
+    /// and night light. The meter reads two small draws of the Earth in
+    /// scene luminance instead (`record_meter_begin`): red with the night
+    /// side at its own brightness, green without it, alpha the coverage.
+    /// No camera exposure enters them, so the target cannot chase it.
     pub fn read_meter(&self) -> Option<MeterReading> {
         let preexposure = self.meter_preexposure?;
         let (width, height) = (self.meter_extent.width as usize, self.meter_extent.height as usize);
@@ -607,26 +751,24 @@ impl HdrTarget {
             // Overflowed half floats are the brightest texels in frame, not
             // missing data: skipping them once locked the meter at a night
             // exposure while twilight blew the frame out.
-            let [r, g, b, a] = [0, 1, 2, 3].map(|c| {
+            let [total, sunlit, _, a] = [0, 1, 2, 3].map(|c| {
                 let value = crate::sky::f16_to_f32(texel[c]);
                 if value.is_infinite() { 65504.0 } else { value }
             });
-            if r.is_nan() || g.is_nan() || b.is_nan() || a.is_nan() {
+            if total.is_nan() || sunlit.is_nan() || a.is_nan() {
                 continue;
             }
-            let lit = a >= 0.0;
-            let a = a.abs().min(1.0);
-            let exposure = if lit { preexposure } else { preexposure.max(NIGHT_SERIES_PREEXPOSURE) };
+            let a = a.clamp(0.0, 1.0);
             coverage += f64::from(a);
-            whole_frame.push(((0.2126 * r + 0.7152 * g + 0.0722 * b) / exposure).clamp(1.0e-12, 4.0));
+            whole_frame.push(total.clamp(1.0e-12, 4.0));
             if a < 0.25 {
                 continue;
             }
             let x = ((index % width) as f32 + 0.5) / width as f32 - 0.5;
             let y = ((index / width) as f32 + 0.5) / height as f32 - 0.5;
             let centre = 1.0 - (x * x + y * y);
-            let luminance = (0.2126 * r + 0.7152 * g + 0.0722 * b) / a / exposure;
-            samples.push(MeterSample { luminance: luminance.clamp(1.0e-12, 4.0), weight: a * centre, lit });
+            let lit = if total > 0.0 { (sunlit / total).clamp(0.0, 1.0) } else { 0.0 };
+            samples.push(MeterSample { luminance: (total / a).clamp(1.0e-12, 4.0), weight: a * centre, lit });
         }
         let coverage = (coverage / (width * height) as f64) as f32;
         whole_frame.sort_by(|a, b| a.total_cmp(b));
@@ -650,40 +792,51 @@ impl HdrTarget {
         samples.sort_by(|a, b| a.luminance.total_cmp(&b.luminance));
         // Meter the lit part: an airless night side is black, and with a
         // crescent it took the 85th percentile, so the exposure opened up
-        // until the crescent was a white blot. Anything under 1/500 of the
-        // brightest lit percent is not part of the subject. The Earth's
-        // night side (moonlight, cities, aurora) is a subject in its own
-        // right: it stays, and outweighs a thin twilight arc as the night
-        // footage's exposure does, with the arc blooming over it.
-        let lit: Vec<f32> = samples.iter().filter(|s| s.lit).map(|s| s.luminance).collect();
+        // until the crescent was a white blot. Sunlit light under ~1/500 of
+        // the brightest lit percent is not part of the subject (eased over
+        // two stops and over 40-60 % sunlit, so no texel drops out at
+        // once). The Earth's night side (moonlight, cities, aurora) is a
+        // subject in its own right: it stays, and outweighs a thin twilight
+        // arc as the night footage's exposure does, with the arc blooming
+        // over it.
+        let lit: Vec<f32> = samples.iter().filter(|s| s.lit >= 0.5).map(|s| s.luminance).collect();
         if let Some(&reference) = lit.get((lit.len() * 99 / 100).min(lit.len().saturating_sub(1))) {
-            samples.retain(|sample| !sample.lit || sample.luminance >= reference * 2.0e-3);
+            let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
+            for sample in &mut samples {
+                // Only texels mostly sunlit are judged: the night side under
+                // a little sunlit high air stays a subject (weighted by its
+                // sunlit share, the aurora view at 1500 km lost a fifth of
+                // its night texels and was metered for the limb, +0.7 EV).
+                let sunlit = smooth(((sample.lit - 0.4) / 0.2).clamp(0.0, 1.0));
+                let bright = smooth(((sample.luminance / (reference * 1.0e-3)).log2() / 2.0).clamp(0.0, 1.0));
+                sample.weight *= 1.0 - sunlit * (1.0 - bright);
+            }
         }
         let total: f32 = samples.iter().map(|s| s.weight).sum();
         // A thin arc may bloom over the night side, but a crescent that is a
         // real part of the globe is the subject: from 1.5 % of the Earth's
         // area to 4 % its median is held to ~1.5 stops over the key. The
         // night key alone once put a wide crescent at EV 17, a white blot.
-        // Daylight is found by brightness over the whole frame, not by the
-        // lit flag: a thin crescent falls mostly in meter texels it shares
-        // with the night side, which read as night or under the coverage
-        // cut (8 of 217 Earth texels for a crescent of ~5 %).
+        // Daylight is found by brightness over the whole frame: a thin
+        // crescent falls mostly in meter texels it shares with the night
+        // side, which read under the coverage cut (8 of 217 Earth texels for
+        // a crescent of ~5 %).
         let daylit = &whole_frame[whole_frame.partition_point(|&l| l < DAYLIGHT_FLOOR)..];
         let earth_texels = coverage * (width * height) as f32;
         let lit_share = if earth_texels > 0.0 { daylit.len() as f32 / earth_texels } else { 0.0 };
         let crescent = daylit.get(daylit.len() / 2).map_or(0.0, |median| median / 2.8);
         let blend = ((lit_share - 0.015) / 0.025).clamp(0.0, 1.0);
-        let mut accumulated = 0.0;
-        let mut key = samples.last().map_or(1.0, |s| s.luminance);
-        let mut key_lit = samples.last().is_none_or(|s| s.lit);
-        for sample in &samples {
-            accumulated += sample.weight;
-            if accumulated >= 0.85 * total {
-                key = sample.luminance;
-                key_lit = sample.lit;
-                break;
-            }
-        }
+        let (key, key_lit) = windowed_key(&samples, total);
+        // The night side's own key, from the texels weighted by how far
+        // they are not sunlit: the sunrise band is judged against it while
+        // the night side holds most of the frame, so a bright sunlit air
+        // band over a night limb stays a band (a thin coloured line beside
+        // the Sun) rather than becoming the subject.
+        let night_samples: Vec<MeterSample> = samples.iter()
+            .map(|s| MeterSample { luminance: s.luminance, weight: s.weight * (1.0 - s.lit), lit: 0.0 })
+            .collect();
+        let night_total: f32 = night_samples.iter().map(|s| s.weight).sum();
+        let band_reference = if night_total > 0.5 * total { windowed_key(&night_samples, night_total).0.min(key) } else { key };
         // A thin sunlit band ten stops and more over the key: the twilight
         // arc at sunrise and sunset in a frame metered for the night side.
         // Exposed only once it filled 3 % of the frame, the arc sat 2^5-2^7
@@ -695,9 +848,9 @@ impl HdrTarget {
         // footage. The controller applies it only with the Sun near the
         // limb in view: a twilit limb in a night view stays overexposed, as
         // the footage's night exposure keeps the aurora and lights bright.
-        let band = if p995 > 1024.0 * key { p995 } else { 0.0 };
+        let band = if p995 > 1024.0 * band_reference { p995 } else { 0.0 };
         if std::env::var_os("EARTH_NATIVE_METER_DEBUG").is_some() {
-            eprintln!("meter: pre={preexposure:.3e} key={key:.3e} lit={key_lit} p97={p97:.3e} highlight={highlight:.3e} p995={p995:.3e} band={band:.3e} lit_share={lit_share:.3} crescent={crescent:.3e} blend={blend:.2} earth_weight={total:.1} texels={}", width * height);
+            eprintln!("meter: pre={preexposure:.3e} key={key:.3e} lit={key_lit:.2} p97={p97:.3e} highlight={highlight:.3e} p995={p995:.3e} band={band:.3e} lit_share={lit_share:.3} crescent={crescent:.3e} blend={blend:.2} earth_weight={total:.1} texels={}", width * height);
         }
         let metered = key;
         // Log-space blend: a partial share closes down by part of the stops.
@@ -706,7 +859,7 @@ impl HdrTarget {
         Some(MeterReading {
             log2_luminance: key.log2(),
             coverage,
-            sunlit: if key_lit { (1.0 - (key / metered).log2()).clamp(0.0, 1.0) } else { 0.0 },
+            sunlit: (key_lit * (1.0 - (key / metered).log2())).clamp(0.0, 1.0),
             band_log2: (band > key).then(|| band.log2()),
         })
     }
@@ -815,5 +968,43 @@ impl BloomImage {
         device.destroy_image_view(self.view, None);
         device.destroy_image(self.image, None);
         device.free_memory(self.memory, None);
+    }
+}
+
+#[cfg(test)]
+mod meter_tests {
+    use super::*;
+
+    fn frame(lit_share: f32) -> Vec<MeterSample> {
+        // 1000 equal texels: twilit ones over night ones, ~3 stops apart.
+        let lit = (lit_share * 1000.0).round() as usize;
+        let mut samples: Vec<MeterSample> = (0..1000)
+            .map(|i| if i < lit {
+                MeterSample { luminance: 3.0e-6, weight: 1.0, lit: 1.0 }
+            } else {
+                MeterSample { luminance: 4.0e-7, weight: 1.0, lit: 0.0 }
+            })
+            .collect();
+        samples.sort_by(|a, b| a.luminance.total_cmp(&b.luminance));
+        samples
+    }
+
+    #[test]
+    fn key_slides_across_the_twilight_to_night_gap() {
+        let mut previous: Option<(f32, f32)> = None;
+        for step in 0..=40 {
+            let samples = frame(0.40 - step as f32 * 0.01);
+            let (key, lit) = windowed_key(&samples, 1000.0);
+            if let Some((previous_key, previous_lit)) = previous {
+                assert!((key.log2() - previous_key.log2()).abs() < 0.35, "key jumped at step {step}");
+                assert!((lit - previous_lit).abs() <= 0.101, "sunlit weight jumped at step {step}");
+            }
+            previous = Some((key, lit));
+        }
+        // Clear of the window the key is the plain percentile again.
+        let (key, lit) = windowed_key(&frame(0.40), 1000.0);
+        assert!((key / 3.0e-6 - 1.0).abs() < 1.0e-3 && lit == 1.0);
+        let (key, lit) = windowed_key(&frame(0.0), 1000.0);
+        assert!((key / 4.0e-7 - 1.0).abs() < 1.0e-3 && lit == 0.0);
     }
 }

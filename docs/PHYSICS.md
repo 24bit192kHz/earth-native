@@ -273,21 +273,34 @@ a full-frame camera behind an ISS window (`shaders/post.frag`):
   level local-horizontal attitude), 78° horizontal lens, pitched so the
   horizon sits ~20 % from the top, 20 fps while riding (the globe animates
   lightning and aurora at 8 fps and otherwise redraws only when it moves).
-- **Auto exposure:** metered on a 64 px mip: the 85th-percentile luminance
-  of the lit part of the body (anything under 1/500 of its brightest
-  percent is left out, so a crescent is exposed for the crescent; the
-  Earth's night side, which has its own exposure, is read at that
-  exposure and kept as a subject, so a thin twilight arc over it blooms
-  at the night exposure instead of holding the camera down), or a highlight rule when bright sunlit sky covers more than 3 %
+- **Auto exposure:** metered on two small draws of the Earth (the meter
+  grid, ~64 texels wide, at 4×4 samples per texel, box-filtered) in scene
+  luminance, with no camera exposure in them: one with the night side at
+  its own brightness, one without it, whose ratio is how far each texel is
+  sunlit. Ground counts as sunlit until the Sun is ~9° below it (eased over
+  7.5-11°), air past the limb while its closest approach clears the Earth's
+  shadow, and moonlight never: counted as sunlit all the way, twilight
+  closed the camera ~70 s before the footage's night series ends at ISS
+  dawn. The camera's image could not be metered: the night side is drawn
+  at an exposure of its own, and a texel holding twilight and night light
+  at once read up to 8 stops wrong; the lit/night flag that chose between
+  them moved with the exposure, which at dusk cycled the camera between
+  EV 7.6 and 10 every five frames. The key is the 85th-percentile luminance
+  of the lit part of the body (sunlit light under 1/500 of its brightest
+  percent is left out, eased over two stops, so a crescent is exposed for
+  the crescent; the Earth's night side is kept as a subject, so a thin
+  twilight arc over it blooms at the night exposure instead of holding the
+  camera down), averaged in stops over the 80th-90th percentiles so it
+  slides instead of jumping where that percentile crosses from twilight to
+  night, or a highlight rule when bright sunlit sky covers more than 3 %
   of the frame (held ~1.5 stops over the key so it keeps its colours). With
   the Sun on or up to 10° above the limb in view (the sunrise and sunset
-  arc), the frame's brightest half percent is held at the key: the meter's
+  arc), the frame's brightest half percent is held at the key (judged
+  against the night side's own key while it holds most of the frame, so a
+  sunlit air band over a night limb stays a band): the meter's
   texels average ~30×30 pixels, so this leaves the arc's core a few stops
   over white and its layers coloured, a thin line beside a visible Sun, as
-  in the footage. Ground counts as sunlit (scaled by the camera's exposure)
-  until the Sun is ~9° below it: cut at -6°, the twilit side of a dusk view
-  read far too dark to the meter, which then jumped to the night exposure in
-  ~2 s while a tenth of the frame blew out. Daylight stays near a "sunny 16"
+  in the footage. Daylight stays near a "sunny 16"
   exposure: a low Sun or open ocean is lifted by 0.6 of its deficit, at most
   0.9 stops, and beyond 1.5 stops a sunlit key (a low Sun, dusk) opens up by
   half its deficit, as the footage's camera keeps near the day exposure
@@ -298,10 +311,21 @@ a full-frame camera behind an ISS window (`shaders/post.frag`):
   in frame does not cap the exposure, and a frame without the Earth keeps
   the exposure it had. Light
   adaptation is fast (0.12 s, at most 1.5 stops over on the first frames),
-  dark adaptation slow (0.9 s), so panning from the night sky back to the
+  dark adaptation slow (0.9 s). Where the scene itself carries the camera
+  into the night or out of it, changes are limited to 0.5 stop/s: crossing
+  the terminator from the ISS, the key slides ~8 stops in ~4 s as twilit
+  ground enters the frame, then wanders by up to a stop with the clouds
+  (live ISS dawn, 2026-10-16). Closing is limited likewise when the target
+  exceeds EV 2.4 and no sunrise band or Sun protection is active. While the
+  user steers the camera (drag, look or fly keys, zoom) and for 2 s after,
+  neither limit applies: the subject itself changed. Daylight and sunrise
+  retain fast closing, so panning from the night sky back to the
   daylit Earth does not flash white. A cut to another view is shown at the
   daylight exposure until the new view has been metered (two frames), then
   snaps: a night exposure carried into a daylit view was a white flash.
+  The first two seconds after a cut also allow fast closing while delayed
+  meter readings settle, so a reading still describing the old view does
+  not strand the new one at a high exposure behind the limit.
 - **The night side's own exposure:** city lights, moonlit cloud and ground
   (tinted slightly blue, the Purkinje shift), lightning, airglow and aurora
   are drawn as a night series (EV 16) records them whatever the camera

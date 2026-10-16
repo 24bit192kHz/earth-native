@@ -1,0 +1,577 @@
+#!/usr/bin/env python3
+"""Capture and measure a private headless renderer without controlling the wallpaper.
+
+tools/render-isolated --binary target/release/earth-native --out /tmp/earth-ab \
+    --label baseline --size 3840x2160 --scenes day,night,sunrise
+
+Every run owns its display server, runtime directory, IPC socket and renderer.
+Weather files are copied once under --out, retaining their original timestamps.
+GPU timings exclude capture/readback. NVIDIA device measurements include every
+process on the card; process measurements are explicitly identified as such.
+"""
+import argparse
+import csv
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import select
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+
+SCENES = {
+    "day": (1710936000, ["pov", 24, 36, 420, 330, "auto", 78]),
+    "clouds": (1710920000, ["pov", 36, -4, 420, 100, "auto", 78]),
+    "sunrise": (1710948312, ["pov", 20, 60, 420, 262, "auto", 78]),
+    "sunset": (1710945000, ["pov", 20, 60, 420, 262, "auto", 78]),
+    "night": (1710975600, ["pov", 40, 5, 420, 40, "auto", 78]),
+    "sahara": (1710933600, ["pov", 23, 10, 420, 0, 89, 40]),
+    "outback": (1710903840, ["pov", -25, 134, 420, 0, 89, 40]),
+    "india-night": (1710975600, ["pov", 22, 78, 420, 300, "auto", 78]),
+    "globe": (1710936000, [165, 5, 8]),
+    "aurora": (1710975600, ["pov", 62, 15, 1500, 0, 35, 78]),
+    "limb": (1710975600, ["pov", 60, 15, 420, 0, 20, 78]),
+    "dark-limb": (1710975600, ["pov", 0, 15, 420, 90, 20, 78]),
+    "sunglint": (1710972000, ["pov", 10, -120, 420, 256, 62, 78]),
+    "moonlit": (1711348400, ["pov", 0, -30, 420, 270, "auto", 78]),
+    "moonrise": (1711348400, ["pov", 0, -20, 420, 270, 4, 78]),
+    "live": (None, ["live"]),
+}
+DEVICE_FIELDS = ["index", "uuid", "name", "driver_version", "utilization.gpu",
+                 "utilization.memory", "memory.used", "power.draw", "clocks.gr",
+                 "clocks.mem", "temperature.gpu"]
+
+
+def run(*parts, env=None, timeout=10, check=True):
+    return subprocess.run([str(part) for part in parts], env=env, timeout=timeout,
+                          capture_output=True, text=True, check=check)
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def write_json(path, value):
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(value, indent=2) + "\n")
+    temporary.replace(path)
+
+
+def status_fields(status):
+    fields = dict(re.findall(r"(\w+)=([^\s]+)", status))
+    timing = re.search(r"gpu_ms=([\d.]+)\(star=([\d.]+),earth=([\d.]+),post=([\d.]+)\)", status)
+    if timing:
+        fields.update(zip(("gpu_ms", "star_ms", "earth_ms", "post_ms"),
+                          map(float, timing.groups())))
+    return fields
+
+
+def cpu_ticks(pid):
+    # /proc/PID/stat comm can contain spaces and parentheses.
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return int(fields[11]) + int(fields[12])
+
+
+def memory(pid):
+    result = {key: int(value) for key, value in re.findall(
+        r"^(Rss|Pss|Pss_Anon|Pss_File|Pss_Shmem|Anonymous|Swap):\s+(\d+)",
+        Path(f"/proc/{pid}/smaps_rollup").read_text(), re.M)}
+    result.update({key: int(value) for key, value in re.findall(
+        r"^(VmHWM|VmRSS|VmSwap):\s+(\d+)",
+        Path(f"/proc/{pid}/status").read_text(), re.M)})
+    return result
+
+
+def freeze_weather(out):
+    """Never update source data, fabricate observations, or require live clouds."""
+    snapshot, provenance = out / "weather.json", out / "weather-provenance.json"
+    if snapshot.exists():
+        return snapshot, json.loads(provenance.read_text()) if provenance.exists() else {
+            "limitations": ["Existing snapshot has no provenance file."]}
+    data = Path(os.environ.get("EARTH_NATIVE_DATA_DIR",
+                Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "earth-native"))
+    source_manifest = Path(os.environ.get("EARTH_NATIVE_WEATHER_MANIFEST", data / "weather/current.json"))
+    info = {"source_manifest": str(source_manifest), "frozen_unix_utc": time.time(),
+            "files": [], "limitations": []}
+    if not source_manifest.exists():
+        # The renderer treats a nonexistent configured manifest as no weather.
+        info["limitations"].append("Weather manifest unavailable; static/authored weather is used.")
+        write_json(provenance, info)
+        return out / "no-weather-manifest.json", info
+    manifest_bytes = source_manifest.read_bytes()
+    info["manifest_sha256"] = hashlib.sha256(manifest_bytes).hexdigest()
+    manifest = json.loads(manifest_bytes)
+    weather_dir = out / "weather-files"
+    weather_dir.mkdir(exist_ok=True)
+    for key in ("texture", "clouds_texture"):
+        if not manifest.get(key):
+            continue
+        source = Path(manifest[key])
+        if not source.is_absolute():
+            source = source_manifest.parent / source
+        if not source.is_file():
+            if key == "texture":
+                raise FileNotFoundError(f"Required weather field file missing: {source}")
+            info["limitations"].append(f"Optional {key} missing: {source}; static clouds used.")
+            manifest[key] = None
+            continue
+        destination = weather_dir / f"{key}-{source.name}"
+        shutil.copy2(source, destination)
+        record = {"kind": key, "source": str(source), "copy": str(destination),
+                  "bytes": destination.stat().st_size, "sha256": sha256(destination)}
+        expected = manifest.get("sha256" if key == "texture" else "clouds_sha256")
+        if expected and expected != record["sha256"]:
+            raise ValueError(f"Weather changed or failed checksum while copying: {source}")
+        sidecar = Path(str(source) + ".json")
+        if sidecar.is_file():
+            target = Path(str(destination) + ".json")
+            shutil.copy2(sidecar, target)
+            record["sidecar_sha256"] = sha256(target)
+        manifest[key] = str(destination)
+        info["files"].append(record)
+    # Validity times are original observation times. Freshness uses wall time
+    # in the renderer; status + capture uniforms expose the resulting flags.
+    info["observation_timestamps_preserved"] = True
+    write_json(snapshot, manifest)
+    write_json(provenance, info)
+    return snapshot, info
+
+
+def gpu_sample(pid, server_pid):
+    """Record raw query text and parsed data; absent values remain null."""
+    sample = {"wall_unix_utc": time.time(), "monotonic": time.monotonic()}
+    if not shutil.which("nvidia-smi"):
+        sample["unavailable"] = "nvidia-smi is not installed"
+        return sample
+    for name, fields, option in (("device", DEVICE_FIELDS, "--query-gpu"),
+                                ("process_memory", ["pid", "gpu_uuid", "used_gpu_memory"], "--query-compute-apps")):
+        try:
+            result = run("nvidia-smi", f"{option}={','.join(fields)}", "--format=csv,noheader,nounits", check=False)
+            sample[name + "_raw"] = result.stdout
+            sample[name + "_error"] = result.stderr.strip() or None
+            sample[name + "_returncode"] = result.returncode
+            rows = [dict(zip(fields, (part.strip() for part in row)))
+                    for row in csv.reader(result.stdout.splitlines()) if len(row) == len(fields)]
+            sample[name] = rows if name == "device" else [row for row in rows if row["pid"] == str(pid)]
+            if name == "process_memory":
+                sample["display_server_memory"] = [row for row in rows if row["pid"] == str(server_pid)]
+        except (OSError, subprocess.TimeoutExpired) as error:
+            sample[name + "_error"] = str(error)
+    return sample
+
+
+def stop_owned(process):
+    if process is not None and process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+
+
+def stop_private(process, server):
+    """Stop a private renderer and its display server.
+
+    Headless gamescope (3.16.25, NVIDIA) segfaults in its own exit path
+    whenever it exits, even after its renderer stopped cleanly, and leaves a
+    core dump each time. It holds no state worth flushing, so it is killed
+    first; the renderer loses its display and exits, or is stopped after.
+    Xvfb exits cleanly and keeps the gentle order.
+    """
+    gamescope = isinstance(server, subprocess.Popen) and server.args and server.args[0] == "gamescope"
+    if gamescope and server.poll() is None:
+        server.kill()
+        server.wait(timeout=5)
+    stop_owned(process)
+    stop_owned(server)
+
+
+class TrackedChild:
+    """Track only the renderer PID emitted inside our private compositor.
+
+    Gamescope is the renderer's parent, so this process cannot waitpid it.
+    The /proc start time prevents signalling a reused PID during cleanup.
+    """
+    def __init__(self, pid):
+        self.pid = pid
+        self.start_ticks = self._stat()[19]
+
+    def _stat(self):
+        return Path(f"/proc/{self.pid}/stat").read_text().rsplit(")", 1)[1].split()
+
+    def poll(self):
+        try:
+            stat = self._stat()
+            return 0 if stat[0] == "Z" or stat[19] != self.start_ticks else None
+        except FileNotFoundError:
+            return 0
+
+    def terminate(self):
+        if self.poll() is None:
+            try:
+                os.kill(self.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+    def kill(self):
+        if self.poll() is None:
+            try:
+                os.kill(self.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    def wait(self, timeout):
+        deadline = time.monotonic() + timeout
+        while self.poll() is None:
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(f"owned renderer {self.pid}", timeout)
+            time.sleep(0.02)
+
+
+def start_gamescope(binary, size, runtime, env, log):
+    width, height = size.split("x")
+    marker = runtime / "renderer.pid"
+    wrapper = "import os,sys; open(sys.argv[1], 'x').write(str(os.getpid())); os.execv(sys.argv[2], sys.argv[2:])"
+    server_env = dict(env)
+    server_env.pop("DISPLAY", None)
+    server_env.pop("WAYLAND_DISPLAY", None)
+    launcher = subprocess.Popen(["gamescope", "--backend", "headless", "-W", width, "-H", height,
+                                 "-w", width, "-h", height, "--", sys.executable, "-I", "-c", wrapper,
+                                 str(marker), str(binary), "serve"], env=server_env,
+                                stdout=log, stderr=log)
+    try:
+        deadline = time.monotonic() + 30
+        while not marker.exists() or not marker.read_text().strip():
+            if launcher.poll() is not None:
+                raise RuntimeError(f"Private headless gamescope exited ({launcher.returncode})")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Headless gamescope did not launch private renderer within 30 seconds")
+            time.sleep(0.05)
+        return launcher, TrackedChild(int(marker.read_text()))
+    except BaseException:
+        # Killed, not terminated: see stop_private.
+        if launcher.poll() is None:
+            launcher.kill()
+            launcher.wait(timeout=5)
+        raise
+
+
+def start_xvfb(size, env, log):
+    reader, writer = os.pipe()
+    process = None
+    try:
+        process = subprocess.Popen(["Xvfb", "-displayfd", str(writer), "-screen", "0", f"{size}x24",
+                                    "-nolisten", "tcp", "-noreset", "-ac"], env=env,
+                                   pass_fds=(writer,), stdout=log, stderr=log)
+        os.close(writer)
+        writer = None
+        ready, _, _ = select.select([reader], [], [], 15)
+        if not ready:
+            raise RuntimeError("Private Xvfb did not announce a display within 15 seconds")
+        display = os.read(reader, 128).decode().strip()
+        if not display.isdigit() or process.poll() is not None:
+            raise RuntimeError(f"Private Xvfb failed to start (display response {display!r})")
+        return process, ":" + display
+    except BaseException:
+        stop_owned(process)
+        raise
+    finally:
+        os.close(reader)
+        if writer is not None:
+            os.close(writer)
+
+
+def collect_capture(cli, dest, name, timeout=30):
+    queued = json.loads(cli("capture_frame"))
+    paths = queued.get("images", [])
+    if not paths:
+        paths = [cap["image"] for cap in queued.get("captures", [])]
+    if not paths:
+        raise RuntimeError(f"Unexpected capture response: {queued}")
+    captured = []
+    for index, path in enumerate(paths):
+        source = Path(path)
+        sidecar = source.with_suffix(".json")
+        deadline = time.monotonic() + timeout
+        while not sidecar.exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Capture completion sidecar did not appear: {sidecar}")
+            time.sleep(0.02)
+        metadata = json.loads(sidecar.read_text())
+        if metadata.get("error"):
+            raise RuntimeError(f"Capture failed: {metadata['error']}")
+        image = dest / f"{name}-{index}.jpg"
+        # Copy only: older binaries write /tmp outside our private directory.
+        shutil.copy2(source, image)
+        copied_sidecar = image.with_suffix(".json")
+        shutil.copy2(sidecar, copied_sidecar)
+        captured.append({"image": str(image), "metadata": str(copied_sidecar),
+                         "image_sha256": sha256(image), "frame": metadata})
+    return {"request": queued, "captures": captured}
+
+
+def median(samples, key):
+    values = [sample[key] for sample in samples if isinstance(sample.get(key), (int, float))]
+    return statistics.median(values) if values else None
+
+
+def pmon_rows(raw, pid):
+    rows = []
+    for line in raw.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        fields = line.split()
+        # -o T prefixes HH:MM:SS. Drivers vary in optional columns; retain
+        # full rows rather than silently interpreting a different layout.
+        if len(fields) > 3 and fields[2] == str(pid):
+            rows.append(fields)
+    return rows
+
+
+def pmon_sm_percent(raw, pid):
+    """SM activity is per-process driver telemetry, not a GPU-time percentage."""
+    header = None
+    values = []
+    for line in raw.splitlines():
+        fields = line.lstrip("# ").split()
+        if line.lstrip().startswith("#"):
+            if "pid" in fields and "sm" in fields:
+                header = fields
+            continue
+        if not header or len(fields) < len(header):
+            continue
+        if fields[header.index("pid")] == str(pid):
+            value = fields[header.index("sm")]
+            if value.isdigit():
+                values.append(int(value))
+    return values
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--label", required=True)
+    parser.add_argument("--scenes", help="Comma-separated names; default: all fixed stock scenes")
+    parser.add_argument("--scene-file", type=Path, help='JSON name -> {"unix": seconds, "camera": [...]} (or [seconds, [...]])')
+    parser.add_argument("--size", default="1920x1080", help="Private output WIDTHxHEIGHT (default: %(default)s)")
+    parser.add_argument("--backend", choices=("headless-gamescope", "xvfb"), default="headless-gamescope",
+                        help="Private compositor (default: %(default)s); no automatic fallback")
+    parser.add_argument("--settle", type=float, default=6)
+    parser.add_argument("--measure", type=float, default=8)
+    parser.add_argument("--sample-interval", type=float, default=0.5)
+    parser.add_argument("--env", action="append", default=[], metavar="NAME=VALUE")
+    args = parser.parse_args()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.label) or args.label in (".", ".."):
+        parser.error("--label must be a single safe directory name")
+    if not re.fullmatch(r"[1-9]\d*x[1-9]\d*", args.size) or any(int(n) > 16384 for n in args.size.split("x")):
+        parser.error("--size must be WIDTHxHEIGHT, each dimension at most 16384")
+    if (any(not math.isfinite(value) for value in (args.settle, args.measure, args.sample_interval))
+            or args.settle < 0 or args.measure < 0 or args.sample_interval <= 0):
+        parser.error("settle/measure must be nonnegative; sample interval must be positive")
+    return args
+
+
+def main():
+    args = parse_args()
+    binary, out = args.binary.resolve(), args.out.resolve()
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ValueError(f"Not an executable file: {binary}")
+    required = "gamescope" if args.backend == "headless-gamescope" else "Xvfb"
+    if not shutil.which(required):
+        raise RuntimeError(f"{required} is required for selected backend; no package installation is attempted")
+    scenes = dict(SCENES)
+    if args.scene_file:
+        for name, spec in json.loads(args.scene_file.read_text()).items():
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
+                raise ValueError(f"Unsafe scene name: {name!r}")
+            scenes[name] = (spec["unix"], spec["camera"]) if isinstance(spec, dict) else spec
+    selected = args.scenes.split(",") if args.scenes else (
+        list(json.loads(args.scene_file.read_text())) if args.scene_file else [name for name in scenes if name != "live"])
+    for name in selected:
+        if name not in scenes:
+            raise ValueError(f"Unknown scene {name!r}")
+    overrides = {}
+    reserved = {"DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "EARTH_NATIVE_BACKEND", "EARTH_NATIVE_CAPTURE_DIR", "EARTH_NATIVE_WEATHER_MANIFEST"}
+    for item in args.env:
+        key, separator, value = item.partition("=")
+        if not separator or not re.fullmatch(r"[A-Za-z_]\w*", key) or key in reserved:
+            raise ValueError(f"Invalid or isolation-reserved --env: {key}")
+        overrides[key] = value
+    out.mkdir(parents=True, exist_ok=True)
+    dest = out / args.label
+    dest.mkdir(exist_ok=False)
+    snapshot, weather_info = freeze_weather(out)
+    runtime = Path(tempfile.mkdtemp(prefix="earth-isolated-"))
+    runtime.chmod(0o700)
+    captures = runtime / "captures"
+    captures.mkdir()
+    env = dict(os.environ, EARTH_NATIVE_CONTINUOUS="1")
+    env.update(overrides)
+    env.update(XDG_RUNTIME_DIR=str(runtime), EARTH_NATIVE_BACKEND="x11",
+               EARTH_NATIVE_WEATHER_MANIFEST=str(snapshot), EARTH_NATIVE_CAPTURE_DIR=str(captures))
+    env.pop("WAYLAND_DISPLAY", None)
+    report = {
+        "binary": str(binary), "binary_sha256": sha256(binary),
+        "started_unix_utc": time.time(), "output_size": args.size,
+        "environment_overrides": overrides, "continuous": env["EARTH_NATIVE_CONTINUOUS"],
+        "effective_environment": {key: value for key, value in env.items()
+                                  if key.startswith(("EARTH_NATIVE_", "VK_", "MESA_"))},
+        "weather_manifest": str(snapshot), "weather_provenance": weather_info,
+        "weather_manifest_sha256": sha256(snapshot) if snapshot.exists() else None,
+        "weather": json.loads(snapshot.read_text()) if snapshot.exists() else None,
+        "measurement": {"settle_seconds": args.settle, "measure_seconds": args.measure,
+                        "sample_interval_seconds": args.sample_interval,
+                        "gpu_frame_time_source": "Renderer Vulkan timestamp queries; last completed frame; excludes capture",
+                        "cpu_source": "/proc/PID/stat user+system ticks; percent of one logical CPU",
+                        "memory_source": "/proc/PID/smaps_rollup; KiB",
+                        "device_gpu_source": "nvidia-smi entire device, INCLUDING live wallpaper and other applications",
+                        "process_gpu_source": "nvidia-smi pmon; raw PID-filtered rows; may be unsupported",
+                        "process_vram_source": "nvidia-smi compute-apps used_gpu_memory; MiB; driver reports graphics contexts here too"},
+        "isolation": {"runtime_directory": str(runtime), "no_live_service_commands": True,
+                      "live_wallpaper_kept_running": True, "backend": args.backend},
+        "limitations": ["Private output uses a headless display server, not the live compositor.",
+                        "Whole-device GPU/power/clocks include concurrent applications; they are not per-renderer costs.",
+                        "GPU timestamps are individual completed-frame costs, not a frame-throughput benchmark.",
+                        "Weather observations retain original timestamps; freshness follows wall time and may expire between distant runs.",
+                        "CLI polling and NVIDIA monitoring add measurement activity; captures occur after measurement."],
+        "scenes": {},
+    }
+    process = server = pmon = None
+    pmon_log = None
+    log_path = dest / "renderer.log"
+    cli = lambda *parts: run(binary, *parts, env=env, timeout=40).stdout.strip()
+    previous_signals = {}
+    def interrupted(signum, _frame):
+        raise KeyboardInterrupt(f"Signal {signum}")
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        previous_signals[sig] = signal.signal(sig, interrupted)
+    try:
+        with (dest / "display-server.log").open("w") as server_log, log_path.open("w") as renderer_log:
+            if args.backend == "xvfb":
+                server, display = start_xvfb(args.size, env, server_log)
+                env["DISPLAY"] = display
+                report["isolation"]["display"] = display
+                process = subprocess.Popen([str(binary), "serve"], env=env, stdout=renderer_log, stderr=renderer_log)
+            else:
+                # Renderer stderr inherits gamescope's log through its child.
+                server, process = start_gamescope(binary, args.size, runtime, env, renderer_log)
+            report["renderer_pid"] = process.pid
+            report["display_server_pid"] = server.pid
+            deadline = time.monotonic() + 90
+            while True:
+                if process.poll() is not None:
+                    raise RuntimeError(f"Private renderer exited; see {log_path}")
+                try:
+                    cli("status")
+                    break
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Private renderer did not become ready; see {log_path}")
+                    time.sleep(0.1)
+            cli("body", "earth")
+            for name in selected:
+                unix, camera = scenes[name]
+                cli("time", "live") if unix is None else cli("time", "unix", unix)
+                cli("camera", *camera)
+                time.sleep(args.settle)
+                pmon_path = dest / f"{name}-pmon.txt"
+                if args.measure > 0 and shutil.which("nvidia-smi"):
+                    pmon_log = pmon_path.open("w")
+                    pmon = subprocess.Popen(["nvidia-smi", "pmon", "-s", "um", "-d", "1", "-c",
+                                             str(max(1, math.ceil(args.measure))), "-o", "T"],
+                                            stdout=pmon_log, stderr=subprocess.STDOUT)
+                samples, statuses, gpu, memory_samples = [], [], [], []
+                started, cpu_start, x_cpu_start = time.monotonic(), cpu_ticks(process.pid), cpu_ticks(server.pid)
+                wall_started = time.time()
+                while time.monotonic() - started < args.measure:
+                    sample_started = time.monotonic()
+                    raw_status = cli("status")
+                    sample = status_fields(raw_status)
+                    sample["elapsed_seconds"] = time.monotonic() - started
+                    sample["raw_status"] = raw_status
+                    samples.append(sample)
+                    statuses.append(raw_status)
+                    memory_samples.append({"elapsed_seconds": time.monotonic() - started,
+                                           "renderer_kib": memory(process.pid), "display_server_kib": memory(server.pid)})
+                    gpu.append(gpu_sample(process.pid, server.pid))
+                    remaining = min(args.sample_interval - (time.monotonic() - sample_started),
+                                    args.measure - (time.monotonic() - started))
+                    if remaining > 0:
+                        time.sleep(remaining)
+                elapsed = time.monotonic() - started
+                cpu_end, x_cpu_end = cpu_ticks(process.pid), cpu_ticks(server.pid)
+                if pmon is not None:
+                    # pmon prints its last rows after the measured window
+                    # (start-up latency); stopping it at once lost them.
+                    try:
+                        pmon.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                stop_owned(pmon)
+                pmon = None
+                if pmon_log is not None:
+                    pmon_log.close()
+                    pmon_log = None
+                raw_pmon = pmon_path.read_text() if pmon_path.exists() else ""
+                sm_values = pmon_sm_percent(raw_pmon, process.pid)
+                scene = {
+                    "unix": unix, "camera": camera, "measurement_started_unix_utc": wall_started,
+                    "measurement_elapsed_seconds": elapsed, "samples": samples,
+                    "gpu_samples": gpu, "memory_samples": memory_samples,
+                    "cpu_raw": {"start_ticks": cpu_start, "end_ticks": cpu_end,
+                                "display_server_start_ticks": x_cpu_start, "display_server_end_ticks": x_cpu_end,
+                                "ticks_per_second": os.sysconf("SC_CLK_TCK")},
+                    "cpu_one_core_percent": (cpu_end - cpu_start) / os.sysconf("SC_CLK_TCK") / elapsed * 100 if args.measure else None,
+                    "display_server_cpu_one_core_percent": (x_cpu_end - x_cpu_start) / os.sysconf("SC_CLK_TCK") / elapsed * 100 if args.measure else None,
+                    "memory_kib": memory(process.pid), "display_server_memory_kib": memory(server.pid),
+                    "gpu_ms": median(samples, "gpu_ms"), "star_ms": median(samples, "star_ms"),
+                    "earth_ms": median(samples, "earth_ms"), "post_ms": median(samples, "post_ms"),
+                    "status": statuses[-1] if statuses else cli("status"),
+                    "process_gpu_raw": raw_pmon, "process_gpu_rows": pmon_rows(raw_pmon, process.pid),
+                    "process_gpu_sm_percent_samples": sm_values,
+                    "process_gpu_sm_percent": statistics.median(sm_values) if sm_values else None,
+                }
+                vram = [float(row["used_gpu_memory"]) for sample in gpu for row in sample.get("process_memory", [])
+                        if re.fullmatch(r"\d+(\.\d+)?", row["used_gpu_memory"])]
+                scene["vram_mib"] = statistics.median(vram) if vram else None
+                scene["capture"] = collect_capture(cli, dest, name)
+                report["scenes"][name] = scene
+                write_json(dest / "report.json", report)
+                print(f"{args.label}/{name}: GPU {scene['gpu_ms']} ms; Earth {scene['earth_ms']} ms; "
+                      f"process VRAM {scene['vram_mib']} MiB; CPU {scene['cpu_one_core_percent']}%", flush=True)
+    except BaseException as error:
+        report["error"] = f"{type(error).__name__}: {error}"
+        raise
+    finally:
+        stop_owned(pmon)
+        if pmon_log is not None:
+            pmon_log.close()
+        stop_private(process, server)
+        if log_path.exists():
+            log_text = log_path.read_text()
+            report["pipeline_statistics_log_lines"] = [line for line in log_text.splitlines()
+                if re.search(r"register|pipeline.*statistic|shader.*statistic", line, re.I)]
+        report["finished_unix_utc"] = time.time()
+        report["isolation"]["owned_processes_stopped"] = all(p is None or p.poll() is not None for p in (process, server, pmon))
+        write_json(dest / "report.json", report)
+        shutil.rmtree(runtime)
+        for sig, handler in previous_signals.items():
+            signal.signal(sig, handler)
+
+
+if __name__ == "__main__":
+    main()

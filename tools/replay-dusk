@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Replay one-second scene-time steps in a private renderer and record exposure.
+
+tools/replay-dusk --binary /path/to/earth-native --out /tmp/dusk-before \
+    --unix 1710945600 --duration 50 --camera pov 20 60 420 262 auto 78
+
+Requires a binary supporting EARTH_NATIVE_REPLAY_TIME=1. Only the initial camera
+command is sent; small time steps then preserve the camera's exposure history.
+Capture requests are timestamped because readback/encoding can delay sampling.
+"""
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import runpy
+import signal
+import shutil
+import subprocess
+import tempfile
+import time
+
+
+HELPERS = runpy.run_path(str(Path(__file__).with_name("render-isolated")))
+run = HELPERS["run"]
+sha256 = HELPERS["sha256"]
+write_json = HELPERS["write_json"]
+status_fields = HELPERS["status_fields"]
+freeze_weather = HELPERS["freeze_weather"]
+start_gamescope = HELPERS["start_gamescope"]
+start_xvfb = HELPERS["start_xvfb"]
+stop_owned = HELPERS["stop_owned"]
+stop_private = HELPERS["stop_private"]
+collect_capture = HELPERS["collect_capture"]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--weather-root", type=Path, help="Reuse a render-isolated weather snapshot under this directory")
+    parser.add_argument("--unix", type=int, required=True, help="Initial pinned UTC Unix second")
+    parser.add_argument("--duration", type=int, default=50, help="Real seconds; replay advances by one Unix second per real second")
+    parser.add_argument("--camera", nargs="+", default=["pov", "20", "60", "420", "262", "auto", "78"])
+    parser.add_argument("--size", default="3440x1440")
+    parser.add_argument("--settle", type=float, default=8)
+    parser.add_argument("--capture-every", type=float, default=2, help="Seconds between captures; 0 disables images")
+    parser.add_argument("--sample-interval", type=float, default=1 / 15)
+    parser.add_argument("--backend", choices=("headless-gamescope", "xvfb"), default="headless-gamescope")
+    parser.add_argument("--env", action="append", default=[], metavar="NAME=VALUE")
+    args = parser.parse_args()
+    if args.duration < 1 or any(not math.isfinite(value) for value in (args.settle, args.capture_every, args.sample_interval)):
+        parser.error("Duration must be at least one second and interval arguments must be finite")
+    if args.settle < 0 or args.capture_every < 0 or args.sample_interval <= 0:
+        parser.error("Settle/capture interval must be nonnegative; sample interval must be positive")
+    import re
+    if not re.fullmatch(r"[1-9]\d*x[1-9]\d*", args.size) or any(int(n) > 16384 for n in args.size.split("x")):
+        parser.error("Size must be WIDTHxHEIGHT, each dimension at most 16384")
+    binary, out = args.binary.resolve(), args.out.resolve()
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        parser.error(f"Not an executable: {binary}")
+    required = "gamescope" if args.backend == "headless-gamescope" else "Xvfb"
+    if not shutil.which(required):
+        parser.error(f"{required} is required; no installation is attempted")
+    overrides = {}
+    reserved = {"DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "EARTH_NATIVE_BACKEND",
+                "EARTH_NATIVE_CAPTURE_DIR", "EARTH_NATIVE_WEATHER_MANIFEST", "EARTH_NATIVE_REPLAY_TIME"}
+    for item in args.env:
+        key, separator, value = item.partition("=")
+        if not separator or not re.fullmatch(r"[A-Za-z_]\w*", key) or key in reserved:
+            parser.error(f"Invalid or isolation-reserved --env: {key}")
+        overrides[key] = value
+    out.mkdir(parents=True, exist_ok=False)
+    weather_root = args.weather_root.resolve() if args.weather_root else out
+    weather_root.mkdir(parents=True, exist_ok=True)
+    snapshot, weather_info = freeze_weather(weather_root)
+    runtime = Path(tempfile.mkdtemp(prefix="earth-dusk-"))
+    runtime.chmod(0o700)
+    (runtime / "captures").mkdir()
+    env = dict(os.environ, EARTH_NATIVE_CONTINUOUS="1", EARTH_NATIVE_METER_DEBUG="1")
+    env.update(overrides)
+    env.update(EARTH_NATIVE_REPLAY_TIME="1", XDG_RUNTIME_DIR=str(runtime), EARTH_NATIVE_BACKEND="x11",
+               EARTH_NATIVE_CAPTURE_DIR=str(runtime / "captures"), EARTH_NATIVE_WEATHER_MANIFEST=str(snapshot))
+    env.pop("WAYLAND_DISPLAY", None)
+    cli = lambda *parts: run(binary, *parts, env=env, timeout=40).stdout.strip()
+    report = {
+        "binary": str(binary), "binary_sha256": sha256(binary),
+        "initial_unix": args.unix, "duration_seconds": args.duration,
+        "camera": args.camera, "output_size": args.size, "settle_seconds": args.settle,
+        "capture_every_seconds": args.capture_every, "sample_interval_seconds": args.sample_interval,
+        "weather_manifest": str(snapshot), "weather_manifest_sha256": sha256(snapshot) if snapshot.exists() else None,
+        "weather_provenance": weather_info, "environment_overrides": overrides,
+        "effective_environment": {key: value for key, value in env.items() if key.startswith(("EARTH_NATIVE_", "VK_", "MESA_"))},
+        "isolation": {"backend": args.backend, "runtime": str(runtime), "no_live_service_commands": True},
+        "limitations": ["Scene clock advances in one-second steps; sub-second solar motion is not represented.",
+                        "EV is renderer status rounded to 0.01 stop, sampled over IPC.",
+                        "Readback/encoding can delay samples; each capture request/completion time is recorded.",
+                        "This tool requires EARTH_NATIVE_REPLAY_TIME support; binary hash identifies the tested build.",
+                        "This temporal experiment does not measure GPU/CPU/RAM/VRAM cost."],
+        "samples": [], "captures": [], "time_updates": [],
+    }
+    process = server = None
+    log_path = out / "renderer.log"
+    old_signals = {}
+    def interrupted(signum, _frame):
+        raise KeyboardInterrupt(f"Signal {signum}")
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        old_signals[sig] = signal.signal(sig, interrupted)
+    try:
+        with log_path.open("w") as log, (out / "display-server.log").open("w") as server_log:
+            if args.backend == "headless-gamescope":
+                server, process = start_gamescope(binary, args.size, runtime, env, log)
+            else:
+                server, display = start_xvfb(args.size, env, server_log)
+                env["DISPLAY"] = display
+                report["isolation"]["display"] = display
+                process = subprocess.Popen([str(binary), "serve"], env=env, stdout=log, stderr=log)
+            report["renderer_pid"], report["display_server_pid"] = process.pid, server.pid
+            deadline = time.monotonic() + 90
+            while True:
+                if process.poll() is not None:
+                    raise RuntimeError(f"Private renderer exited; see {log_path}")
+                try:
+                    cli("status")
+                    break
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Private renderer startup timed out; see {log_path}")
+                    time.sleep(0.1)
+            cli("body", "earth")
+            cli("time", "unix", args.unix)
+            cli("camera", *args.camera)
+            time.sleep(args.settle)
+            report["initial_status"] = cli("status")
+            started = time.monotonic()
+            report["started_unix_utc"] = time.time()
+            last_unix, next_capture, next_save = args.unix, 0.0, 0.0
+            # Scene time stops while a capture is read back and encoded, so
+            # every Sun second is replayed and captures fall on the same scene
+            # seconds whichever build is faster. The renderer's exposure keeps
+            # running through those pauses (recorded per capture).
+            paused = 0.0
+            while True:
+                iteration_started = time.monotonic()
+                elapsed = iteration_started - started - paused
+                final = elapsed >= args.duration
+                target_unix = args.unix + min(int(elapsed), args.duration)
+                if target_unix != last_unix:
+                    response = cli("time", "unix", target_unix)
+                    report["time_updates"].append({"elapsed_seconds": time.monotonic() - started - paused,
+                        "unix": target_unix, "delta_seconds": target_unix - last_unix, "response": response})
+                    if target_unix - last_unix > 2:
+                        report["limitations"].append(f"Replay skipped {target_unix - last_unix} seconds at {elapsed:.3f}s; exposure may have snapped.")
+                    last_unix = target_unix
+                raw_status = cli("status")
+                sample = status_fields(raw_status)
+                sample.update(elapsed_seconds=time.monotonic() - started - paused, scene_unix=last_unix, raw_status=raw_status)
+                if "exposure_ev" in sample:
+                    sample["exposure_ev"] = float(sample["exposure_ev"])
+                report["samples"].append(sample)
+                if args.capture_every and (elapsed >= next_capture or final):
+                    capture_started = time.monotonic()
+                    capture = collect_capture(cli, out, f"t{elapsed:07.3f}".replace(".", "-"))
+                    stall = time.monotonic() - capture_started
+                    paused += stall
+                    capture.update(requested_elapsed_seconds=elapsed, scene_paused_seconds=stall, scene_unix=last_unix)
+                    report["captures"].append(capture)
+                    next_capture = (int(elapsed / args.capture_every) + 1) * args.capture_every
+                if elapsed >= next_save or final:
+                    write_json(out / "report.json", report)
+                    print(f"replay {elapsed:.2f}s unix={last_unix} EV={sample.get('exposure_ev')}", flush=True)
+                    next_save = (int(elapsed / 5) + 1) * 5
+                if final:
+                    break
+                remaining = args.sample_interval - (time.monotonic() - iteration_started)
+                if remaining > 0:
+                    time.sleep(remaining)
+            pairs = [(previous, current) for previous, current in zip(report["samples"], report["samples"][1:])
+                     if isinstance(previous.get("exposure_ev"), (int, float)) and isinstance(current.get("exposure_ev"), (int, float))]
+            changes = [{"elapsed_seconds": current["elapsed_seconds"],
+                        "delta_ev": current["exposure_ev"] - previous["exposure_ev"],
+                        "delta_seconds": current["elapsed_seconds"] - previous["elapsed_seconds"]}
+                       for previous, current in pairs]
+            report["largest_ev_steps"] = sorted(changes, key=lambda change: abs(change["delta_ev"]), reverse=True)[:20]
+            report["max_absolute_sample_ev_step"] = max((abs(change["delta_ev"]) for change in changes), default=None)
+    except BaseException as error:
+        report["error"] = f"{type(error).__name__}: {error}"
+        raise
+    finally:
+        stop_private(process, server)
+        report["finished_unix_utc"] = time.time()
+        report["isolation"]["owned_processes_stopped"] = all(p is None or p.poll() is not None for p in (process, server))
+        write_json(out / "report.json", report)
+        shutil.rmtree(runtime)
+        for sig, handler in old_signals.items():
+            signal.signal(sig, handler)
+
+
+if __name__ == "__main__":
+    main()

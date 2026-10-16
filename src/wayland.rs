@@ -759,6 +759,9 @@ impl NativeApp {
             star_eqj_to_world: celestial.eqj_to_world,
             star_aberration: celestial.earth_velocity_over_c,
         };
+        if self.is_interactive(Instant::now()) {
+            self.renderer.steer_exposure();
+        }
         let render_started = Instant::now();
         // EARTH_NATIVE_CONTINUOUS=1 disables the motion gate, so a pinned
         // scene keeps rendering: a steady GPU benchmark for A/B work.
@@ -1091,7 +1094,14 @@ impl NativeApp {
     }
 
     fn set_fixed_time(&mut self, seconds: i64) {
-        self.renderer.snap_exposure();
+        // Isolated temporal captures can advance a fixed scene one second at
+        // a time without treating each step as an editorial jump cut. Large
+        // jumps and ordinary IPC retain the immediate re-metering behavior.
+        let replay_step = std::env::var_os("EARTH_NATIVE_REPLAY_TIME").is_some_and(|v| v == "1")
+            && self.fixed_unix_seconds.is_some_and(|previous| previous.abs_diff(seconds) <= 2);
+        if !replay_step {
+            self.renderer.snap_exposure();
+        }
         self.fixed_unix_seconds = Some(seconds);
         self.active_unix_seconds = seconds;
         self.update_celestial_state(seconds);

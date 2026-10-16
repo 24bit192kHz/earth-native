@@ -161,6 +161,11 @@ the planets, Esc to hand the desktop back.
 | `EARTH_NATIVE_BODY` | body at startup |
 | `EARTH_NATIVE_FOCUS_OUTPUT` | monitor the globe is centred on (default: the largest) |
 | `EARTH_NATIVE_DATA_DIR` | texture pack location |
+| `EARTH_NATIVE_RENDER_SCALE` | internal scene scale, `0.5`–`1` (default `1`); output stays native. `0.875` cut ~20 % of GPU work in night and limb views at 3440×1440 (clock-normalised) and slightly softens city lights. |
+
+Use `tools/render-isolated` to try a build on a private hidden display without
+stopping the running wallpaper, and `tools/replay-dusk` to replay a twilight
+crossing with its exposure trace.
 
 ## How it works
 
