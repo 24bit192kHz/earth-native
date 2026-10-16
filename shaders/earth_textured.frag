@@ -1368,6 +1368,11 @@ void main() {
     // instead of 64, a scheduling choice and no extra work: check
     // EARTH_NATIVE_SHADER_STATS=1 before removing it.
     bool lit_ground = true;
+    // The meter's sunlit draw counts twilight as the night side's once the
+    // Sun is ~9 degrees down (eased over 7.5-11 degrees), as the footage
+    // keeps its night exposure until sunrise: counted as sunlit all the way,
+    // the camera closed ~70 s early at ISS dawn and dimmed the lights.
+    float meter_sunlit = 1.0;
 
     if (earth_distance > 0.0) {
         float t_ground = earth_distance * KM_PER_UNIT;
@@ -1380,6 +1385,9 @@ void main() {
         float mu_sun = dot(normal, sun);
         float mu_moon = dot(normal, moon);
         lit_ground = mu_sun > -0.16;
+        if (METER_MODE == 2) {
+            meter_sunlit = smoothstep(-0.19, -0.13, mu_sun);
+        }
         // Cloud shadows: march the sun-leg from the surface into the cloud
         // shell and attenuate direct sun by the density found there.
         float cloud_shadow = 0.0;
@@ -1577,6 +1585,15 @@ void main() {
         march(origin_km, ray, t_entry, t_exit, t_closest, 32, sun_light, moon_light, with_moon,
             radiance, transmittance);
         coverage = 1.0 - dot(transmittance, vec3(0.2126, 0.7152, 0.0722));
+        if (METER_MODE == 2) {
+            // Air seen past the limb is sunlit where its closest approach
+            // clears the Earth's shadow, eased over the lowest 60 km.
+            vec3 tangent = origin_km + ray * clamp(t_closest, t_entry, t_exit);
+            float r_tangent = length(tangent);
+            float mu_tangent = dot(tangent, sun) / r_tangent;
+            float shadow_axis = r_tangent * sqrt(max(1.0 - mu_tangent * mu_tangent, 0.0));
+            meter_sunlit = mu_tangent >= 0.0 ? 1.0 : smoothstep(R_GROUND - 60.0, R_GROUND, shadow_axis);
+        }
     }
     float far_half = 0.5 + 0.5 * dot(transmittance, vec3(0.2126, 0.7152, 0.0722));
     vec3 night_sky = AURORA_GAIN * aurora_emission(camera, ray, sun, earth_distance) * night_gain()
@@ -1587,7 +1604,7 @@ void main() {
         // The meter's draws: scene luminance (draw 1 keeps red, draw 2
         // green, by write mask) and coverage. Clamped as the image is at a
         // day exposure; the target is cleared, so the blend adds nothing.
-        float luminance = dot(min(radiance, vec3(30000.0)), vec3(0.2126, 0.7152, 0.0722));
+        float luminance = dot(min(radiance, vec3(30000.0)), vec3(0.2126, 0.7152, 0.0722)) * meter_sunlit;
         out_color = vec4(luminance, luminance, 0.0, coverage);
     } else {
         out_color = vec4(min(radiance * exposure, vec3(30000.0)), lit_ground ? coverage : -coverage);

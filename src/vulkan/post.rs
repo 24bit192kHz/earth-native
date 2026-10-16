@@ -827,6 +827,16 @@ impl HdrTarget {
         let crescent = daylit.get(daylit.len() / 2).map_or(0.0, |median| median / 2.8);
         let blend = ((lit_share - 0.015) / 0.025).clamp(0.0, 1.0);
         let (key, key_lit) = windowed_key(&samples, total);
+        // The night side's own key, from the texels weighted by how far
+        // they are not sunlit: the sunrise band is judged against it while
+        // the night side holds most of the frame, so a bright sunlit air
+        // band over a night limb stays a band (a thin coloured line beside
+        // the Sun) rather than becoming the subject.
+        let night_samples: Vec<MeterSample> = samples.iter()
+            .map(|s| MeterSample { luminance: s.luminance, weight: s.weight * (1.0 - s.lit), lit: 0.0 })
+            .collect();
+        let night_total: f32 = night_samples.iter().map(|s| s.weight).sum();
+        let band_reference = if night_total > 0.5 * total { windowed_key(&night_samples, night_total).0.min(key) } else { key };
         // A thin sunlit band ten stops and more over the key: the twilight
         // arc at sunrise and sunset in a frame metered for the night side.
         // Exposed only once it filled 3 % of the frame, the arc sat 2^5-2^7
@@ -838,7 +848,7 @@ impl HdrTarget {
         // footage. The controller applies it only with the Sun near the
         // limb in view: a twilit limb in a night view stays overexposed, as
         // the footage's night exposure keeps the aurora and lights bright.
-        let band = if p995 > 1024.0 * key { p995 } else { 0.0 };
+        let band = if p995 > 1024.0 * band_reference { p995 } else { 0.0 };
         if std::env::var_os("EARTH_NATIVE_METER_DEBUG").is_some() {
             eprintln!("meter: pre={preexposure:.3e} key={key:.3e} lit={key_lit:.2} p97={p97:.3e} highlight={highlight:.3e} p995={p995:.3e} band={band:.3e} lit_share={lit_share:.3} crescent={crescent:.3e} blend={blend:.2} earth_weight={total:.1} texels={}", width * height);
         }

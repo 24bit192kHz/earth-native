@@ -277,7 +277,11 @@ a full-frame camera behind an ISS window (`shaders/post.frag`):
   grid, ~64 texels wide, at 4×4 samples per texel, box-filtered) in scene
   luminance, with no camera exposure in them: one with the night side at
   its own brightness, one without it, whose ratio is how far each texel is
-  sunlit. The camera's image could not be metered: the night side is drawn
+  sunlit. Ground counts as sunlit until the Sun is ~9° below it (eased over
+  7.5-11°), air past the limb while its closest approach clears the Earth's
+  shadow, and moonlight never: counted as sunlit all the way, twilight
+  closed the camera ~70 s before the footage's night series ends at ISS
+  dawn. The camera's image could not be metered: the night side is drawn
   at an exposure of its own, and a texel holding twilight and night light
   at once read up to 8 stops wrong; the lit/night flag that chose between
   them moved with the exposure, which at dusk cycled the camera between
@@ -291,7 +295,9 @@ a full-frame camera behind an ISS window (`shaders/post.frag`):
   night, or a highlight rule when bright sunlit sky covers more than 3 %
   of the frame (held ~1.5 stops over the key so it keeps its colours). With
   the Sun on or up to 10° above the limb in view (the sunrise and sunset
-  arc), the frame's brightest half percent is held at the key: the meter's
+  arc), the frame's brightest half percent is held at the key (judged
+  against the night side's own key while it holds most of the frame, so a
+  sunlit air band over a night limb stays a band): the meter's
   texels average ~30×30 pixels, so this leaves the arc's core a few stops
   over white and its layers coloured, a thin line beside a visible Sun, as
   in the footage. Daylight stays near a "sunny 16"
