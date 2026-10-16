@@ -298,7 +298,12 @@ a full-frame camera behind an ISS window (`shaders/post.frag`):
   in frame does not cap the exposure, and a frame without the Earth keeps
   the exposure it had. Light
   adaptation is fast (0.12 s, at most 1.5 stops over on the first frames),
-  dark adaptation slow (0.9 s), so panning from the night sky back to the
+  dark adaptation slow (0.9 s). Continuous opening is limited to 0.5 stop/s;
+  closing is limited likewise when the target exceeds EV 2.4 and no sunrise
+  band or Sun protection is active. This suppresses the visible jumps when
+  the twilight key alternates across the -9° night classification; it does
+  not make that binary classification continuous. Daylight and sunrise
+  retain fast closing, so panning from the night sky back to the
   daylit Earth does not flash white. A cut to another view is shown at the
   daylight exposure until the new view has been metered (two frames), then
   snaps: a night exposure carried into a daylit view was a white flash.

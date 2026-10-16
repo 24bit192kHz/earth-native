@@ -652,9 +652,12 @@ impl ExposureController {
     // At the twilight/night metering boundary the decoded key can fall by
     // several stops in one frame. A camera opening onto darkness should
     // not visibly jump with that classification. Keep the existing easing
-    // near the target, but bound its opening rate during a continuous shot.
+    // near the target, but bound changes during a continuous twilight shot.
     // Explicit camera/time cuts still snap to their newly metered exposure.
-    const MAX_OPENING_STOPS_PER_S: f32 = 0.5;
+    const MAX_TWILIGHT_STOPS_PER_S: f32 = 0.5;
+    // A key within the ordinary day lift plus highlight-protection latitude
+    // is bright enough to require fast closing instead of twilight easing.
+    const TWILIGHT_MIN_EV: f32 = Self::DAY_MAX_LIFT_STOPS + Self::MAX_OVEREXPOSURE_STOPS;
 
     /// A cut to another view. The readings of the next frames were metered
     /// on the old view: a night exposure carried into a daylit view was a
@@ -695,11 +698,20 @@ impl ExposureController {
             self.snap_frames -= 1;
             self.ev = self.target_ev;
         } else if self.target_ev < self.ev {
-            self.ev = self.ev.min(self.target_ev + Self::MAX_OVEREXPOSURE_STOPS);
-            self.ev += (self.target_ev - self.ev) * (1.0 - (-dt / Self::LIGHT_TIME_CONSTANT_S).exp());
+            if self.target_ev > Self::TWILIGHT_MIN_EV && sun_cap.is_none() && !sunrise_in_view {
+                // The same twilight key can alternate between the two
+                // meter classes as texels average across the cut. Bound
+                // closing as well as opening there. A daylit subject or
+                // visible Sun keeps fast highlight protection below.
+                let closing = (self.ev - self.target_ev) * (1.0 - (-dt / Self::LIGHT_TIME_CONSTANT_S).exp());
+                self.ev -= closing.min(Self::MAX_TWILIGHT_STOPS_PER_S * dt);
+            } else {
+                self.ev = self.ev.min(self.target_ev + Self::MAX_OVEREXPOSURE_STOPS);
+                self.ev += (self.target_ev - self.ev) * (1.0 - (-dt / Self::LIGHT_TIME_CONSTANT_S).exp());
+            }
         } else {
             let opening = (self.target_ev - self.ev) * (1.0 - (-dt / Self::TIME_CONSTANT_S).exp());
-            self.ev += opening.min(Self::MAX_OPENING_STOPS_PER_S * dt);
+            self.ev += opening.min(Self::MAX_TWILIGHT_STOPS_PER_S * dt);
         }
         self.frame = self.frame.wrapping_add(1);
     }
@@ -6640,6 +6652,42 @@ mod tests {
         }
         assert!((exposure.ev - ExposureController::target_for(night.log2_luminance, 0.0)).abs() < 0.01,
             "explicit cuts should still settle immediately");
+    }
+
+    #[test]
+    fn alternating_twilight_meter_classes_cannot_close_exposure_in_a_step() {
+        let start = Instant::now();
+        let dusk = post::MeterReading { log2_luminance: -10.0, coverage: 1.0, sunlit: 1.0, band_log2: None };
+        let night = post::MeterReading { log2_luminance: -23.0, coverage: 1.0, sunlit: 0.0, band_log2: None };
+        let mut exposure = ExposureController::new();
+        exposure.ev = 9.0;
+        exposure.snap_frames = 0;
+        exposure.last_update = Some(start);
+        for frame in 1..100 {
+            let previous = exposure.ev;
+            exposure.update(Some(if frame % 2 == 0 { night } else { dusk }), None, false,
+                start + Duration::from_millis(frame * 50));
+            assert!((exposure.ev - previous).abs() <= 0.02501, "{previous} -> {}", exposure.ev);
+        }
+        // A genuinely daylit subject must retain the fast protection.
+        let day = post::MeterReading { log2_luminance: ExposureController::DAY_LUMINANCE_LOG2,
+            coverage: 1.0, sunlit: 1.0, band_log2: None };
+        exposure.update(Some(day), None, false, start + Duration::from_millis(5000));
+        assert!(exposure.ev <= 1.5, "daylight protection: {}", exposure.ev);
+    }
+
+    #[test]
+    fn sunrise_band_keeps_fast_protection_even_above_the_twilight_threshold() {
+        let start = Instant::now();
+        let sunrise = post::MeterReading { log2_luminance: -23.0, coverage: 1.0,
+            sunlit: 0.0, band_log2: Some(-6.0) };
+        let mut exposure = ExposureController::new();
+        exposure.ev = 12.0;
+        exposure.snap_frames = 0;
+        exposure.last_update = Some(start);
+        exposure.update(Some(sunrise), None, true, start + Duration::from_millis(50));
+        assert!(exposure.target_ev > ExposureController::TWILIGHT_MIN_EV);
+        assert!(exposure.ev <= exposure.target_ev + ExposureController::MAX_OVEREXPOSURE_STOPS);
     }
 
     #[test]
