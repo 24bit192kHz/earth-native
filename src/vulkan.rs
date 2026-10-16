@@ -594,6 +594,11 @@ struct ExposureController {
     /// Otherwise a last night-class key in snap_frames can strand a new
     /// twilight view several stops too bright behind the continuous limiter.
     cut_settle_seconds: f32,
+    /// While the user steers the camera (drag, look/fly keys, zoom) the
+    /// subject itself changes: adapt at the camera's own pace, not the
+    /// twilight limiter's, which took ~35 s to open onto the night side and
+    /// left a pan from night onto dusk-lit ground up to 15 stops too bright.
+    steering_seconds: f32,
 }
 
 impl ExposureController {
@@ -604,7 +609,7 @@ impl ExposureController {
     const TIME_CONSTANT_S: f32 = 0.9;
 
     fn new() -> Self {
-        Self { ev: 0.0, target_ev: 0.0, last_update: None, snap_frames: 4, stale_frames: 0, frame: 0, cut_settle_seconds: 2.0 }
+        Self { ev: 0.0, target_ev: 0.0, last_update: None, snap_frames: 4, stale_frames: 0, frame: 0, cut_settle_seconds: 2.0, steering_seconds: 0.0 }
     }
 
     /// Daylight scenes, even dark ocean, are shot near the "sunny 16"
@@ -662,6 +667,13 @@ impl ExposureController {
     // A key within the ordinary day lift plus highlight-protection latitude
     // is bright enough to require fast closing instead of twilight easing.
     const TWILIGHT_MIN_EV: f32 = Self::DAY_MAX_LIFT_STOPS + Self::MAX_OVEREXPOSURE_STOPS;
+    // Unlimited adaptation outlasts the steering input by this much: ~2
+    // dark-adaptation time constants, so a pan ends near its new exposure.
+    const STEERING_HOLD_S: f32 = 2.0;
+
+    fn steer(&mut self) {
+        self.steering_seconds = Self::STEERING_HOLD_S;
+    }
 
     /// A cut to another view. The readings of the next frames were metered
     /// on the old view: a night exposure carried into a daylit view was a
@@ -705,7 +717,7 @@ impl ExposureController {
             self.ev = self.target_ev;
         } else if self.target_ev < self.ev {
             if self.target_ev > Self::TWILIGHT_MIN_EV && sun_cap.is_none() && !sunrise_in_view
-                && self.cut_settle_seconds <= 0.0 {
+                && self.cut_settle_seconds <= 0.0 && self.steering_seconds <= 0.0 {
                 // The same twilight key can alternate between the two
                 // meter classes as texels average across the cut. Bound
                 // closing as well as opening there. A daylit subject or
@@ -718,9 +730,10 @@ impl ExposureController {
             }
         } else {
             let opening = (self.target_ev - self.ev) * (1.0 - (-dt / Self::TIME_CONSTANT_S).exp());
-            self.ev += opening.min(Self::MAX_TWILIGHT_STOPS_PER_S * dt);
+            self.ev += if self.steering_seconds > 0.0 { opening } else { opening.min(Self::MAX_TWILIGHT_STOPS_PER_S * dt) };
         }
         self.cut_settle_seconds = (self.cut_settle_seconds - dt).max(0.0);
+        self.steering_seconds = (self.steering_seconds - dt).max(0.0);
         self.frame = self.frame.wrapping_add(1);
     }
 
@@ -2450,6 +2463,12 @@ impl Renderer {
     /// so a capture right after the cut is correctly exposed.
     pub fn snap_exposure(&mut self) {
         self.exposure.cut();
+    }
+
+    /// The user is steering the camera this frame: a pan to another subject
+    /// adapts at full speed instead of through the twilight limiter.
+    pub fn steer_exposure(&mut self) {
+        self.exposure.steer();
     }
 
     pub fn exposure_ev(&self) -> f32 {
@@ -6875,6 +6894,42 @@ mod tests {
         exposure.update(Some(sunrise), None, true, start + Duration::from_millis(50));
         assert!(exposure.target_ev > ExposureController::TWILIGHT_MIN_EV);
         assert!(exposure.ev <= exposure.target_ev + ExposureController::MAX_OVEREXPOSURE_STOPS);
+    }
+
+    #[test]
+    fn steering_the_camera_adapts_at_full_speed() {
+        let start = Instant::now();
+        let day = post::MeterReading { log2_luminance: ExposureController::DAY_LUMINANCE_LOG2,
+            coverage: 1.0, sunlit: 1.0, band_log2: None };
+        let dusk = post::MeterReading { log2_luminance: -10.0, coverage: 1.0, sunlit: 1.0, band_log2: None };
+        let night = post::MeterReading { log2_luminance: -23.0, coverage: 1.0, sunlit: 0.0, band_log2: None };
+        let settle = |reading, ms: &mut u64, exposure: &mut ExposureController| {
+            for _ in 0..300 {
+                exposure.update(Some(reading), None, false, start + Duration::from_millis(*ms));
+                *ms += 33;
+            }
+        };
+        // Drag from the day side onto the night side: the steering input
+        // lasts half a second; the exposure is close by three seconds.
+        let (mut exposure, mut ms) = (ExposureController::new(), 0);
+        settle(day, &mut ms, &mut exposure);
+        for frame in 0..91 {
+            if frame < 15 {
+                exposure.steer();
+            }
+            exposure.update(Some(night), None, false, start + Duration::from_millis(ms));
+            ms += 33;
+        }
+        let night_ev = ExposureController::target_for(night.log2_luminance, night.sunlit);
+        assert!(night_ev - exposure.ev < 1.0, "pan to night stuck at {}", exposure.ev);
+        // Drag from the night side onto dusk-lit ground: highlight
+        // protection holds, never more than its 1.5 stops over.
+        settle(night, &mut ms, &mut exposure);
+        exposure.steer();
+        exposure.update(Some(dusk), None, false, start + Duration::from_millis(ms));
+        let dusk_ev = ExposureController::target_for(dusk.log2_luminance, dusk.sunlit);
+        assert!(exposure.ev <= dusk_ev + ExposureController::MAX_OVEREXPOSURE_STOPS + 1.0e-4,
+            "pan to dusk left {} over {dusk_ev}", exposure.ev);
     }
 
     #[test]

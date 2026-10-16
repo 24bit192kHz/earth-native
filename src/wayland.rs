@@ -759,6 +759,9 @@ impl NativeApp {
             star_eqj_to_world: celestial.eqj_to_world,
             star_aberration: celestial.earth_velocity_over_c,
         };
+        if self.is_interactive(Instant::now()) {
+            self.renderer.steer_exposure();
+        }
         let render_started = Instant::now();
         // EARTH_NATIVE_CONTINUOUS=1 disables the motion gate, so a pinned
         // scene keeps rendering: a steady GPU benchmark for A/B work.

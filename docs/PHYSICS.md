@@ -302,7 +302,9 @@ a full-frame camera behind an ISS window (`shaders/post.frag`):
   closing is limited likewise when the target exceeds EV 2.4 and no sunrise
   band or Sun protection is active. This suppresses the visible jumps when
   the twilight key alternates across the -9° night classification; it does
-  not make that binary classification continuous. Daylight and sunrise
+  not make that binary classification continuous. While the user steers
+  the camera (drag, look or fly keys, zoom) and for 2 s after, neither
+  limit applies: the subject itself changed. Daylight and sunrise
   retain fast closing, so panning from the night sky back to the
   daylit Earth does not flash white. A cut to another view is shown at the
   daylight exposure until the new view has been metered (two frames), then
