@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Build a portable, offline review from render-isolated/replay-dusk evidence.
 
-tools/report-testing --root /path/to/evidence --out docs/TESTING-REPORT.html
+tools/report-testing --root /path/to/evidence --out /path/to/evidence/TESTING-REPORT.html
+
+Keep the output outside the repository: embedded images make it ~15 MB.
 Optional ROOT/decisions.json supplies final summary, changes, validation,
 limitations, selected_scale and selected_sharpen. Without it the report is pending.
 Only this HTML file is written. Original measurements and images are never edited.
