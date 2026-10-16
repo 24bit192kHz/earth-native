@@ -6892,6 +6892,9 @@ mod tests {
         assert!(shader.contains("bool metered_lit = true;"));
         assert!(shader.contains("metered_lit ? coverage : -coverage"));
         assert!(!shader.contains("2.0 * metered_lit"));
+        // Aurora and airglow are drawn at a fixed display brightness: a
+        // texel they dominate is night to the meter, or it chases itself.
+        assert!(shader.contains("metered_lit = metered_lit && dot(radiance - night_sky,"));
     }
 
     #[test]

@@ -1566,9 +1566,17 @@ void main() {
         metered_lit = mu_tangent >= 0.0 || shadow_axis > R_GROUND - 30.0;
     }
     float far_half = 0.5 + 0.5 * dot(transmittance, vec3(0.2126, 0.7152, 0.0722));
-    radiance += AURORA_GAIN * aurora_emission(camera, ray, sun, earth_distance) * night_gain()
+    vec3 night_sky = AURORA_GAIN * aurora_emission(camera, ray, sun, earth_distance) * night_gain()
         + night_airglow(camera, ray, sun, earth_distance, far_half)
         * (night_sky_gate(camera, sun) * AIRGLOW_DISPLAY_PREEXPOSURE / exposure);
+    // Aurora and airglow keep their display brightness at any exposure: where
+    // they outshine the sunlit or twilit light, the meter must read the
+    // texel as night. Read as lit, it looked a stop darker for every stop the
+    // camera opened, so the exposure chased itself up until the key fell to
+    // the night side, the sunrise band shut it again: a 1.4 s sawtooth that
+    // pulsed the limb arc 2.5x (dusk pov over Kansas, 2026-10-16).
+    metered_lit = metered_lit && dot(radiance - night_sky, vec3(0.2126, 0.7152, 0.0722)) > 0.0;
+    radiance += night_sky;
     // The coverage's sign is the meter's flag (see metered_lit); the blend
     // passes it through (stars leave alpha 0) and nothing else reads it.
     out_color = vec4(min(radiance * exposure, vec3(30000.0)), metered_lit ? coverage : -coverage);
