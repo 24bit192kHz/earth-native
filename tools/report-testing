@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""Build a portable, offline review from render-isolated/replay-dusk evidence.
+
+tools/report-testing --root /path/to/evidence --out docs/TESTING-REPORT.html
+Optional ROOT/decisions.json supplies final summary, changes, validation,
+limitations, selected_scale and selected_sharpen. Without it the report is pending.
+Only this HTML file is written. Original measurements and images are never edited.
+"""
+import argparse
+import base64
+import hashlib
+import html
+import io
+import json
+import math
+from pathlib import Path
+import statistics
+from PIL import Image
+
+
+def read(path, fallback=None):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return fallback
+
+
+def med(values):
+    result = []
+    for value in values:
+        try:
+            number = float(value)
+            if math.isfinite(number):
+                result.append(number)
+        except (TypeError, ValueError):
+            pass
+    return statistics.median(result) if result else None
+
+
+def num(value, digits=2):
+    return f"{value:.{digits}f}" if isinstance(value, (int, float)) else "unmeasured"
+
+
+def escape(value):
+    return html.escape(str(value))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--root', type=Path, required=True)
+    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--preview-out', type=Path, help='Thin copy with local JPEG paths for T3 preview/render; --out remains fully embedded')
+    args = parser.parse_args()
+    root = args.root.resolve()
+    decisions = read(root / 'decisions.json', {})
+    refs = read(root / 'references/index.json', {})
+    images = {}
+    sources = []
+
+    def picture(path, crop=False, scene=None):
+        path = Path(path)
+        if not path.exists():
+            path = root / 'references' / path.name
+        if not path.exists():
+            return None
+        key = str(path) + ('#crop-' + str(scene) if crop else '#full')
+        if key not in images:
+            with Image.open(path) as source:
+                im = source.convert('RGB')
+                if crop:
+                    # No scaling: exactly 512x256 original output pixels.
+                    x = max(0, (im.width - 512) // 2)
+                    fraction = {'limb': .2, 'dark-limb': .2, 'day': .65, 'clouds': .65, 'night': .7, 'sahara': .5}.get(scene, .5)
+                    y = max(0, min(im.height - 256, round(im.height * fraction - 128)))
+                    im = im.crop((x, y, min(x + 512, im.width), min(y + 256, im.height)))
+                else:
+                    im.thumbnail((960, 720), Image.Resampling.LANCZOS)
+                buffer = io.BytesIO()
+                im.save(buffer, 'JPEG', quality=91)
+                images[key] = 'data:image/jpeg;base64,' + base64.b64encode(buffer.getvalue()).decode()
+        return key
+
+    runs = {}
+    # Discover names rather than assuming which experiments completed.
+    for path in sorted(root.rglob('report.json')):
+        report = read(path, {})
+        if not isinstance(report.get('scenes'), dict):
+            continue
+        label = path.parent.name
+        if label.startswith('dusk-'):
+            continue
+        scenes = {}
+        for name, scene in report['scenes'].items():
+            device = [d for sample in scene.get('gpu_samples', []) for d in sample.get('device', [])]
+            clocks = [float(d['clocks.gr']) for d in device if str(d.get('clocks.gr', '')).replace('.', '').isdigit()]
+            mem_clocks = [float(d['clocks.mem']) for d in device if str(d.get('clocks.mem', '')).replace('.', '').isdigit()]
+            sm = [row[4] for row in scene.get('process_gpu_rows', []) if len(row) > 4]
+            memory = scene.get('memory_kib', {})
+            fields = dict(scene=name, gpu=scene.get('gpu_ms'), earth=scene.get('earth_ms'), post=scene.get('post_ms'),
+                          cpu=scene.get('cpu_one_core_percent'), rss=memory['Rss'] / 1024 if 'Rss' in memory else None,
+                          pss=memory['Pss'] / 1024 if 'Pss' in memory else None, vram=scene.get('vram_mib'), process_gpu=med(sm),
+                          process_gpu_valid=sum(v != '-' for v in sm), process_gpu_samples=len(sm),
+                          device_gpu=med(d.get('utilization.gpu') for d in device),
+                          watts=med(d.get('power.draw') for d in device), clock=med(clocks),
+                          clock_min=min(clocks) if clocks else None, clock_max=max(clocks) if clocks else None,
+                          mem_clock_min=min(mem_clocks) if mem_clocks else None, mem_clock_max=max(mem_clocks) if mem_clocks else None,
+                          unique_gpu_timestamp_tuples=len({tuple(s.get(k) for k in ('gpu_ms', 'star_ms', 'earth_ms', 'post_ms')) for s in scene.get('samples', [])}),
+                          sample_count=len(scene.get('samples', [])), unix=scene.get('unix'), camera=scene.get('camera'),
+                          seconds=scene.get('measurement_elapsed_seconds'),
+                          image=picture(path.parent / f'{name}-0.jpg'), crop=picture(path.parent / f'{name}-0.jpg', True, name))
+            scenes[name] = fields
+        runs[label] = dict(size=report.get('output_size'), environment=report.get('environment_overrides', {}),
+                           complete='finished_unix_utc' in report, scenes=scenes, limitations=report.get('limitations', []),
+                           binary_sha256=report.get('binary_sha256'), statistics=report.get('pipeline_statistics_log_lines', []))
+        sources.append(dict(path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest(), binary_sha256=report.get('binary_sha256')))
+
+    reference_pairs = []
+    for frame in refs.get('frames', []):
+        scene = frame.get('renderer_scene')
+        reference_pairs.append(dict(feature=frame['feature'], source=frame['title'] + ' · ' + frame['timecode'],
+                                    url=frame['source_url'], reference=picture(frame['path']),
+                                    renderer=picture(root / 'ab/baseline' / f'{scene}-0.jpg'),
+                                    observation=frame.get('comparison_observation', frame.get('physical_observation', '')),
+                                    match=frame.get('match_label', 'Approximate feature comparison; source camera/Sun metadata unavailable.')))
+
+    traces = {}
+    frame_maps = {}
+    for label in ('dusk-before', 'dusk-opening-only', 'dusk-after', 'dusk-final'):
+        path = root / label / 'report.json'
+        report = read(path)
+        if not report:
+            continue
+        points = [[round(s.get('elapsed_seconds', 0), 3), round(s.get('exposure_ev'), 3)] for s in report.get('samples', [])
+                  if isinstance(s.get('exposure_ev'), (float, int))]
+        traces[label] = dict(points=points[::3], source_sample_count=len(points), chart_decimation=3, step=report.get('max_absolute_sample_ev_step'),
+                             complete='finished_unix_utc' in report, duration=report.get('duration_seconds'),
+                             camera=report.get('camera'), limitations=report.get('limitations', []))
+        frame_maps[label] = {}
+        for photo in sorted((root / label).glob('t*-0.jpg')):
+            metadata = read(photo.with_suffix('.json'), {})
+            frame = metadata.get('frame', {}).get('uniforms', {})
+            unix = frame.get('unix_seconds')
+            if unix is not None:
+                frame_maps[label][unix] = (photo, frame)
+        sources.append(dict(path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest(), binary_sha256=report.get('binary_sha256')))
+    dusk_pairs = []
+    selected_trace = decisions.get('selected_trace', 'dusk-final' if 'dusk-final' in traces else 'dusk-after')
+    common = sorted(set(frame_maps.get('dusk-before', {})) & set(frame_maps.get(selected_trace, {})))
+    # Keep exact scene-second pairs distributed across the whole transition.
+    picked = sorted(set(common[round(i * (len(common) - 1) / min(8, len(common) - 1))]
+                        for i in range(min(9, len(common))))) if len(common) > 1 else common
+    for unix in picked:
+        a, af = frame_maps['dusk-before'][unix]
+        b, bf = frame_maps[selected_trace][unix]
+        keys = ('camera_position', 'forward', 'sun_direction', 'tan_half_fov_x', 'tan_half_fov_y')
+        exact = all(af.get(k) == bf.get(k) for k in keys)
+        dusk_pairs.append(dict(unix=unix, before=picture(a), after=picture(b), geometry_exact=exact, after_label=selected_trace))
+
+    changes = decisions.get('changes', [
+        dict(title='Dusk exposure transition', verdict='uncertain', decision='Pending final replay review.'),
+        dict(title='Higher output resolution and optional upscale/sharpen', verdict='uncertain', decision='Pending full quality/cost comparison; native remains the reference.'),
+        dict(title='Cloud interior depth trial', verdict='uncertain', decision='Pending matched images and measured cost.'),
+        dict(title='Opening-only exposure limiter', verdict='worse', decision='Discarded: remaining closing jump required a bilateral limit.'),
+    ])
+    data = dict(images=images, runs=runs, refs=reference_pairs, traces=traces, dusk=dusk_pairs, selected_trace=selected_trace,
+                sources=sources, decisions=decisions, audit=refs.get('audit', []), unreal=refs.get('unreal', {}))
+    # Include the two demo stills, without implying they came from the user project.
+    data['unreal_images'] = [picture(root / 'references' / f'unreal-aurora-{t}s.jpg') for t in (10, 25)]
+    data['images'] = images
+    changes_html = ''.join('<tr><td>' + escape(c.get('title', c.get('name', 'Change'))) + '</td><td><b>' +
+                           escape(c.get('verdict', 'uncertain')) + '</b></td><td>' +
+                           escape(c.get('decision', c.get('summary', c.get('reason', '')))) + '</td></tr>' for c in changes)
+    audit_html = ''.join('<tr><td>' + escape(a.get('rank')) + ' · ' + escape(a.get('severity')) + '</td><td>' +
+                         escape(a.get('difference')) + '</td><td>' + escape(a.get('cause')) + '</td><td>' +
+                         escape(a.get('fix')) + '<p>' + escape(a.get('decision')) + '</p></td></tr>' for a in refs.get('audit', []))
+    limitations = refs.get('limitations', []) + decisions.get('limitations', [])
+    limitations += ['GPU clocks and other GPU processes changed during runs. GPU time differences are measured observations, not isolated causal speedups. Whole-device power and GPU utilization include the live desktop and wallpaper.',
+                    'GPU utilization from NVIDIA pmon often reports “-”. Missing samples are not zero and remain unmeasured. CPU percentage is relative to one core; RSS/PSS and VRAM belong to the test renderer, unless explicitly marked device.',
+                    'Exact photographic camera, capture time, Sun angle and exposure are unavailable. Film brightness/color are remastered. Source frames support lighting and morphology comparisons, not exact color A/B.',
+                    'Frozen current weather is shown at historical test Sun positions. Aurora activity is not a historical reconstruction; the aurora preset is at 1500 km versus ISS about 420 km.',
+                    'Frame previews are resized for this report. Resource crops retain 512×256 output pixels without scaling. A higher-resolution output crop covers a smaller physical region than a baseline-resolution crop.',
+                    'No energy-per-frame, system RAM total, raw DSLR calibration or Unreal render benchmark was measured. Existing compressed virtual textures, mipmaps and demand-based rendering were inspected; they are not newly measured A/B improvements.']
+    scale = decisions.get('selected_scale', 1)
+    sharpen_option = (' --env EARTH_NATIVE_SHARPEN=' + str(decisions['selected_sharpen'])) if 'selected_sharpen' in decisions else ''
+    commands = decisions.get('commands') or f'''cd /home/btw/test/earth-native
+git switch testing
+cargo build --release
+tools/render-isolated --binary target/release/earth-native --out /tmp/earth-testing-try --label try-testing --size 5160x2160 --scenes day,clouds,night,limb,sahara --env EARTH_NATIVE_RENDER_SCALE={scale}{sharpen_option}
+# Read /tmp/earth-testing-try/try-testing/*-0.jpg and report.json.
+# After reviewing, merge locally yourself:
+git switch main
+git merge --ff-only testing'''
+    content = TEMPLATE.replace('__SUMMARY__', escape(decisions.get('summary', 'Pending final selection: realism, exposure and resolution experiments are being reviewed.')))
+    content = content.replace('__STATUS__', 'Final evidence review' if decisions.get('final') else 'Pending — experiments and decisions may be incomplete')
+    content = content.replace('__CHANGES__', changes_html).replace('__AUDIT__', audit_html)
+    content = content.replace('__LIMITATIONS__', ''.join('<li>' + escape(s) + '</li>' for s in limitations))
+    comparisons = ''
+    for comparison in decisions.get('comparisons', []):
+        before, after = comparison.get('before'), comparison.get('after')
+        scene = comparison.get('scene', 'clouds')
+        a = runs.get(before, {}).get('scenes', {}).get(scene)
+        b = runs.get(after, {}).get('scenes', {}).get(scene)
+        if a and b:
+            def static_figure(item, caption):
+                key = item.get('image')
+                return ('<figure><img style="width:100%;height:auto" src="' + images[key] + '" alt="' + escape(caption) + '"><figcaption>' + escape(caption) + '</figcaption></figure>') if key else '<p>Image pending.</p>'
+            comparisons += '<details><summary>' + escape(comparison.get('title', f'{before} → {after}')) + '</summary><p>' + escape(comparison.get('note', 'Same pinned scene and frozen weather.')) + '</p><div class="pair">' + static_figure(a, before + ' · ' + scene) + static_figure(b, after + ' · ' + scene) + '</div><p>GPU ' + num(a['gpu']) + ' → ' + num(b['gpu']) + ' ms; renderer VRAM ' + num(a['vram'], 0) + ' → ' + num(b['vram'], 0) + ' MiB. GPU clocks remain a confound.</p></details>'
+    content = content.replace('__COMPARISONS__', comparisons)
+    content = content.replace('__FINDINGS__', ''.join('<li>' + escape(s) + '</li>' for s in decisions.get('findings', [])))
+    metric_rows = ''
+    metrics = decisions.get('metrics', [])
+    if isinstance(metrics, list):
+        for metric in metrics:
+            if isinstance(metric, dict):
+                metric_rows += '<tr><td>' + escape(metric.get('name', metric.get('title', 'Metric'))) + '</td><td>' + escape(metric.get('before', 'unmeasured')) + '</td><td>' + escape(metric.get('after', 'unmeasured')) + '</td><td>' + escape(metric.get('unit', '')) + '</td></tr>'
+    elif metrics:
+        metric_rows = '<tr><td colspan="4"><pre>' + escape(json.dumps(metrics, indent=2)) + '</pre></td></tr>'
+    content = content.replace('__METRICS__', '<table><thead><tr><th>Measured result</th><th>Before</th><th>After</th><th>Unit / scope</th></tr></thead><tbody>' + metric_rows + '</tbody></table>' if metric_rows else '')
+    content = content.replace('__VALIDATION__', escape(decisions.get('validation', 'Validation result pending. No test success is inferred from generated images.')))
+    content = content.replace('__COMMANDS__', escape(commands))
+    content = content.replace('__DATA__', json.dumps(data, separators=(',', ':')).replace('<', '\\u003c'))
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(content)
+    if args.preview_out:
+        asset_root = root / 'report-images'
+        asset_root.mkdir(exist_ok=True)
+        preview = content
+        for key, url in images.items():
+            asset = asset_root / (hashlib.sha256(key.encode()).hexdigest()[:20] + '.jpg')
+            asset.write_bytes(base64.b64decode(url.split(',', 1)[1]))
+            preview = preview.replace(url, str(asset))
+        args.preview_out.parent.mkdir(parents=True, exist_ok=True)
+        args.preview_out.write_text(preview)
+        print(f'{args.preview_out}: {len(preview):,} bytes, local paths for T3 auto-inlining')
+    print(f'{args.out}: {len(content):,} bytes; {len(images)} embedded images; {len(runs)} runs; {len(dusk_pairs)} exact-time dusk pairs')
+
+
+TEMPLATE = r'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>earth-native testing review</title>
+<style>
+:root{--report-fg:var(--foreground,#19212d);--report-muted:var(--muted-foreground,#526072);--report-card:var(--card,#f4f6f8);--report-border:var(--border,#d8dfe7);--report-radius:var(--radius,12px);--report-sans:var(--font-sans,system-ui,sans-serif);--report-mono:var(--font-mono,ui-monospace,monospace)}*{box-sizing:border-box}html,body{background:transparent;margin:0;padding:0;color:var(--report-fg);font:14px/1.55 var(--report-sans)}main{max-width:1280px;margin:0 auto}p{margin:8px 0 14px}h2{font-size:18px;margin:22px 0 10px}small,.muted{color:var(--report-muted)}.panel{background:var(--report-card);padding:16px;border-radius:var(--report-radius);margin:12px 0}details{margin:12px 0;border-top:1px solid var(--report-border);padding-top:10px}summary{cursor:pointer;font-weight:650}table{border-collapse:collapse;width:100%;font-size:12px}td,th{text-align:left;vertical-align:top;padding:8px;border-bottom:1px solid var(--report-border)}th{white-space:nowrap}td p{margin:8px 0 0}.scroll{overflow:auto}select,button,input{font:inherit;color:inherit;background:var(--report-card);border:1px solid var(--report-border);border-radius:6px;padding:6px;max-width:100%}label{display:inline-block;margin:5px 12px 8px 0}figure{margin:0;min-width:0}figcaption{color:var(--report-muted);font-size:12px;padding:5px 0}.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}.pair img{display:block;width:100%;height:auto;background:#05080d}.crop img{width:512px;max-width:none}.crop figure{overflow:auto}pre{font:11px/1.5 var(--report-mono);overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:16px;background:var(--report-card);border-radius:var(--report-radius)}svg{width:100%;height:240px;display:block}.badge{display:inline-block;background:var(--report-card);border:1px solid var(--report-border);padding:3px 8px;border-radius:20px;font-size:12px}a{color:inherit;text-decoration:underline}#status{margin-bottom:10px}#metrics td{white-space:nowrap}@media(max-width:600px){.pair{grid-template-columns:1fr}td,th{padding:6px}h2{margin-top:18px}}
+</style><main>
+<div id="status" class="badge">__STATUS__</div><p><strong>__SUMMARY__</strong></p>
+<p class="muted">Branch <code>testing</code> · baseline <code>ad4fe5e</code> · RTX 3080 Ti · isolated hidden captures. The running wallpaper was not installed over, stopped or deployed by these experiments.</p>
+<div class="scroll"><table><thead><tr><th>Change / experiment</th><th>Verdict</th><th>Decision and practical result</th></tr></thead><tbody>__CHANGES__</tbody></table></div>
+<ul>__FINDINGS__</ul>__COMPARISONS__
+__METRICS__
+<h2>Dusk continuity</h2><p id="steps"></p><svg id="chart" viewBox="0 0 720 240" role="img" aria-label="Exposure EV over the same 100-second dusk replay"></svg><small>EV is sampled over IPC and rounded to 0.01 stop; maximum sample step is not a measured per-frame maximum. Chart shows every third recorded sample. The initial bilateral trial is retained in metadata as discarded: it started at the wrong exposure. The replay advances its Sun clock once per second.</small>
+<details><summary>Matched dusk before / after frames</summary><label>Scene second <select id="duskSel"></select></label><div id="duskPair" class="pair"></div><p id="duskCaption" class="muted"></p></details>
+<h2>Resolution and cost</h2><p>Current output: 3440×1440. Higher output trial: 5160×2160 (2.25× as many output pixels). These are measured renderer costs at 15 fps, excluding capture/readback. Native and reduced-resolution images share the pinned scene and frozen weather.</p>
+<label>Before <select id="runA"></select></label><label>After / trial <select id="runB"></select></label><label>Scene <select id="scene"></select></label><label><input id="crop" type="checkbox"> Original output pixel crop</label><div id="resourcePair" class="pair"></div><p id="resourceCaption" class="muted"></p>
+<details><summary>Every measured scene: GPU, CPU, RAM, VRAM, utilization, power and clocks</summary><p>Process GPU % is the median of valid pmon SM samples, with valid/total count. Unique GPU timing tuples counts distinct GPU timestamp results; repeated CLI polls do not become independent GPU samples. Power and device GPU % cover the whole GPU. Clocks are uncontrolled, so timing comparisons can be confounded.</p><div class="scroll"><table id="metrics"></table></div></details>
+<h2>ISS reference comparison</h2><p>Physical cues: cloud structure, shadows, silver glint, layered atmosphere and emission heights. Cosma footage is repaired/remastered DSLR photography. Its grading is not a radiometric target. These are feature pairings with approximate composition; <strong>exact source Sun angle, lens and view could not be matched</strong>.</p>
+<label>Feature <select id="refSel"></select></label><div id="referencePair" class="pair"></div><p id="refCaption"></p>
+<details><summary>All visible differences, ranked by realism impact</summary><div class="scroll"><table><thead><tr><th>Rank / impact</th><th>Difference</th><th>Likely code cause</th><th>Fix and present decision</th></tr></thead><tbody>__AUDIT__</tbody></table></div></details>
+<details><summary>Unreal Incredible Earth 80K comparison and limits</summary><p id="unrealText"></p><div id="unrealPair" class="pair"></div><pre id="unrealConfig"></pre></details>
+<details><summary>Discarded experiments, source hashes, validation and material limitations</summary><p>__VALIDATION__</p><ul>__LIMITATIONS__</ul><p>The verdict table includes discarded experiments. Optional trials without completed evidence remain uncertain; no unmeasured before state is presented as a result.</p><pre id="rawSummary"></pre><pre id="sourceHashes"></pre></details>
+<details><summary>Exact commands to try testing and merge it locally if desired</summary><p>The trial uses its own hidden display server and socket. It does not change the live wallpaper. Choose a fresh output directory if rerunning.</p><pre>__COMMANDS__</pre></details>
+</main><script id="data" type="application/json">__DATA__</script><script>
+const D=JSON.parse(document.getElementById('data').textContent),$=id=>document.getElementById(id),fmt=(v,n=2)=>typeof v==='number'?v.toFixed(n):'unmeasured';
+function option(s,v,t){let o=document.createElement('option');o.value=v;o.textContent=t;s.append(o)}
+function figure(key,caption){let f=document.createElement('figure');if(key&&D.images[key]){let im=document.createElement('img');im.src=D.images[key];im.alt=caption;f.append(im)}else{f.textContent='Image unmeasured / pending'}let c=document.createElement('figcaption');c.textContent=caption;f.append(c);return f}
+function pair(id,a,b,ca,cb){$(id).replaceChildren(figure(a,ca),figure(b,cb))}
+let names=Object.keys(D.runs);for(let n of names){option($('runA'),n,n+' · '+D.runs[n].size);option($('runB'),n,n+' · '+D.runs[n].size)}$('runA').value=D.decisions.selected_native_run||(names.includes('retained-native')?'retained-native':names.includes('high-native')?'high-native':names[0]);$('runB').value=D.decisions.selected_run||(names.includes('retained-875-sharp')?'retained-875-sharp':names.includes('high-875-sharp')?'high-875-sharp':names.at(-1));
+function scenes(){let old=$('scene').value;$('scene').replaceChildren();let a=D.runs[$('runA').value],b=D.runs[$('runB').value];if(!a||!b)return;for(let s of Object.keys(a.scenes).filter(s=>b.scenes[s]))option($('scene'),s,s);if([...$('scene').options].some(o=>o.value===old))$('scene').value=old;resource()}
+function resource(){let a=D.runs[$('runA').value],b=D.runs[$('runB').value],s=$('scene').value;if(!a||!b||!a.scenes[s]||!b.scenes[s])return;let x=a.scenes[s],y=b.scenes[s],c=$('crop').checked;pair('resourcePair',x[c?'crop':'image'],y[c?'crop':'image'],$ ('runA').value+' · '+s,$('runB').value+' · '+s);$('resourcePair').classList.toggle('crop',c);$('resourceCaption').textContent=`GPU ${fmt(x.gpu)} → ${fmt(y.gpu)} ms; renderer VRAM ${fmt(x.vram,0)} → ${fmt(y.vram,0)} MiB; CPU ${fmt(x.cpu)} → ${fmt(y.cpu)}% of one core. Clocks ${fmt(x.clock,0)} → ${fmt(y.clock,0)} MHz; measured timing is not an isolated speedup. ${c?'Crops preserve original output pixels; horizontal scrolling reveals all 512 pixels.':'Full frames are resized for display.'}`}
+$('runA').onchange=$('runB').onchange=scenes;$('scene').onchange=$('crop').onchange=resource;scenes();
+let table=$('metrics'),head=document.createElement('tr');for(let h of ['Run / scene','GPU / Earth / post ms','CPU %','RSS / PSS MiB','VRAM MiB','Process GPU % valid/total','Device GPU %','Device W','Graphics MHz min–max','Memory MHz min–max','Unique GPU timing tuples / polls']){let th=document.createElement('th');th.textContent=h;head.append(th)}table.append(head);for(let [n,r]of Object.entries(D.runs))for(let [s,v]of Object.entries(r.scenes)){let tr=document.createElement('tr');for(let t of [n+' / '+s,`${fmt(v.gpu)} / ${fmt(v.earth)} / ${fmt(v.post)}`,fmt(v.cpu),`${fmt(v.rss,1)} / ${fmt(v.pss,1)}`,fmt(v.vram,0),`${fmt(v.process_gpu,1)} (${v.process_gpu_valid}/${v.process_gpu_samples})`,fmt(v.device_gpu,1),fmt(v.watts,1),`${fmt(v.clock,0)} (${fmt(v.clock_min,0)}–${fmt(v.clock_max,0)})`,`${fmt(v.mem_clock_min,0)}–${fmt(v.mem_clock_max,0)}`,`${v.unique_gpu_timestamp_tuples} / ${v.sample_count}`]){let td=document.createElement('td');td.textContent=t;tr.append(td)}table.append(tr)}
+D.refs.forEach((r,i)=>option($('refSel'),i,r.feature));function reference(){let r=D.refs[$('refSel').value];if(!r)return;pair('referencePair',r.renderer,r.reference,'earth-native baseline',r.source);$('refCaption').replaceChildren(document.createTextNode(r.observation+' '));let a=document.createElement('a');a.href=r.url;a.textContent='Source film and timecode';$('refCaption').append(a)}$('refSel').onchange=reference;reference();
+let traceNames=[...new Set(['dusk-before','dusk-opening-only',D.selected_trace])].filter(n=>D.traces[n]),colors=['#b75335','#957333','#218879'];$('steps').textContent=traceNames.map(n=>`${n}: maximum sampled EV step ${fmt(D.traces[n].step)} stops${D.traces[n].complete?'':' (pending)'}`).join(' · ');let all=traceNames.flatMap(n=>D.traces[n].points),ys=all.map(p=>p[1]),lo=ys.length?Math.floor(Math.min(...ys)):0,hi=ys.length?Math.ceil(Math.max(...ys)):1;if(hi===lo)hi++;let sv=$('chart'),NS='http://www.w3.org/2000/svg';function el(tag,attrs,text){let e=document.createElementNS(NS,tag);for(let[k,v]of Object.entries(attrs))e.setAttribute(k,v);if(text)e.textContent=text;sv.append(e)}for(let k=0;k<=4;k++){let v=lo+(hi-lo)*k/4,y=205-k*165/4;el('line',{x1:45,x2:705,y1:y,y2:y,stroke:'currentColor',opacity:.12});el('text',{x:3,y:y+4,fill:'currentColor','font-size':11},v.toFixed(1)+' EV')}traceNames.forEach((n,i)=>{let p=D.traces[n].points;el('polyline',{points:p.map(p=>`${45+Math.min(100,p[0])*6.6},${205-(p[1]-lo)/(hi-lo)*165}`).join(' '),fill:'none',stroke:colors[i], 'stroke-width':1.6});el('text',{x:45+i*220,y:20,fill:colors[i],'font-size':12},n)});el('text',{x:45,y:232,fill:'currentColor','font-size':11},'0 seconds');el('text',{x:630,y:232,fill:'currentColor','font-size':11},'100 seconds');
+D.dusk.forEach((v,i)=>option($('duskSel'),i,String(v.unix)));function dusk(){let d=D.dusk[$('duskSel').value];if(!d)return;pair('duskPair',d.before,d.after,'Before · '+d.unix,d.after_label+' · '+d.unix);$('duskCaption').textContent=d.geometry_exact?'Metadata match: same scene Unix second, camera position, forward direction, Sun direction and FOV.':'Scene second matches; additional geometry metadata differs — not an exact matched pair.'}$('duskSel').onchange=dusk;dusk();
+$('unrealText').textContent=D.unreal.comparison||'Project inspected; no rendered project A/B or resource measurement.';pair('unrealPair',D.unreal_images[0],D.unreal_images[1],'Promotional demo · 10 seconds','Promotional demo · 25 seconds');$('unrealConfig').textContent=JSON.stringify(D.unreal.config_findings||{},null,2);$('sourceHashes').textContent=JSON.stringify(D.sources,null,2);$('rawSummary').textContent=JSON.stringify({decisions:D.decisions,trace_metadata:Object.fromEntries(Object.entries(D.traces).map(([k,v])=>[k,{...v,points:undefined}])),runs:Object.fromEntries(Object.entries(D.runs).map(([k,v])=>[k,{size:v.size,complete:v.complete,environment:v.environment,statistics:v.statistics,limitations:v.limitations}]))},null,2);
+console.log('Report verification',JSON.stringify({embeddedImages:Object.keys(D.images).length,runs:names.length,references:D.refs.length,duskPairs:D.dusk.length,externalDependencies:0}));
+</script></html>'''
+
+
+if __name__ == '__main__':
+    main()

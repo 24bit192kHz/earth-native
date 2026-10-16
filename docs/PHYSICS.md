@@ -307,6 +307,9 @@ a full-frame camera behind an ISS window (`shaders/post.frag`):
   daylit Earth does not flash white. A cut to another view is shown at the
   daylight exposure until the new view has been metered (two frames), then
   snaps: a night exposure carried into a daylit view was a white flash.
+  The first two seconds after a cut also allow fast closing while delayed
+  meter readings settle, so the last night-class reading in that snap does
+  not strand a twilight view at a high exposure behind the shot's limiter.
 - **The night side's own exposure:** city lights, moonlit cloud and ground
   (tinted slightly blue, the Purkinje shift), lightning, airglow and aurora
   are drawn as a night series (EV 16) records them whatever the camera
