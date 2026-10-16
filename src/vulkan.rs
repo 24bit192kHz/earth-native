@@ -1791,6 +1791,7 @@ impl DebugCapture {
         &mut self,
         device: &Device,
         extent: vk::Extent2D,
+        scene_extent: vk::Extent2D,
         uniforms: FrameUniforms,
         body_selector: f32,
         viewport: LogicalRect,
@@ -1807,6 +1808,8 @@ impl DebugCapture {
         if !debug_capture::submit_frame(&self.output_name, extent.width, extent.height,
             pixels, self.pixel_order, serde_json::json!({"uniforms": uniforms,
                 "body_id": body_selector, "viewport": viewport,
+                // The internal scene raster (EARTH_NATIVE_RENDER_SCALE).
+                "scene_extent": [scene_extent.width, scene_extent.height],
                 "body_radius_km": crate::body::Body::ALL[body_selector as usize].equatorial_radius_km(),
                 "camera_altitude_km": (uniforms.camera_distance as f64 / SCENE_EARTH_RADIUS as f64 - 1.0)
                     * crate::body::Body::ALL[body_selector as usize].equatorial_radius_km(),
@@ -6715,7 +6718,7 @@ impl OutputTarget {
                 {
                     Ok(()) => {
                         if let Some(capture) = self.debug_capture.as_mut() {
-                            capture.write_jpeg(&device.device, self.extent, uniforms, body_selector, self.viewport)?;
+                            capture.write_jpeg(&device.device, self.extent, self.scene_extent, uniforms, body_selector, self.viewport)?;
                         }
                         if self.debug_capture.as_ref().is_some_and(|capture| !capture.periodic && !capture.pending) {
                             if let Some(mut capture) = self.debug_capture.take() {
