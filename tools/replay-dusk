@@ -30,6 +30,7 @@ freeze_weather = HELPERS["freeze_weather"]
 start_gamescope = HELPERS["start_gamescope"]
 start_xvfb = HELPERS["start_xvfb"]
 stop_owned = HELPERS["stop_owned"]
+stop_private = HELPERS["stop_private"]
 collect_capture = HELPERS["collect_capture"]
 
 
@@ -134,29 +135,35 @@ def main():
             started = time.monotonic()
             report["started_unix_utc"] = time.time()
             last_unix, next_capture, next_save = args.unix, 0.0, 0.0
+            # Scene time stops while a capture is read back and encoded, so
+            # every Sun second is replayed and captures fall on the same scene
+            # seconds whichever build is faster. The renderer's exposure keeps
+            # running through those pauses (recorded per capture).
+            paused = 0.0
             while True:
                 iteration_started = time.monotonic()
-                elapsed = iteration_started - started
+                elapsed = iteration_started - started - paused
                 final = elapsed >= args.duration
                 target_unix = args.unix + min(int(elapsed), args.duration)
                 if target_unix != last_unix:
                     response = cli("time", "unix", target_unix)
-                    report["time_updates"].append({"elapsed_seconds": time.monotonic() - started,
+                    report["time_updates"].append({"elapsed_seconds": time.monotonic() - started - paused,
                         "unix": target_unix, "delta_seconds": target_unix - last_unix, "response": response})
                     if target_unix - last_unix > 2:
                         report["limitations"].append(f"Replay skipped {target_unix - last_unix} seconds at {elapsed:.3f}s; exposure may have snapped.")
                     last_unix = target_unix
                 raw_status = cli("status")
                 sample = status_fields(raw_status)
-                sample.update(elapsed_seconds=time.monotonic() - started, scene_unix=last_unix, raw_status=raw_status)
+                sample.update(elapsed_seconds=time.monotonic() - started - paused, scene_unix=last_unix, raw_status=raw_status)
                 if "exposure_ev" in sample:
                     sample["exposure_ev"] = float(sample["exposure_ev"])
                 report["samples"].append(sample)
                 if args.capture_every and (elapsed >= next_capture or final):
-                    requested = time.monotonic() - started
+                    capture_started = time.monotonic()
                     capture = collect_capture(cli, out, f"t{elapsed:07.3f}".replace(".", "-"))
-                    capture.update(requested_elapsed_seconds=requested,
-                                   completed_elapsed_seconds=time.monotonic() - started, scene_unix=last_unix)
+                    stall = time.monotonic() - capture_started
+                    paused += stall
+                    capture.update(requested_elapsed_seconds=elapsed, scene_paused_seconds=stall, scene_unix=last_unix)
                     report["captures"].append(capture)
                     next_capture = (int(elapsed / args.capture_every) + 1) * args.capture_every
                 if elapsed >= next_save or final:
@@ -180,8 +187,7 @@ def main():
         report["error"] = f"{type(error).__name__}: {error}"
         raise
     finally:
-        stop_owned(process)
-        stop_owned(server)
+        stop_private(process, server)
         report["finished_unix_utc"] = time.time()
         report["isolation"]["owned_processes_stopped"] = all(p is None or p.poll() is not None for p in (process, server))
         write_json(out / "report.json", report)

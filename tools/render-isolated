@@ -182,6 +182,23 @@ def stop_owned(process):
             process.wait(timeout=5)
 
 
+def stop_private(process, server):
+    """Stop a private renderer and its display server.
+
+    Headless gamescope (3.16.25, NVIDIA) segfaults in its own exit path
+    whenever it exits, even after its renderer stopped cleanly, and leaves a
+    core dump each time. It holds no state worth flushing, so it is killed
+    first; the renderer loses its display and exits, or is stopped after.
+    Xvfb exits cleanly and keeps the gentle order.
+    """
+    gamescope = isinstance(server, subprocess.Popen) and server.args and server.args[0] == "gamescope"
+    if gamescope and server.poll() is None:
+        server.kill()
+        server.wait(timeout=5)
+    stop_owned(process)
+    stop_owned(server)
+
+
 class TrackedChild:
     """Track only the renderer PID emitted inside our private compositor.
 
@@ -232,7 +249,7 @@ def start_gamescope(binary, size, runtime, env, log):
     server_env.pop("DISPLAY", None)
     server_env.pop("WAYLAND_DISPLAY", None)
     launcher = subprocess.Popen(["gamescope", "--backend", "headless", "-W", width, "-H", height,
-                                 "-w", width, "-h", height, "--", sys.executable, "-c", wrapper,
+                                 "-w", width, "-h", height, "--", sys.executable, "-I", "-c", wrapper,
                                  str(marker), str(binary), "serve"], env=server_env,
                                 stdout=log, stderr=log)
     try:
@@ -245,7 +262,10 @@ def start_gamescope(binary, size, runtime, env, log):
             time.sleep(0.05)
         return launcher, TrackedChild(int(marker.read_text()))
     except BaseException:
-        stop_owned(launcher)
+        # Killed, not terminated: see stop_private.
+        if launcher.poll() is None:
+            launcher.kill()
+            launcher.wait(timeout=5)
         raise
 
 
@@ -494,6 +514,13 @@ def main():
                         time.sleep(remaining)
                 elapsed = time.monotonic() - started
                 cpu_end, x_cpu_end = cpu_ticks(process.pid), cpu_ticks(server.pid)
+                if pmon is not None:
+                    # pmon prints its last rows after the measured window
+                    # (start-up latency); stopping it at once lost them.
+                    try:
+                        pmon.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
                 stop_owned(pmon)
                 pmon = None
                 if pmon_log is not None:
@@ -533,8 +560,7 @@ def main():
         stop_owned(pmon)
         if pmon_log is not None:
             pmon_log.close()
-        stop_owned(process)
-        stop_owned(server)
+        stop_private(process, server)
         if log_path.exists():
             log_text = log_path.read_text()
             report["pipeline_statistics_log_lines"] = [line for line in log_text.splitlines()

@@ -240,6 +240,9 @@ def main():
         context_path = out / "contact-context.jpg"
         context_sheet.save(context_path, quality=92)
         report["context_sheet"] = str(context_path)
+    if report["missing"]:
+        # A comparison that could not be made did not match.
+        report["all_comparisons_matched"] = False
     (out / "quality-analysis.json").write_text(json.dumps(report, indent=2) + "\n")
     if not report["all_comparisons_matched"]:
         sys.exit(1)
