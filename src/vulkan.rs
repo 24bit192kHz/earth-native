@@ -1635,6 +1635,8 @@ struct OutputTarget {
     swapchain: vk::SwapchainKHR,
     format: vk::Format,
     extent: vk::Extent2D,
+    /// Internal scene resolution; the camera stage still fills `extent`.
+    scene_extent: vk::Extent2D,
     images: Vec<vk::Image>,
     views: Vec<vk::ImageView>,
     command_buffers: Vec<vk::CommandBuffer>,
@@ -2525,7 +2527,7 @@ impl Renderer {
             .map(|(output_id, target)| OutputDescriptor {
                 output_id: *output_id,
                 viewport: target.viewport,
-                physical_extent: [target.extent.width, target.extent.height],
+                physical_extent: [target.scene_extent.width, target.scene_extent.height],
             })
             .collect::<Vec<_>>();
         // One pass over the rays serves both textures. The static layer gets
@@ -5837,6 +5839,163 @@ fn find_memory_type(
     Err("no Vulkan memory type supports the required texture allocation properties".into())
 }
 
+/// Validate the opt-in scene scale without accepting NaN, infinities or a
+/// larger-than-output allocation. Missing/invalid values preserve native size.
+fn parse_render_scale(value: Option<&str>) -> f32 {
+    value.and_then(|value| value.parse::<f32>().ok())
+        .filter(|value| value.is_finite() && (0.5..=1.0).contains(value))
+        .unwrap_or(1.0)
+}
+
+fn scaled_render_extent(output: vk::Extent2D, scale: f32) -> vk::Extent2D {
+    let scale = if scale.is_finite() && (0.5..=1.0).contains(&scale) { scale } else { 1.0 };
+    let dimension = |pixels: u32| {
+        (f64::from(pixels) * f64::from(scale)).round().max(1.0).min(f64::from(pixels.max(1))) as u32
+    };
+    vk::Extent2D { width: dimension(output.width), height: dimension(output.height) }
+}
+
+/// Express every scene-space pixel coordinate in the internal raster's units.
+/// Scaling both sides of the projection ratios keeps rays unchanged, while
+/// the existing atmospheric pixel-footprint calculations see the lower sample
+/// density. Catalogue stars and the final camera pass keep output coordinates.
+fn scale_scene_coordinates(frame: &mut ShaderFrame, output: vk::Extent2D, scene: vk::Extent2D) {
+    if scene == output {
+        return;
+    }
+    let sx = scene.width as f32 / output.width.max(1) as f32;
+    let sy = scene.height as f32 / output.height.max(1) as f32;
+    for rect in [&mut frame.viewport_rect, &mut frame.canvas_rect] {
+        rect[0] *= sx;
+        rect[1] *= sy;
+        rect[2] *= sx;
+        rect[3] *= sy;
+    }
+    // The first two lanes are FOV tangents; only z/w are pixel coordinates.
+    frame.projection_tangents[2] *= sx;
+    frame.projection_tangents[3] *= sy;
+}
+
+/// Conservatively cover the same projected body after changing raster size.
+/// Integer floor/ceil keeps the limb inside odd-sized/scaled output bounds.
+fn scaled_render_scissor(rect: vk::Rect2D, output: vk::Extent2D, scene: vk::Extent2D) -> vk::Rect2D {
+    let axis = |offset: i32, length: u32, source: u32, destination: u32| {
+        let source = u64::from(source.max(1));
+        let destination = u64::from(destination);
+        let start = i64::from(offset).clamp(0, source as i64) as u64;
+        let end = (i64::from(offset) + i64::from(length)).clamp(0, source as i64) as u64;
+        let first = start * destination / source;
+        let last = (end * destination).div_ceil(source).min(destination);
+        (first as i32, (last - first) as u32)
+    };
+    let (x, width) = axis(rect.offset.x, rect.extent.width, output.width, scene.width);
+    let (y, height) = axis(rect.offset.y, rect.extent.height, output.height, scene.height);
+    vk::Rect2D { offset: vk::Offset2D { x, y }, extent: vk::Extent2D { width, height } }
+}
+
+#[cfg(test)]
+mod render_scale_tests {
+    use super::*;
+
+    #[test]
+    fn scale_validates_finite_bounded_values() {
+        for value in [None, Some("NaN"), Some("inf"), Some("-1"), Some("0.49"), Some("1.01"), Some("bad")] {
+            assert_eq!(parse_render_scale(value), 1.0);
+        }
+        assert_eq!(parse_render_scale(Some("0.5")), 0.5);
+        assert_eq!(parse_render_scale(Some("0.875")), 0.875);
+    }
+
+    #[test]
+    fn scene_extent_preserves_native_and_never_exceeds_output() {
+        let output = vk::Extent2D { width: 3840, height: 2160 };
+        assert!(scaled_render_extent(output, 1.0) == output);
+        assert!(scaled_render_extent(output, f32::NAN) == output);
+        assert!(scaled_render_extent(output, 0.75) == vk::Extent2D { width: 2880, height: 1620 });
+        assert!(scaled_render_extent(output, 0.875) == vk::Extent2D { width: 3360, height: 1890 });
+        let tiny = vk::Extent2D { width: 1, height: 1 };
+        assert!(scaled_render_extent(tiny, 0.5) == tiny);
+        let largest = vk::Extent2D { width: u32::MAX, height: u32::MAX };
+        assert!(scaled_render_extent(largest, 1.0) == largest);
+    }
+
+    #[test]
+    fn scissor_rounds_outward_and_stays_inside_odd_sized_scene() {
+        let output = vk::Extent2D { width: 11, height: 9 };
+        let scene = scaled_render_extent(output, 0.75);
+        let rect = vk::Rect2D { offset: vk::Offset2D { x: 3, y: 2 }, extent: vk::Extent2D { width: 8, height: 7 } };
+        assert!(scaled_render_scissor(rect, output, output) == rect);
+        let scaled = scaled_render_scissor(rect, output, scene);
+        assert!(scaled.offset == vk::Offset2D { x: 2, y: 1 });
+        assert!(scaled.extent == vk::Extent2D { width: 6, height: 6 });
+        assert_eq!(scaled.offset.x as u32 + scaled.extent.width, scene.width);
+        assert_eq!(scaled.offset.y as u32 + scaled.extent.height, scene.height);
+        let clipped = vk::Rect2D { offset: vk::Offset2D { x: -3, y: -2 }, extent: vk::Extent2D { width: 20, height: 20 } };
+        assert!(scaled_render_scissor(clipped, output, scene) == vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 }, extent: scene,
+        });
+    }
+
+    #[test]
+    fn scene_coordinate_scaling_preserves_projection_and_pixel_footprint() {
+        let output = vk::Extent2D { width: 3441, height: 1441 };
+        let uniforms = FrameUniforms {
+            canvas: LogicalRect { x: -129.25, y: 70.75, width: 4521.0, height: 2561.0 },
+            focus_x: 2810.5, focus_y: 1180.25,
+            tan_half_fov_x: 0.81, tan_half_fov_y: 0.46,
+            ..FrameUniforms::default()
+        };
+        let viewport = LogicalRect { x: 1080.0, y: 757.0, width: 3441.0, height: 1441.0 };
+        let original = ShaderFrame::from_uniforms(uniforms, viewport, 0.0);
+        let coordinates = |frame: &ShaderFrame, uv: [f32; 2]| {
+            let x = frame.viewport_rect[0] + uv[0] * frame.viewport_rect[2];
+            let y = frame.viewport_rect[1] + uv[1] * frame.viewport_rect[3];
+            [
+                2.0 * (x - frame.projection_tangents[2]) / frame.canvas_rect[2],
+                2.0 * (frame.projection_tangents[3] - y) / frame.canvas_rect[3],
+                (x - frame.canvas_rect[0]) / frame.canvas_rect[2],
+                (y - frame.canvas_rect[1]) / frame.canvas_rect[3],
+            ]
+        };
+        for scale in [0.875, 0.75] {
+            let scene = scaled_render_extent(output, scale);
+            let mut frame = original;
+            scale_scene_coordinates(&mut frame, output, scene);
+            assert_eq!(frame.projection_tangents[..2], original.projection_tangents[..2]);
+            assert_eq!(frame.camera_position_distance, original.camera_position_distance);
+            assert_eq!(frame.camera_forward, original.camera_forward);
+            for uv in [[0.0, 0.0], [0.123, 0.987], [0.5, 0.5], [1.0, 1.0]] {
+                for (before, after) in coordinates(&original, uv).into_iter().zip(coordinates(&frame, uv)) {
+                    assert!((before - after).abs() < 1.0e-6, "scale {scale}: {before} != {after}");
+                }
+            }
+            let original_pixel_angle = 2.0 * original.projection_tangents[1] / original.canvas_rect[3];
+            let scaled_pixel_angle = 2.0 * frame.projection_tangents[1] / frame.canvas_rect[3];
+            let expected_ratio = output.height as f32 / scene.height as f32;
+            assert!((scaled_pixel_angle / original_pixel_angle - expected_ratio).abs() < 1.0e-6);
+            let mut single_output = original;
+            single_output.canvas_rect[3] = output.height as f32;
+            scale_scene_coordinates(&mut single_output, output, scene);
+            assert!((single_output.canvas_rect[3] - scene.height as f32).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn native_scene_coordinate_path_is_unchanged() {
+        let output = vk::Extent2D { width: 3441, height: 1441 };
+        let original = ShaderFrame::from_uniforms(FrameUniforms::default(),
+            LogicalRect { x: 1080.0, y: 757.0, width: 3441.0, height: 1441.0 }, 0.0);
+        let mut frame = original;
+        scale_scene_coordinates(&mut frame, output, output);
+        // ShaderFrame is repr(C), entirely arrays of four f32 values: no
+        // padding, so this checks every unchanged push-constant byte.
+        let bytes = |frame: &ShaderFrame| unsafe {
+            std::slice::from_raw_parts((frame as *const ShaderFrame).cast::<u8>(), size_of::<ShaderFrame>()).to_vec()
+        };
+        assert_eq!(bytes(&frame), bytes(&original));
+    }
+}
+
 impl OutputTarget {
     fn create(
         surface_loader: &ash::khr::surface::Instance,
@@ -5999,11 +6158,18 @@ impl OutputTarget {
                 )
             })
             .transpose()?;
+        let render_scale = parse_render_scale(env::var("EARTH_NATIVE_RENDER_SCALE").ok().as_deref());
+        let scene_extent = scaled_render_extent(extent, render_scale);
+        if scene_extent != extent {
+            eprintln!("earth-native: render-scale output={}x{} scene={}x{} scale={render_scale}",
+                extent.width, extent.height, scene_extent.width, scene_extent.height);
+        }
         Ok(Self {
             surface,
             swapchain,
             format: surface_format.format,
             extent,
+            scene_extent,
             images,
             views,
             command_buffers,
@@ -6104,11 +6270,11 @@ impl OutputTarget {
                     self.last_meter = hdr.read_meter();
                 }
             }
-            if self.hdr.as_ref().map(|hdr| hdr.extent) != Some(self.extent) {
+            if self.hdr.as_ref().map(|hdr| hdr.extent) != Some(self.scene_extent) {
                 if let Some(old) = self.hdr.take() {
                     old.destroy(&device.device);
                 }
-                self.hdr = Some(HdrTarget::create(&device.device, device.memory_properties, &pipeline.post, self.extent)?);
+                self.hdr = Some(HdrTarget::create(&device.device, device.memory_properties, &pipeline.post, self.scene_extent)?);
                 self.last_meter = None;
             }
             let hdr = self.hdr.as_ref().expect("HDR target created above");
@@ -6201,7 +6367,7 @@ impl OutputTarget {
             let rendering_info = vk::RenderingInfo::default()
                 .render_area(vk::Rect2D {
                     offset: vk::Offset2D { x: 0, y: 0 },
-                    extent: self.extent,
+                    extent: self.scene_extent,
                 })
                 .layer_count(1)
                 .color_attachments(&color_attachment);
@@ -6211,16 +6377,17 @@ impl OutputTarget {
             let viewport = [vk::Viewport {
                 x: 0.0,
                 y: 0.0,
-                width: self.extent.width as f32,
-                height: self.extent.height as f32,
+                width: self.scene_extent.width as f32,
+                height: self.scene_extent.height as f32,
                 min_depth: 0.0,
                 max_depth: 1.0,
             }];
             let scissor = [vk::Rect2D {
                 offset: vk::Offset2D { x: 0, y: 0 },
-                extent: self.extent,
+                extent: self.scene_extent,
             }];
             let mut shader_frame = ShaderFrame::from_uniforms(uniforms, self.viewport, body_selector);
+            scale_scene_coordinates(&mut shader_frame, self.extent, self.scene_extent);
             // The otherwise unused .w lane carries the camera pre-exposure.
             shader_frame.camera_position_distance[3] = camera.preexposure;
             let bytes = std::slice::from_raw_parts(
@@ -6258,6 +6425,8 @@ impl OutputTarget {
             // Catalogue stars: one additive quad each, on top of the sky and
             // under the planet (whose opaque disc covers them).
             if let Some(texture) = device.star_texture.as_ref().filter(|texture| texture.star_count > 0) {
+                // Keep the catalogue PSF's angular width unchanged by internal
+                // scale; its small cores may be undersampled at low scales.
                 let star_frame = StarFrame::from_uniforms(uniforms, self.viewport, self.extent.width, body_selector);
                 let star_bytes = std::slice::from_raw_parts(
                     (&star_frame as *const StarFrame).cast::<u8>(),
@@ -6308,6 +6477,7 @@ impl OutputTarget {
                 );
             }
             if let Some(earth_scissor) = self.earth_scissor(uniforms, body_selector) {
+                let earth_scissor = scaled_render_scissor(earth_scissor, self.extent, self.scene_extent);
                 device
                     .device
                     .cmd_set_scissor(command_buffer, 0, &[earth_scissor]);
@@ -6378,8 +6548,15 @@ impl OutputTarget {
                 .layer_count(1)
                 .color_attachments(&present_attachment);
             device.device.cmd_begin_rendering(command_buffer, &present_info);
-            device.device.cmd_set_viewport(command_buffer, 0, &viewport);
-            device.device.cmd_set_scissor(command_buffer, 0, &scissor);
+            // The camera and procedural sensor noise run at final output
+            // resolution; the scene sampler provides bilinear reconstruction.
+            device.device.cmd_set_viewport(command_buffer, 0, &[vk::Viewport {
+                width: self.extent.width as f32, height: self.extent.height as f32,
+                ..viewport[0]
+            }]);
+            device.device.cmd_set_scissor(command_buffer, 0, &[vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 }, extent: self.extent,
+            }]);
             let mut post_frame = camera.post;
             post_frame.projection = [uniforms.tan_half_fov_x, uniforms.tan_half_fov_y, uniforms.focus_x, uniforms.focus_y];
             post_frame.canvas = [uniforms.canvas.x, uniforms.canvas.y, uniforms.canvas.width, uniforms.canvas.height];
