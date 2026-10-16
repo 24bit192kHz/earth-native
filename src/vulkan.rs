@@ -649,6 +649,12 @@ impl ExposureController {
     /// after a look at the night sky (EV 17 -> 0 at ~1 stop per second).
     const LIGHT_TIME_CONSTANT_S: f32 = 0.12;
     const MAX_OVEREXPOSURE_STOPS: f32 = 1.5;
+    // At the twilight/night metering boundary the decoded key can fall by
+    // several stops in one frame. A camera opening onto darkness should
+    // not visibly jump with that classification. Keep the existing easing
+    // near the target, but bound its opening rate during a continuous shot.
+    // Explicit camera/time cuts still snap to their newly metered exposure.
+    const MAX_OPENING_STOPS_PER_S: f32 = 0.5;
 
     /// A cut to another view. The readings of the next frames were metered
     /// on the old view: a night exposure carried into a daylit view was a
@@ -692,7 +698,8 @@ impl ExposureController {
             self.ev = self.ev.min(self.target_ev + Self::MAX_OVEREXPOSURE_STOPS);
             self.ev += (self.target_ev - self.ev) * (1.0 - (-dt / Self::LIGHT_TIME_CONSTANT_S).exp());
         } else {
-            self.ev += (self.target_ev - self.ev) * (1.0 - (-dt / Self::TIME_CONSTANT_S).exp());
+            let opening = (self.target_ev - self.ev) * (1.0 - (-dt / Self::TIME_CONSTANT_S).exp());
+            self.ev += opening.min(Self::MAX_OPENING_STOPS_PER_S * dt);
         }
         self.frame = self.frame.wrapping_add(1);
     }
@@ -6610,6 +6617,30 @@ impl OutputTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn twilight_to_night_key_cannot_jump_the_continuous_exposure() {
+        let start = Instant::now();
+        let dusk = post::MeterReading { log2_luminance: -10.0, coverage: 1.0, sunlit: 1.0, band_log2: None };
+        let night = post::MeterReading { log2_luminance: -23.0, coverage: 1.0, sunlit: 0.0, band_log2: None };
+        let mut exposure = ExposureController::new();
+        for frame in 0..10 {
+            exposure.update(Some(dusk), None, false, start + Duration::from_millis(frame * 50));
+        }
+        let before = exposure.ev;
+        for frame in 10..50 {
+            let previous = exposure.ev;
+            exposure.update(Some(night), None, false, start + Duration::from_millis(frame * 50));
+            assert!(exposure.ev - previous <= 0.02501, "night cut: {previous} -> {}", exposure.ev);
+        }
+        assert!(exposure.ev > before + 0.9, "camera should still open toward night");
+        exposure.cut();
+        for frame in 50..62 {
+            exposure.update(Some(night), None, false, start + Duration::from_millis(frame * 50));
+        }
+        assert!((exposure.ev - ExposureController::target_for(night.log2_luminance, 0.0)).abs() < 0.01,
+            "explicit cuts should still settle immediately");
+    }
 
     #[test]
     fn dusk_compensation_fades_with_the_sunlit_weight() {
