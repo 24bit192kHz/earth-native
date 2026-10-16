@@ -6,6 +6,11 @@ layout(location = 0) noperspective in vec2 in_uv;
 layout(location = 0, index = 0) out vec4 out_color;
 layout(location = 0, index = 1) out vec4 out_transmittance;
 
+// The exposure meter's draws (earth_textured.frag METER_MODE): scene
+// luminance with no exposure. This material has no night side of its own,
+// so both draws read the same.
+layout(constant_id = 0) const int METER_MODE = 0;
+
 // These values are supplied independently for every output. The shared camera
 // uses the complete logical desktop, so adjacent outputs sample the same frustum.
 // The planet albedos (equirectangular 2:1) plus Saturn's ring alpha
@@ -200,6 +205,14 @@ float ring_shadow(vec3 point) {
     return pow(max(1.0 - alpha, 0.0), 1.0 / max(abs(sun.z), 0.02));
 }
 
+vec4 meter_or_image(vec3 premultiplied, float alpha) {
+    if (METER_MODE != 0) {
+        float luminance = dot(min(premultiplied, vec3(30000.0)), vec3(0.2126, 0.7152, 0.0722));
+        return vec4(luminance, luminance, 0.0, alpha);
+    }
+    return vec4(premultiplied * frame.camera_position_distance.w, alpha);
+}
+
 void main() {
     vec2 surface_uv = in_uv;
     vec2 global_xy = frame.viewport_rect.xy + surface_uv * frame.viewport_rect.zw;
@@ -266,7 +279,7 @@ void main() {
         if (alpha <= 0.0) {
             discard;
         }
-        out_color = vec4(colour * frame.camera_position_distance.w * alpha, alpha);
+        out_color = meter_or_image(colour * alpha, alpha);
         out_transmittance = vec4(vec3(1.0 - alpha), 1.0);
         return;
     }
@@ -328,6 +341,6 @@ void main() {
         colour = vec3(0.08, 0.28, 0.72) * alpha;
     }
 
-    out_color = vec4(colour * 0.75 * alpha * frame.camera_position_distance.w, alpha);
+    out_color = meter_or_image(colour * 0.75 * alpha, alpha);
     out_transmittance = vec4(vec3(1.0 - alpha), 1.0);
 }

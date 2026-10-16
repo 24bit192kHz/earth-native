@@ -868,11 +868,54 @@ struct Pipeline {
     stars_textured: vk::Pipeline,
     earth_procedural: vk::Pipeline,
     earth_textured: vk::Pipeline,
+    meter: MeterPipelines,
     /// One additive quad per catalogue star, with its own push-constant block.
     star_points_layout: vk::PipelineLayout,
     star_points: vk::Pipeline,
     /// Camera stage: HDR scene target -> swapchain.
     post: PostPipeline,
+}
+
+/// The exposure meter's draws (post.rs `read_meter`): each Earth material
+/// specialised to scene luminance with its night side (index 0) and
+/// without it (1).
+struct MeterPipelines {
+    textured: [vk::Pipeline; 2],
+    procedural: [vk::Pipeline; 2],
+}
+
+impl MeterPipelines {
+    fn create(
+        device: &Device,
+        vertex_module: vk::ShaderModule,
+        textured_module: vk::ShaderModule,
+        procedural_module: vk::ShaderModule,
+        layout: vk::PipelineLayout,
+    ) -> RendererResult<Self> {
+        let mut created = Vec::with_capacity(4);
+        for (module, mode) in [(textured_module, 1), (textured_module, 2), (procedural_module, 1), (procedural_module, 2)] {
+            match create_graphics_pipeline_with_flags(device, vertex_module, module, layout, HDR_FORMAT,
+                Blend::Transmittance, vk::PipelineCreateFlags::empty(), mode)
+            {
+                Ok(pipeline) => created.push(pipeline),
+                Err(error) => {
+                    unsafe {
+                        for pipeline in created {
+                            device.destroy_pipeline(pipeline, None);
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(Self { textured: [created[0], created[1]], procedural: [created[2], created[3]] })
+    }
+
+    unsafe fn destroy(&self, device: &Device) {
+        for pipeline in self.textured.iter().chain(&self.procedural) {
+            device.destroy_pipeline(*pipeline, None);
+        }
+    }
 }
 
 #[repr(C)]
@@ -3591,7 +3634,10 @@ impl Pipeline {
             HDR_FORMAT,
             Blend::Transmittance,
             if capture_statistics { vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR } else { vk::PipelineCreateFlags::empty() },
+            0,
         );
+        // The exposure meter's two draws of each Earth material.
+        let meter = MeterPipelines::create(device, vertex_module, earth_textured_module, earth_module, layout);
         unsafe {
             device.destroy_shader_module(vertex_module, None);
             device.destroy_shader_module(stars_procedural_module, None);
@@ -3603,9 +3649,27 @@ impl Pipeline {
             Ok(pipeline) => pipeline,
             Err(error) => {
                 unsafe {
+                    if let Ok(meter) = &meter {
+                        meter.destroy(device);
+                    }
                     device.destroy_pipeline(stars_procedural, None);
                     device.destroy_pipeline(stars_textured, None);
                     device.destroy_pipeline(earth_procedural, None);
+                    device.destroy_pipeline_layout(layout, None);
+                    device.destroy_descriptor_pool(star_descriptor_pool, None);
+                    device.destroy_descriptor_set_layout(star_descriptor_set_layout, None);
+                }
+                return Err(error);
+            }
+        };
+        let meter = match meter {
+            Ok(meter) => meter,
+            Err(error) => {
+                unsafe {
+                    device.destroy_pipeline(stars_procedural, None);
+                    device.destroy_pipeline(stars_textured, None);
+                    device.destroy_pipeline(earth_procedural, None);
+                    device.destroy_pipeline(earth_textured, None);
                     device.destroy_pipeline_layout(layout, None);
                     device.destroy_descriptor_pool(star_descriptor_pool, None);
                     device.destroy_descriptor_set_layout(star_descriptor_set_layout, None);
@@ -3618,6 +3682,7 @@ impl Pipeline {
                 Ok(created) => created,
                 Err(error) => {
                     unsafe {
+                        meter.destroy(device);
                         device.destroy_pipeline(stars_procedural, None);
                         device.destroy_pipeline(stars_textured, None);
                         device.destroy_pipeline(earth_procedural, None);
@@ -3633,6 +3698,7 @@ impl Pipeline {
             Ok(post) => post,
             Err(error) => {
                 unsafe {
+                    meter.destroy(device);
                     device.destroy_pipeline(stars_procedural, None);
                     device.destroy_pipeline(stars_textured, None);
                     device.destroy_pipeline(earth_procedural, None);
@@ -3660,11 +3726,13 @@ impl Pipeline {
             stars_textured,
             earth_procedural,
             earth_textured,
+            meter,
         })
     }
 
     unsafe fn destroy(&self, device: &Device) {
         self.post.destroy(device);
+        self.meter.destroy(device);
         device.destroy_pipeline(self.stars_procedural, None);
         device.destroy_pipeline(self.stars_textured, None);
         device.destroy_pipeline(self.earth_procedural, None);
@@ -3742,9 +3810,13 @@ fn create_graphics_pipeline(
     color_format: vk::Format,
     blend: Blend,
 ) -> RendererResult<vk::Pipeline> {
-    create_graphics_pipeline_with_flags(device, vertex_module, fragment_module, layout, color_format, blend, vk::PipelineCreateFlags::empty())
+    create_graphics_pipeline_with_flags(device, vertex_module, fragment_module, layout, color_format, blend, vk::PipelineCreateFlags::empty(), 0)
 }
 
+/// `meter_mode` 1 or 2 specialises an Earth shader (constant 0,
+/// `METER_MODE`) into one of the exposure meter's draws, writing only its
+/// channel (red or green) and the coverage (alpha, draw 1).
+#[allow(clippy::too_many_arguments)]
 fn create_graphics_pipeline_with_flags(
     device: &Device,
     vertex_module: vk::ShaderModule,
@@ -3753,17 +3825,25 @@ fn create_graphics_pipeline_with_flags(
     color_format: vk::Format,
     blend: Blend,
     flags: vk::PipelineCreateFlags,
+    meter_mode: i32,
 ) -> RendererResult<vk::Pipeline> {
     let entry_name = CString::new("main")?;
+    let meter_entries = [vk::SpecializationMapEntry::default().constant_id(0).offset(0).size(4)];
+    let meter_data = meter_mode.to_ne_bytes();
+    let meter_specialization = vk::SpecializationInfo::default().map_entries(&meter_entries).data(&meter_data);
+    let mut fragment_stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::FRAGMENT)
+        .module(fragment_module)
+        .name(&entry_name);
+    if meter_mode != 0 {
+        fragment_stage = fragment_stage.specialization_info(&meter_specialization);
+    }
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
             .module(vertex_module)
             .name(&entry_name),
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::FRAGMENT)
-            .module(fragment_module)
-            .name(&entry_name),
+        fragment_stage,
     ];
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
     let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
@@ -3791,7 +3871,11 @@ fn create_graphics_pipeline_with_flags(
         .src_alpha_blend_factor(src_alpha)
         .dst_alpha_blend_factor(dst_alpha)
         .alpha_blend_op(vk::BlendOp::ADD)
-        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        .color_write_mask(match meter_mode {
+            0 => vk::ColorComponentFlags::RGBA,
+            1 => vk::ColorComponentFlags::R | vk::ColorComponentFlags::A,
+            _ => vk::ColorComponentFlags::G,
+        })];
     let color_blend =
         vk::PipelineColorBlendStateCreateInfo::default().attachments(&color_attachment);
     let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
@@ -6483,8 +6567,9 @@ impl OutputTarget {
                     self.query_base + 1,
                 );
             }
-            if let Some(earth_scissor) = self.earth_scissor(uniforms, body_selector) {
-                let earth_scissor = scaled_render_scissor(earth_scissor, self.extent, self.scene_extent);
+            let mut meter_draw = None;
+            if let Some(output_scissor) = self.earth_scissor(uniforms, body_selector) {
+                let earth_scissor = scaled_render_scissor(output_scissor, self.extent, self.scene_extent);
                 device
                     .device
                     .cmd_set_scissor(command_buffer, 0, &[earth_scissor]);
@@ -6514,8 +6599,41 @@ impl OutputTarget {
                     earth_pipeline,
                 );
                 device.device.cmd_draw(command_buffer, 3, 1, 0, 0);
+                let meter_pipelines = if earth_pipeline == pipeline.earth_textured {
+                    pipeline.meter.textured
+                } else {
+                    pipeline.meter.procedural
+                };
+                meter_draw = Some((meter_pipelines, output_scissor));
             }
             device.device.cmd_end_rendering(command_buffer);
+            // The exposure meter's own small draws of the Earth (post.rs
+            // read_meter), with the descriptor sets the Earth pass bound.
+            // Without the Earth in frame they leave the meter empty.
+            hdr.record_meter_begin(&device.device, command_buffer);
+            if let Some((meter_pipelines, output_scissor)) = meter_draw {
+                let meter_extent = hdr.meter_render_extent();
+                device.device.cmd_set_viewport(command_buffer, 0, &[vk::Viewport {
+                    x: 0.0, y: 0.0,
+                    width: meter_extent.width as f32, height: meter_extent.height as f32,
+                    min_depth: 0.0, max_depth: 1.0,
+                }]);
+                device.device.cmd_set_scissor(command_buffer, 0,
+                    &[scaled_render_scissor(output_scissor, self.extent, meter_extent)]);
+                let mut meter_frame = ShaderFrame::from_uniforms(uniforms, self.viewport, body_selector);
+                scale_scene_coordinates(&mut meter_frame, self.extent, meter_extent);
+                meter_frame.camera_position_distance[3] = camera.preexposure;
+                let meter_bytes = std::slice::from_raw_parts(
+                    (&meter_frame as *const ShaderFrame).cast::<u8>(),
+                    size_of::<ShaderFrame>(),
+                );
+                device.device.cmd_push_constants(command_buffer, pipeline.layout, vk::ShaderStageFlags::FRAGMENT, 0, meter_bytes);
+                for meter_pipeline in meter_pipelines {
+                    device.device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, meter_pipeline);
+                    device.device.cmd_draw(command_buffer, 3, 1, 0, 0);
+                }
+            }
+            hdr.record_meter_end(&device.device, command_buffer);
             if sample_gpu {
                 device.device.cmd_write_timestamp(
                     command_buffer,
@@ -7252,23 +7370,24 @@ mod tests {
     }
 
     #[test]
-    fn meter_and_shader_agree_on_the_night_series() {
+    fn meter_draws_read_scene_luminance_without_the_exposure() {
         let shader = include_str!("../shaders/earth_textured.frag");
-        // One number, in both places: the meter undoes the gain the shader applies.
-        let definition = format!("const float NIGHT_SERIES_PREEXPOSURE = {:.1};", post::NIGHT_SERIES_PREEXPOSURE);
-        assert!(shader.contains(&definition), "the shader's night series is not the meter's: {definition}");
+        assert!(shader.contains("layout(constant_id = 0) const int METER_MODE = 0;"));
+        // Draw 1 keeps the night side at its own brightness, draw 2 drops it;
+        // the camera's image keeps the night series' gain.
+        assert!(shader.contains("return METER_MODE == 1 ? 1.0 : 0.0;"));
         assert!(shader.contains("max(1.0, NIGHT_SERIES_PREEXPOSURE / preexposure())"));
         // Flashes are held 1.5 stops back from the camera at EV 19 (flash_gain).
         assert!(shader.contains("min(1.0, 2.8 * NIGHT_SERIES_PREEXPOSURE / preexposure())"));
         assert!(!shader.contains("65536.0 /"), "the night series' exposure must not be written out again");
-        // The flag is the alpha's sign alone: a smooth ramp left the meter a
-        // coverage that was not one across the twilight band.
-        assert!(shader.contains("bool metered_lit = true;"));
-        assert!(shader.contains("metered_lit ? coverage : -coverage"));
-        assert!(!shader.contains("2.0 * metered_lit"));
-        // Aurora and airglow are drawn at a fixed display brightness: a
-        // texel they dominate is night to the meter, or it chases itself.
-        assert!(shader.contains("metered_lit = metered_lit && dot(radiance - night_sky,"));
+        // No exposure in the meter's output, and no lit/night flag anywhere:
+        // a flag that moves with the exposure fed back into it.
+        assert!(shader.contains("out_color = vec4(luminance, luminance, 0.0, coverage);"));
+        assert!(!shader.contains("metered_lit"));
+        // Kept only for the driver's register allocation (64, not 72).
+        assert!(shader.contains("lit_ground ? coverage : -coverage"));
+        let procedural = include_str!("../shaders/earth.frag");
+        assert!(procedural.contains("layout(constant_id = 0) const int METER_MODE = 0;"));
     }
 
     #[test]
