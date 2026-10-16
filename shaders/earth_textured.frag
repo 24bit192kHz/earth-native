@@ -722,9 +722,9 @@ vec3 live_cloud(vec2 map_uv, vec3 n, float slant) {
     // keeps them crisp without the hard cut-out look of a one-pixel step.
     float band = max(0.009, 0.5 * fwidth(morphology));
     float opacity = smoothstep(threshold - band - 0.009, threshold + band + 0.009, morphology);
-    // Thin fringes grey, cores white, reached sooner: decks read as bright
-    // lumpy cloud (footage interior L 0.58) rather than a grey mottle (0.48).
-    float depth = smoothstep(0.0, 0.14, morphology - threshold);
+    // Experiment: preserve a wider range of interior optical depths before
+    // the albedo reaches its white-core plateau; cover and relief unchanged.
+    float depth = smoothstep(0.0, 0.24, morphology - threshold);
     float rise = max(morphology - threshold, 0.0);
     vec3 near = vec3(opacity, mix(0.62, 0.93, depth), rise / (rise + 0.12));
     // From afar the mips average the morphology toward its mean, so the
