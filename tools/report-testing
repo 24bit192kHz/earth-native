@@ -76,8 +76,15 @@ def main():
                 else:
                     im.thumbnail((960, 720), Image.Resampling.LANCZOS)
                 buffer = io.BytesIO()
-                im.save(buffer, 'JPEG', quality=91)
-                images[key] = 'data:image/jpeg;base64,' + base64.b64encode(buffer.getvalue()).decode()
+                # Preserve decoded capture pixels in unscaled evidence crops.
+                # Only resized full-frame previews receive another JPEG encode.
+                lossless = crop or (path.suffix.lower() == '.png' and im.width <= 960 and im.height <= 720)
+                if lossless:
+                    im.save(buffer, 'PNG')
+                else:
+                    im.save(buffer, 'JPEG', quality=91)
+                mime = 'image/png' if lossless else 'image/jpeg'
+                images[key] = 'data:' + mime + ';base64,' + base64.b64encode(buffer.getvalue()).decode()
         return key
 
     runs = {}
@@ -97,7 +104,7 @@ def main():
             sm = [row[4] for row in scene.get('process_gpu_rows', []) if len(row) > 4]
             memory = scene.get('memory_kib', {})
             fields = dict(scene=name, gpu=scene.get('gpu_ms'), earth=scene.get('earth_ms'), post=scene.get('post_ms'),
-                          cpu=scene.get('cpu_one_core_percent'), rss=memory['Rss'] / 1024 if 'Rss' in memory else None,
+                          fps=med(sample.get("measured_fps") for sample in scene.get("samples", [])), cpu=scene.get('cpu_one_core_percent'), rss=memory['Rss'] / 1024 if 'Rss' in memory else None,
                           pss=memory['Pss'] / 1024 if 'Pss' in memory else None, vram=scene.get('vram_mib'), process_gpu=med(sm),
                           process_gpu_valid=sum(v != '-' for v in sm), process_gpu_samples=len(sm),
                           device_gpu=med(d.get('utilization.gpu') for d in device),
@@ -115,17 +122,29 @@ def main():
         sources.append(dict(path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest(), binary_sha256=report.get('binary_sha256')))
 
     reference_pairs = []
+    baseline_angles = read(root / 'references/baseline-view-angles.json', {})
     for frame in refs.get('frames', []):
         scene = frame.get('renderer_scene')
+        angle = baseline_angles.get(str(scene) + '-0', {})
+        metadata = read(root / 'ab/baseline' / f'{scene}-0.json', {})
+        uniforms = metadata.get('frame', {}).get('uniforms', {})
+        fov_x = math.degrees(2 * math.atan(uniforms['tan_half_fov_x'])) if 'tan_half_fov_x' in uniforms else None
+        fov_y = math.degrees(2 * math.atan(uniforms['tan_half_fov_y'])) if 'tan_half_fov_y' in uniforms else None
+        altitude = angle.get('camera_altitude_km', metadata.get('frame', {}).get('camera_altitude_km'))
+        solar = angle.get('solar_altitude_at_camera_subpoint_deg')
+        geometry = ('Our measured camera: altitude ' + num(altitude, 0) + ' km; Sun altitude at camera subpoint ' +
+                    num(solar, 2) + '°; FOV ' + num(fov_x, 1) + '° horizontal × ' + num(fov_y, 1) +
+                    '° vertical. Photographic camera and Sun angles are unknown.')
         reference_pairs.append(dict(feature=frame['feature'], source=frame['title'] + ' · ' + frame['timecode'],
                                     url=frame['source_url'], reference=picture(frame['path']),
                                     renderer=picture(root / 'ab/baseline' / f'{scene}-0.jpg'),
                                     observation=frame.get('comparison_observation', frame.get('physical_observation', '')),
+                                    geometry=geometry,
                                     match=frame.get('match_label', 'Approximate feature comparison; source camera/Sun metadata unavailable.')))
 
     traces = {}
     frame_maps = {}
-    for label in ('dusk-before', 'dusk-opening-only', 'dusk-after', 'dusk-final'):
+    for label in ('dusk-before', 'dusk-opening-only', 'dusk-after', 'dusk-final', 'dusk-shipping'):
         path = root / label / 'report.json'
         report = read(path)
         if not report:
@@ -169,7 +188,8 @@ def main():
     data['images'] = images
     changes_html = ''.join('<tr><td>' + escape(c.get('title', c.get('name', 'Change'))) + '</td><td><b>' +
                            escape(c.get('verdict', 'uncertain')) + '</b></td><td>' +
-                           escape(c.get('decision', c.get('summary', c.get('reason', '')))) + '</td></tr>' for c in changes)
+                           escape(c.get('decision', c.get('summary', c.get('reason', '')))) + '</td></tr>' for c in changes[:3])
+    other_changes_html = ''.join('<tr><td>' + escape(c.get('title', '')) + '</td><td><b>' + escape(c.get('verdict', 'uncertain')) + '</b></td><td>' + escape(c.get('decision', '')) + '</td></tr>' for c in changes[3:])
     audit_html = ''.join('<tr><td>' + escape(a.get('rank')) + ' · ' + escape(a.get('severity')) + '</td><td>' +
                          escape(a.get('difference')) + '</td><td>' + escape(a.get('cause')) + '</td><td>' +
                          escape(a.get('fix')) + '<p>' + escape(a.get('decision')) + '</p></td></tr>' for a in refs.get('audit', []))
@@ -192,7 +212,7 @@ git switch main
 git merge --ff-only testing'''
     content = TEMPLATE.replace('__SUMMARY__', escape(decisions.get('summary', 'Pending final selection: realism, exposure and resolution experiments are being reviewed.')))
     content = content.replace('__STATUS__', 'Final evidence review' if decisions.get('final') else 'Pending — experiments and decisions may be incomplete')
-    content = content.replace('__CHANGES__', changes_html).replace('__AUDIT__', audit_html)
+    content = content.replace('__CHANGES__', changes_html).replace('__AUDIT__', audit_html).replace('__OTHER_CHANGES__', other_changes_html)
     content = content.replace('__LIMITATIONS__', ''.join('<li>' + escape(s) + '</li>' for s in limitations))
     comparisons = ''
     for comparison in decisions.get('comparisons', []):
@@ -200,11 +220,23 @@ git merge --ff-only testing'''
         scene = comparison.get('scene', 'clouds')
         a = runs.get(before, {}).get('scenes', {}).get(scene)
         b = runs.get(after, {}).get('scenes', {}).get(scene)
+        if comparison.get('before_image') and comparison.get('after_image'):
+            a = {'image': picture(comparison['before_image'])}
+            b = {'image': picture(comparison['after_image'])}
+            for original in (comparison['before_image'], comparison['after_image']):
+                source = Path(original)
+                if source.exists():
+                    sources.append(dict(path=str(source), sha256=hashlib.sha256(source.read_bytes()).hexdigest(), scope='Direct comparison image; transformations described in caption'))
         if a and b:
             def static_figure(item, caption):
                 key = item.get('image')
                 return ('<figure><img style="width:100%;height:auto" src="' + images[key] + '" alt="' + escape(caption) + '"><figcaption>' + escape(caption) + '</figcaption></figure>') if key else '<p>Image pending.</p>'
-            comparisons += '<details><summary>' + escape(comparison.get('title', f'{before} → {after}')) + '</summary><p>' + escape(comparison.get('note', 'Same pinned scene and frozen weather.')) + '</p><div class="pair">' + static_figure(a, before + ' · ' + scene) + static_figure(b, after + ' · ' + scene) + '</div><p>GPU ' + num(a['gpu']) + ' → ' + num(b['gpu']) + ' ms; renderer VRAM ' + num(a['vram'], 0) + ' → ' + num(b['vram'], 0) + ' MiB. GPU clocks remain a confound.</p></details>'
+            caption_a = comparison.get('before_caption', str(before) + ' · ' + scene)
+            caption_b = comparison.get('after_caption', str(after) + ' · ' + scene)
+            comparisons += '<details><summary>' + escape(comparison.get('title', f'{before} → {after}')) + '</summary><p>' + escape(comparison.get('note', 'Same pinned scene and frozen weather.')) + '</p><div class="pair">' + static_figure(a, caption_a) + static_figure(b, caption_b) + '</div>'
+            if 'gpu' in a and 'gpu' in b:
+                comparisons += '<p>GPU ' + num(a['gpu']) + ' → ' + num(b['gpu']) + ' ms; renderer VRAM ' + num(a['vram'], 0) + ' → ' + num(b['vram'], 0) + ' MiB. GPU clocks remain a confound.</p>'
+            comparisons += '</details>'
     content = content.replace('__COMPARISONS__', comparisons)
     content = content.replace('__FINDINGS__', ''.join('<li>' + escape(s) + '</li>' for s in decisions.get('findings', [])))
     metric_rows = ''
@@ -226,7 +258,8 @@ git merge --ff-only testing'''
         asset_root.mkdir(exist_ok=True)
         preview = content
         for key, url in images.items():
-            asset = asset_root / (hashlib.sha256(key.encode()).hexdigest()[:20] + '.jpg')
+            extension = '.png' if url.startswith('data:image/png;') else '.jpg'
+            asset = asset_root / (hashlib.sha256(key.encode()).hexdigest()[:20] + extension)
             asset.write_bytes(base64.b64decode(url.split(',', 1)[1]))
             preview = preview.replace(url, str(asset))
         args.preview_out.parent.mkdir(parents=True, exist_ok=True)
@@ -242,11 +275,11 @@ TEMPLATE = r'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="
 <div id="status" class="badge">__STATUS__</div><p><strong>__SUMMARY__</strong></p>
 <p class="muted">Branch <code>testing</code> · baseline <code>ad4fe5e</code> · RTX 3080 Ti · isolated hidden captures. The running wallpaper was not installed over, stopped or deployed by these experiments.</p>
 <div class="scroll"><table><thead><tr><th>Change / experiment</th><th>Verdict</th><th>Decision and practical result</th></tr></thead><tbody>__CHANGES__</tbody></table></div>
-<ul>__FINDINGS__</ul>__COMPARISONS__
+<details><summary>Baseline costs and measured detail limits</summary><ul>__FINDINGS__</ul></details><details><summary>Instrumentation and discarded experiments</summary><div class="scroll"><table><thead><tr><th>Experiment</th><th>Verdict</th><th>Evidence and decision</th></tr></thead><tbody>__OTHER_CHANGES__</tbody></table></div></details>__COMPARISONS__
 __METRICS__
 <h2>Dusk continuity</h2><p id="steps"></p><svg id="chart" viewBox="0 0 720 240" role="img" aria-label="Exposure EV over the same 100-second dusk replay"></svg><small>EV is sampled over IPC and rounded to 0.01 stop; maximum sample step is not a measured per-frame maximum. Chart shows every third recorded sample. The initial bilateral trial is retained in metadata as discarded: it started at the wrong exposure. The replay advances its Sun clock once per second.</small>
 <details><summary>Matched dusk before / after frames</summary><label>Scene second <select id="duskSel"></select></label><div id="duskPair" class="pair"></div><p id="duskCaption" class="muted"></p></details>
-<h2>Resolution and cost</h2><p>Current output: 3440×1440. Higher output trial: 5160×2160 (2.25× as many output pixels). These are measured renderer costs at 15 fps, excluding capture/readback. Native and reduced-resolution images share the pinned scene and frozen weather.</p>
+<h2>Resolution and cost</h2><p>Current output: 3440×1440. Higher output trial: 5160×2160 (2.25× as many output pixels). Fixed POV tests target 15 fps; the live ISS trial targets 20 fps. Timing excludes capture/readback. Native and reduced-resolution images share the pinned scene and frozen weather.</p>
 <label>Before <select id="runA"></select></label><label>After / trial <select id="runB"></select></label><label>Scene <select id="scene"></select></label><label><input id="crop" type="checkbox"> Original output pixel crop</label><div id="resourcePair" class="pair"></div><p id="resourceCaption" class="muted"></p>
 <details><summary>Every measured scene: GPU, CPU, RAM, VRAM, utilization, power and clocks</summary><p>Process GPU % is the median of valid pmon SM samples, with valid/total count. Unique GPU timing tuples counts distinct GPU timestamp results; repeated CLI polls do not become independent GPU samples. Power and device GPU % cover the whole GPU. Clocks are uncontrolled, so timing comparisons can be confounded.</p><div class="scroll"><table id="metrics"></table></div></details>
 <h2>ISS reference comparison</h2><p>Physical cues: cloud structure, shadows, silver glint, layered atmosphere and emission heights. Cosma footage is repaired/remastered DSLR photography. Its grading is not a radiometric target. These are feature pairings with approximate composition; <strong>exact source Sun angle, lens and view could not be matched</strong>.</p>
@@ -264,8 +297,8 @@ let names=Object.keys(D.runs);for(let n of names){option($('runA'),n,n+' · '+D.
 function scenes(){let old=$('scene').value;$('scene').replaceChildren();let a=D.runs[$('runA').value],b=D.runs[$('runB').value];if(!a||!b)return;for(let s of Object.keys(a.scenes).filter(s=>b.scenes[s]))option($('scene'),s,s);if([...$('scene').options].some(o=>o.value===old))$('scene').value=old;resource()}
 function resource(){let a=D.runs[$('runA').value],b=D.runs[$('runB').value],s=$('scene').value;if(!a||!b||!a.scenes[s]||!b.scenes[s])return;let x=a.scenes[s],y=b.scenes[s],c=$('crop').checked;pair('resourcePair',x[c?'crop':'image'],y[c?'crop':'image'],$ ('runA').value+' · '+s,$('runB').value+' · '+s);$('resourcePair').classList.toggle('crop',c);$('resourceCaption').textContent=`GPU ${fmt(x.gpu)} → ${fmt(y.gpu)} ms; renderer VRAM ${fmt(x.vram,0)} → ${fmt(y.vram,0)} MiB; CPU ${fmt(x.cpu)} → ${fmt(y.cpu)}% of one core. Clocks ${fmt(x.clock,0)} → ${fmt(y.clock,0)} MHz; measured timing is not an isolated speedup. ${c?'Crops preserve original output pixels; horizontal scrolling reveals all 512 pixels.':'Full frames are resized for display.'}`}
 $('runA').onchange=$('runB').onchange=scenes;$('scene').onchange=$('crop').onchange=resource;scenes();
-let table=$('metrics'),head=document.createElement('tr');for(let h of ['Run / scene','GPU / Earth / post ms','CPU %','RSS / PSS MiB','VRAM MiB','Process GPU % valid/total','Device GPU %','Device W','Graphics MHz min–max','Memory MHz min–max','Unique GPU timing tuples / polls']){let th=document.createElement('th');th.textContent=h;head.append(th)}table.append(head);for(let [n,r]of Object.entries(D.runs))for(let [s,v]of Object.entries(r.scenes)){let tr=document.createElement('tr');for(let t of [n+' / '+s,`${fmt(v.gpu)} / ${fmt(v.earth)} / ${fmt(v.post)}`,fmt(v.cpu),`${fmt(v.rss,1)} / ${fmt(v.pss,1)}`,fmt(v.vram,0),`${fmt(v.process_gpu,1)} (${v.process_gpu_valid}/${v.process_gpu_samples})`,fmt(v.device_gpu,1),fmt(v.watts,1),`${fmt(v.clock,0)} (${fmt(v.clock_min,0)}–${fmt(v.clock_max,0)})`,`${fmt(v.mem_clock_min,0)}–${fmt(v.mem_clock_max,0)}`,`${v.unique_gpu_timestamp_tuples} / ${v.sample_count}`]){let td=document.createElement('td');td.textContent=t;tr.append(td)}table.append(tr)}
-D.refs.forEach((r,i)=>option($('refSel'),i,r.feature));function reference(){let r=D.refs[$('refSel').value];if(!r)return;pair('referencePair',r.renderer,r.reference,'earth-native baseline',r.source);$('refCaption').replaceChildren(document.createTextNode(r.observation+' '));let a=document.createElement('a');a.href=r.url;a.textContent='Source film and timecode';$('refCaption').append(a)}$('refSel').onchange=reference;reference();
+let table=$('metrics'),head=document.createElement('tr');for(let h of ['Run / scene','GPU / Earth / post ms','Measured fps','CPU %','RSS / PSS MiB','VRAM MiB','Process GPU % valid/total','Device GPU %','Device W','Graphics MHz min–max','Memory MHz min–max','Unique GPU timing tuples / polls']){let th=document.createElement('th');th.textContent=h;head.append(th)}table.append(head);for(let [n,r]of Object.entries(D.runs))for(let [s,v]of Object.entries(r.scenes)){let tr=document.createElement('tr');for(let t of [n+' / '+s,`${fmt(v.gpu)} / ${fmt(v.earth)} / ${fmt(v.post)}`,fmt(v.fps,0),fmt(v.cpu),`${fmt(v.rss,1)} / ${fmt(v.pss,1)}`,fmt(v.vram,0),`${fmt(v.process_gpu,1)} (${v.process_gpu_valid}/${v.process_gpu_samples})`,fmt(v.device_gpu,1),fmt(v.watts,1),`${fmt(v.clock,0)} (${fmt(v.clock_min,0)}–${fmt(v.clock_max,0)})`,`${fmt(v.mem_clock_min,0)}–${fmt(v.mem_clock_max,0)}`,`${v.unique_gpu_timestamp_tuples} / ${v.sample_count}`]){let td=document.createElement('td');td.textContent=t;tr.append(td)}table.append(tr)}
+D.refs.forEach((r,i)=>option($('refSel'),i,r.feature));function reference(){let r=D.refs[$('refSel').value];if(!r)return;pair('referencePair',r.renderer,r.reference,'earth-native baseline',r.source);$('refCaption').replaceChildren(document.createTextNode(r.observation+' '+r.geometry+' '));let a=document.createElement('a');a.href=r.url;a.textContent='Source film and timecode';$('refCaption').append(a)}$('refSel').onchange=reference;reference();
 let traceNames=[...new Set(['dusk-before','dusk-opening-only',D.selected_trace])].filter(n=>D.traces[n]),colors=['#b75335','#957333','#218879'];$('steps').textContent=traceNames.map(n=>`${n}: maximum sampled EV step ${fmt(D.traces[n].step)} stops${D.traces[n].complete?'':' (pending)'}`).join(' · ');let all=traceNames.flatMap(n=>D.traces[n].points),ys=all.map(p=>p[1]),lo=ys.length?Math.floor(Math.min(...ys)):0,hi=ys.length?Math.ceil(Math.max(...ys)):1;if(hi===lo)hi++;let sv=$('chart'),NS='http://www.w3.org/2000/svg';function el(tag,attrs,text){let e=document.createElementNS(NS,tag);for(let[k,v]of Object.entries(attrs))e.setAttribute(k,v);if(text)e.textContent=text;sv.append(e)}for(let k=0;k<=4;k++){let v=lo+(hi-lo)*k/4,y=205-k*165/4;el('line',{x1:45,x2:705,y1:y,y2:y,stroke:'currentColor',opacity:.12});el('text',{x:3,y:y+4,fill:'currentColor','font-size':11},v.toFixed(1)+' EV')}traceNames.forEach((n,i)=>{let p=D.traces[n].points;el('polyline',{points:p.map(p=>`${45+Math.min(100,p[0])*6.6},${205-(p[1]-lo)/(hi-lo)*165}`).join(' '),fill:'none',stroke:colors[i], 'stroke-width':1.6});el('text',{x:45+i*220,y:20,fill:colors[i],'font-size':12},n)});el('text',{x:45,y:232,fill:'currentColor','font-size':11},'0 seconds');el('text',{x:630,y:232,fill:'currentColor','font-size':11},'100 seconds');
 D.dusk.forEach((v,i)=>option($('duskSel'),i,String(v.unix)));function dusk(){let d=D.dusk[$('duskSel').value];if(!d)return;pair('duskPair',d.before,d.after,'Before · '+d.unix,d.after_label+' · '+d.unix);$('duskCaption').textContent=d.geometry_exact?'Metadata match: same scene Unix second, camera position, forward direction, Sun direction and FOV.':'Scene second matches; additional geometry metadata differs — not an exact matched pair.'}$('duskSel').onchange=dusk;dusk();
 $('unrealText').textContent=D.unreal.comparison||'Project inspected; no rendered project A/B or resource measurement.';pair('unrealPair',D.unreal_images[0],D.unreal_images[1],'Promotional demo · 10 seconds','Promotional demo · 25 seconds');$('unrealConfig').textContent=JSON.stringify(D.unreal.config_findings||{},null,2);$('sourceHashes').textContent=JSON.stringify(D.sources,null,2);$('rawSummary').textContent=JSON.stringify({decisions:D.decisions,trace_metadata:Object.fromEntries(Object.entries(D.traces).map(([k,v])=>[k,{...v,points:undefined}])),runs:Object.fromEntries(Object.entries(D.runs).map(([k,v])=>[k,{size:v.size,complete:v.complete,environment:v.environment,statistics:v.statistics,limitations:v.limitations}]))},null,2);

@@ -161,6 +161,12 @@ the planets, Esc to hand the desktop back.
 | `EARTH_NATIVE_BODY` | body at startup |
 | `EARTH_NATIVE_FOCUS_OUTPUT` | monitor the globe is centred on (default: the largest) |
 | `EARTH_NATIVE_DATA_DIR` | texture pack location |
+| `EARTH_NATIVE_RENDER_SCALE` | internal scene scale, `0.5`–`1` (default `1`); output stays native. `0.875` is an optional lower-cost profile with some softness. |
+
+The [testing review](docs/TESTING-REPORT.html) compares 5160×2160 output,
+internal-resolution tradeoffs and the dusk exposure fix with matched captures.
+Use `tools/render-isolated` to try a build on a private hidden display without
+stopping the running wallpaper. Existing displays keep their physical resolution.
 
 ## How it works
 
