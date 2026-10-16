@@ -3729,8 +3729,21 @@ fn create_graphics_pipeline_with_flags(
     blend: Blend,
     flags: vk::PipelineCreateFlags,
 ) -> RendererResult<vk::Pipeline> {
+    create_graphics_pipeline_specialized(device, vertex_module, fragment_module, layout, color_format, blend, flags, None)
+}
+
+fn create_graphics_pipeline_specialized(
+    device: &Device,
+    vertex_module: vk::ShaderModule,
+    fragment_module: vk::ShaderModule,
+    layout: vk::PipelineLayout,
+    color_format: vk::Format,
+    blend: Blend,
+    flags: vk::PipelineCreateFlags,
+    specialization: Option<&vk::SpecializationInfo<'_>>,
+) -> RendererResult<vk::Pipeline> {
     let entry_name = CString::new("main")?;
-    let stages = [
+    let mut stages = [
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
             .module(vertex_module)
@@ -3740,6 +3753,9 @@ fn create_graphics_pipeline_with_flags(
             .module(fragment_module)
             .name(&entry_name),
     ];
+    if let Some(specialization) = specialization {
+        stages[1] = stages[1].specialization_info(specialization);
+    }
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
     let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
         .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
