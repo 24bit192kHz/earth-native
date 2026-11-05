@@ -97,11 +97,14 @@ Sources are cached in `<data dir>/sources` and re-verified by SHA-256.
 ## Live weather, clouds, aerosol, sea ice and aurora
 
 `pipeline/data_pipeline.py watch` (the `earth-native-weather` service)
-refreshes every 30 minutes:
+refreshes at least every 30 minutes by the wall clock (so at once after a
+suspend, which the monotonic clock does not count), and as soon as GMGSI has
+posted an hour newer than the clouds on screen (checked every 5 minutes):
 
 - **NOAA GFS 0.25° analysis** (only the needed GRIB2 messages are fetched by
   byte range): cloud fraction × cloud water, CAPE and precipitation (where
-  lightning flashes), and low cloud.
+  lightning flashes), low cloud, and skin temperature (the sea surface,
+  which bounds the clear-sky infrared reference over open water).
 - **NOAA GMGSI** hourly geostationary mosaics (visible and 10.7 µm infrared)
   for observed cloud cover, against clear-sky composites kept in
   `weather/clearsky.npz`. The visible image is stitched from five satellites
@@ -112,7 +115,13 @@ refreshes every 30 minutes:
   counts of 255 (infrared) or 0 (visible) rather than the declared fill
   value; both are treated as missing, and the gap is filled from the GFS
   cloud field, feathered into the observation over ~2.5° so it leaves no
-  seam.
+  seam. An infrared satellite sector more than 25 % flagged in the file's
+  `dqf` within 60° of the equator is dropped whole (2026-11-03 16 UTC held
+  Himawari as 0 counts, which set the night composite over East Asia to
+  "330 K clear ground" for two days); a night composite warmer than 310 K
+  is forgotten. Clear open water is a modelled reference (sky path radiance
+  by view and solar angle plus each satellite's sunglint), not the
+  composite, which drifts into a deck that sits for two days.
 - **NOAA GEFS-Aerosols analysis** (GOCART, 0.25°): aerosol optical depth at
   440, 550 and 645 nm.
 - **EUMETSAT OSI SAF** daily sea-ice concentration (OSI-401, 10 km polar
@@ -122,7 +131,9 @@ refreshes every 30 minutes:
 It writes two checksummed textures and tells the renderer to reload them:
 `fields.bgra` (1440×720: R cloud, G CAPE, B precipitation, A aurora) and
 `clouds.bgra` (4096×2048: R cloud cover, G sea-ice concentration,
-B (Ångström exponent + 0.5)/3, A √(τ₅₅₀/4)). Each source is optional: without
+B (Ångström exponent + 0.5)/3, A √(τ₅₅₀/4)), with `clouds-props.bgra` beside
+it (2048×1024: R cloud-top height / 16 km, G optical thickness, B ice share).
+Each source is optional: without
 it the renderer falls back to the NASA cloud map, the climatological haze or
 open oceans, and aurora and lightning stay off.
 

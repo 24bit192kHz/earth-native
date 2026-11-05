@@ -139,6 +139,15 @@ def freeze_weather(out):
             target = Path(str(destination) + ".json")
             shutil.copy2(sidecar, target)
             record["sidecar_sha256"] = sha256(target)
+        if key == "clouds_texture":
+            # The renderer reads the clouds' properties beside them, as
+            # <clouds stem>-props.bgra.
+            props = source.with_name(f"{source.stem}-props.bgra")
+            if props.is_file() and Path(str(props) + ".json").is_file():
+                props_copy = destination.with_name(f"{destination.stem}-props.bgra")
+                shutil.copy2(props, props_copy)
+                shutil.copy2(Path(str(props) + ".json"), Path(str(props_copy) + ".json"))
+                record["props_sha256"] = sha256(props_copy)
         manifest[key] = str(destination)
         info["files"].append(record)
     # Validity times are original observation times. Freshness uses wall time

@@ -22,7 +22,8 @@ layout(set = 0, binding = 2) uniform sampler2D day_color_west;
 layout(set = 0, binding = 3) uniform sampler2D night_emission;
 layout(set = 0, binding = 4) uniform sampler2D clouds_a;
 layout(set = 0, binding = 5) uniform sampler2D clouds_ba;
-layout(set = 0, binding = 6) uniform sampler2D desert_cloud_mask;
+// What the observed clouds are (pipeline cloud_properties), with them.
+layout(set = 0, binding = 6) uniform sampler2D cloud_props_map;
 layout(set = 0, binding = 7) uniform sampler2D terrain_height;
 layout(set = 0, binding = 8) uniform sampler2D surface_normal_east;
 layout(set = 0, binding = 9) uniform sampler2D surface_normal_west;
@@ -261,6 +262,11 @@ bool live_aerosol() {
 // Live EUMETSAT OSI SAF sea-ice concentration in G of binding 12.
 bool live_sea_ice() {
     return (uint(frame.material_state.x) & 16u) != 0u;
+}
+
+// Observed cloud properties at binding 6 (top height, thickness, ice).
+bool live_cloud_props() {
+    return (uint(frame.material_state.x) & 64u) != 0u;
 }
 
 // Texture review (EARTH_NATIVE_NO_CLOUDS): no cloud layer, no cloud shadows.
@@ -620,51 +626,105 @@ bool live_clouds() {
     return (uint(frame.material_state.x) & 4u) != 0u;
 }
 
-// Sub-grid structure the 10 km observation cannot carry: the tileable
-// 1/f^2 fractal at two scales (tiles of ~220 km and ~28 km, texels of
-// ~0.9 km and ~110 m), projected triplanar from the sphere normal so it is
-// isotropic on the ground with no lat/lon shear (which smeared it into
-// streaks away from the prime meridian). The variance-preserving blend
-// keeps its contrast where two projections overlap.
-float cloud_noise(vec3 n, float tile_km, vec2 offset, float bias) {
+// Sub-grid structure the ~8 km observation cannot carry, projected
+// triplanar from the sphere normal so it is isotropic on the ground with no
+// lat/lon shear (which smeared it into streaks away from the prime
+// meridian). The variance-preserving blend keeps its contrast where two
+// projections overlap.
+// Cloud noise (G, B, A of tiling_noise; pipeline cloud_noise_texture): G
+// convective cells, B a 1/f^2 fractal, A fibres stretched 6:1. Each is
+// normal with mean 0.5 and sd 0.15 in the texture and independent of the
+// others, so a variance-preserving blend of them stays normal and the
+// observed cover can be cut at a normal quantile.
+vec4 cloud_noise4(vec3 n, float tile_km, vec2 offset, float bias) {
     vec3 p = n * (R_GROUND / tile_km);
     vec3 w = pow(abs(n), vec3(8.0));
     w /= w.x + w.y + w.z;
-    float mean = textureLod(tiling_noise, vec2(0.5), 16.0).r;
-    vec3 s = vec3(texture(tiling_noise, p.yz + offset, bias).r,
-                  texture(tiling_noise, p.zx + offset, bias).r,
-                  texture(tiling_noise, p.xy + offset, bias).r);
-    return mean + (dot(w, s) - mean) * inversesqrt(dot(w, w));
+    vec4 s = w.x * texture(tiling_noise, p.yz + offset, bias)
+           + w.y * texture(tiling_noise, p.zx + offset, bias)
+           + w.z * texture(tiling_noise, p.xy + offset, bias);
+    return 0.5 + (s - 0.5) * inversesqrt(dot(w, w));
 }
 
-// The fine octave is read two mips down: cloud elements are rounded at
-// the ~0.5 km scale, and the fractal's last octaves only frayed their edges
-// into specks. Broken cloud is many small cells: trade cumulus in ISS
-// footage is ~27 clouds per 10^4 pixels at ~1 km per pixel (median 2 km,
-// the largest 8 % of the cloud area), where the coarse tile carried the
-// field and cut it into a few large blobs (5.6-7 per 10^4 pixels, the
-// largest 67-90 %). With little cover (`fine` 1) the fine tile carries it;
-// the weights keep the field's mean and variance, so the cover quantiles
-// stay valid.
-float cloud_detail(vec3 n, float fine) {
-    float coarse_weight = mix(0.68, 0.32, fine);
-    float fine_weight = 1.0 - coarse_weight;
-    float mean = textureLod(tiling_noise, vec2(0.5), 16.0).r;
-    float coarse = cloud_noise(n, 222.0, vec2(0.0), 0.0) - mean;
-    float detail = cloud_noise(n, 28.0, vec2(0.37, 0.71), 2.0) - mean;
-    return mean + (coarse_weight * coarse + fine_weight * detail)
-        * sqrt(0.5648 / (coarse_weight * coarse_weight + fine_weight * fine_weight));
+// How much of a channel's spread survives the mip a pixel reads (measured
+// on the texture: the cells keep theirs until texels approach their size;
+// the fractal, with nothing under 16 texels, a little longer). `lod` is
+// log2(pixel / texel).
+float cell_spread(float lod) {
+    float x = max(lod, 0.0) / 5.3;
+    return 1.0 / (1.0 + x * x * x * x);
+}
+float fractal_spread(float lod) {
+    return 1.0 / (1.0 + pow(max(lod, 0.0) / 7.5, 3.2));
 }
 
-// Real cloud morphology at 1 km (cloud streets, open and closed cells,
-// fronts) from the NASA Blue Marble cloud composite, mixed into the detail
-// so observed cover is sculpted like clouds rather than noise. Where that
-// historical map was clear the fractal alone decides.
-// Broken cloud (`fine` 1) leans on the fine fractal: the composite's large
-// static decks clumped it into a few big blobs.
-float cloud_morphology(vec2 map_uv, vec3 n, float fine) {
-    float composite = sample_nasa_clouds(map_uv).r;
-    return mix(cloud_detail(n, fine), composite, 0.45 * (1.0 - 0.6 * fine));
+// Standard normal quantile (Abramowitz & Stegun 26.2.23, |error| < 5e-4).
+float normal_quantile(float p) {
+    float q = clamp(p, 1.0e-3, 1.0 - 1.0e-3);
+    float t = sqrt(-2.0 * log(min(q, 1.0 - q)));
+    float x = t - (2.515517 + t * (0.802853 + t * 0.010328))
+        / (1.0 + t * (1.432788 + t * (0.189269 + t * 0.001308)));
+    return q < 0.5 ? -x : x;
+}
+
+// Where inside the observed ~8 km cover the cloud is. The morphology's
+// own structure is mostly below ~25 km, a few data pixels: structure at the
+// data's scales is the data's (a 222 km fractal tile, and the static 2002
+// NASA cloud map mixed in, regrouped observed fields into large blobs and
+// painted the same cloud streets over every day's weather). Broken cloud
+// (`broken` 1) is convective cells, ~1.6 km apart and up to ~2 km across,
+// grouped by the fractal into clusters with clear lanes, as trade cumulus is
+// seen from orbit; a deck (0) is the fractal's holes and rifts with the
+// cells as its lumpy texture. A fine fractal octave, its tile turned and
+// offset against the coarse one so their repeats never line up, frays every
+// edge. Returns the field (mean 0.5), its sd at this pixel's mip, and the
+// field without the fine octave (the cloud tops' relief: shaded from the
+// fine octave, a pixel-scale grain made every top look like sand).
+const float CLOUD_TILE_KM = 104.0;
+const float CLOUD_FINE_TILE_KM = 26.0;
+// Cirrus fibres are the coarse tile's alpha (stretched 6:1). Laid east-west
+// on the map, along the mostly zonal upper winds, they took a fetch with its
+// own gradients and 8 more registers (64 -> 72, the whole Earth pass's
+// occupancy); in the projections they run along the projection axes.
+vec3 cloud_field(vec3 n, float broken, float ice, float footprint_km) {
+    vec4 coarse = cloud_noise4(n, CLOUD_TILE_KM, vec2(0.0), 0.0);
+    // Until the weather job has written the 1024 texel noise (a renderer
+    // started on an older install's 256 texel gray texture), stand the old
+    // fractal in for every channel, rescaled to mean 0.5 and sd 0.15: the
+    // cut keeps the observed cover, without cells or fibres.
+    bool legacy = textureSize(tiling_noise, 0).x < 1024;
+    if (legacy) {
+        coarse = vec4(coarse.r, vec2(0.5 + 1.19 * (coarse.r - 0.247)), 0.5);
+        ice = 0.0;
+    }
+    // Turned 0.61 rad about the diagonal: the projections no longer share
+    // the coarse tile's axes.
+    const mat3 turn = mat3(0.8798, 0.3909, -0.2706, -0.2706, 0.8798, 0.3909, 0.3909, -0.2706, 0.8798);
+    // Read 3.5 mips down (texels ~280 m, the lobes of a cumulus top):
+    // finer, the octave frayed edges into specks a pixel wide at nadir,
+    // salt rather than cloud.
+    vec4 fine = cloud_noise4(turn * n, CLOUD_FINE_TILE_KM, vec2(0.37, 0.71), 3.5);
+    if (legacy) fine.b = 0.5 + 1.19 * (fine.r - 0.247);
+    float fibre = legacy ? 0.5 : coarse.a;
+    // Weights: cells, fractal, fine fractal, fibres. Water cloud is cells
+    // (broken) or the fractal's rifts (deck); ice cloud is fibres.
+    vec4 w = mix(mix(vec4(0.45, 0.84, 0.30, 0.0), vec4(0.88, 0.45, 0.20, 0.0), broken),
+                 vec4(0.0, 0.45, 0.25, 0.86), ice);
+    w *= inversesqrt(dot(w, w));
+    float coarse_lod = log2(footprint_km / (CLOUD_TILE_KM / 1024.0));
+    float fine_lod = max(log2(footprint_km / (CLOUD_FINE_TILE_KM / 1024.0)), 3.5);
+    float smooth_field = 0.5 + w.x * (coarse.g - 0.5) + w.y * (coarse.b - 0.5) + w.w * (fibre - 0.5);
+    float spread = 0.15 * length(w * vec4(cell_spread(coarse_lod), fractal_spread(coarse_lod),
+                                          fractal_spread(fine_lod), fractal_spread(coarse_lod)));
+    return vec3(smooth_field + w.z * (fine.b - 0.5), spread, smooth_field);
+}
+
+// x top height (km), y optical thickness (0 a veil, 1 opaque), z ice share;
+// without observed properties, one opaque mid-level water layer.
+vec3 cloud_props(vec2 map_uv) {
+    if (!live_cloud_props()) return vec3(5.5, 1.0, 0.0);
+    vec3 props = textureLod(cloud_props_map, map_uv, 0.0).rgb;
+    return vec3(16.0 * props.x, props.y, props.z);
 }
 
 // Cubic B-spline upsampling of the ~10 km cover in four bilinear taps.
@@ -691,17 +751,6 @@ float live_cloud_cover(vec2 map_uv, vec2 dx, vec2 dy) {
                  + g1.x * textureGrad(cloud_terrain_height, vec2(uv1.x, uv1.y), dx, dy).r);
 }
 
-// Quantile of the morphology field (0.55 fractal + 0.45 NASA composite)
-// relative to its mean, measured over the textures (cos-latitude weighted,
-// sd 0.117, skewed bright): q = 0, 0.1, 0.5, 0.9, 1 (the ends just past
-// the 1st/99th percentiles).
-float morphology_quantile_offset(float q) {
-    if (q < 0.1) return mix(-0.22, -0.135, q / 0.1);
-    if (q < 0.5) return mix(-0.135, -0.023, (q - 0.1) / 0.4);
-    if (q < 0.9) return mix(-0.023, 0.172, (q - 0.5) / 0.4);
-    return mix(0.172, 0.33, (q - 0.9) / 0.1);
-}
-
 // The observed cover (a real ~10 km cloud image) is the cloud fraction; the
 // morphology decides where inside that area the cloud is. The field is cut
 // at its (1 - cover) quantile, so the cloudy area keeps the observed
@@ -724,47 +773,55 @@ float morphology_quantile_offset(float q) {
 // horizon, as in every oblique photograph from orbit. Zero for the Sun's
 // path (shadows are cast by the cover itself).
 const float CLOUD_ASPECT = 0.25;
-vec3 live_cloud(vec2 map_uv, vec3 n, float slant) {
+vec3 live_cloud(vec2 map_uv, vec3 n, float slant, vec3 props) {
     vec2 dx = dFdx(map_uv);
     vec2 dy = dFdy(map_uv);
     dx.x -= round(dx.x);
     dy.x -= round(dy.x);
     float cover = clamp(live_cloud_cover(map_uv, dx, dy), 0.0, 1.0);
     cover = 1.0 - pow(1.0 - cover, 1.0 + CLOUD_ASPECT * slant);
-    float morphology = cloud_morphology(map_uv, n, 1.0 - smoothstep(0.15, 0.6, cover));
-    float mean = 0.55 * textureLod(tiling_noise, vec2(0.5), 16.0).r + 0.45 * 0.244;
-    float threshold = mean + morphology_quantile_offset(1.0 - cover);
+    float km_x = length(vec2(dx.x * 40075.0 * sqrt(max(1.0 - n.z * n.z, 0.0)), dx.y * 20037.5));
+    float km_y = length(vec2(dy.x * 40075.0 * sqrt(max(1.0 - n.z * n.z, 0.0)), dy.y * 20037.5));
+    // The sampler's 8x anisotropy reads the minor axis unless the pixel is
+    // more than 8 times longer than wide.
+    float footprint = max(min(km_x, km_y), max(km_x, km_y) * 0.125);
+    vec3 field = cloud_field(n, 1.0 - smoothstep(0.15, 0.6, cover), props.z, footprint);
+    // Cut at the (1 - cover) quantile of the field as this pixel reads it:
+    // the share of cloudy area stays the observed one near and far (a fixed
+    // cut drifted toward 50 % as the mips flattened the field).
+    float threshold = 0.5 + field.y * normal_quantile(1.0 - cover);
     // A pixel or two wide: the minimum of +-0.027 in field units spread
     // edges over several pixels where the field is flat (as soft as 0.04
     // of the contrast per pixel against the footage's 0.21-0.29); +-0.018
     // keeps them crisp without the hard cut-out look of a one-pixel step.
-    float band = max(0.009, 0.5 * fwidth(morphology));
-    float opacity = smoothstep(threshold - band - 0.009, threshold + band + 0.009, morphology);
+    // Ice cloud frays out over a few hundred metres.
+    float band = max(0.009 + 0.04 * props.z, 0.5 * fwidth(field.x));
+    float opacity = smoothstep(threshold - band - 0.009, threshold + band + 0.009, field.x);
     // Thin fringes grey, cores white, reached sooner: decks read as bright
     // lumpy cloud (footage interior L 0.58) rather than a grey mottle (0.48).
-    float depth = smoothstep(0.0, 0.14, morphology - threshold);
-    float rise = max(morphology - threshold, 0.0);
-    vec3 near = vec3(opacity, mix(0.62, 0.93, depth), rise / (rise + 0.12));
-    // From afar the mips average the morphology toward its mean, so the
-    // quantile cut above collapses into an on/off switch at 50 % cover:
-    // flat white cut-outs tracing the 10 km grid on the globe. Once a pixel
-    // spans several km, show the observed cover as the fraction it is, with
-    // the (low-passed) morphology left as texture, and thin cover greyer.
-    float km_x = length(vec2(dx.x * 40075.0 * sqrt(max(1.0 - n.z * n.z, 0.0)), dx.y * 20037.5));
-    float km_y = length(vec2(dy.x * 40075.0 * sqrt(max(1.0 - n.z * n.z, 0.0)), dy.y * 20037.5));
-    float far = smoothstep(1.5, 8.0, max(km_x, km_y));
-    float wide_opacity = clamp(cover + (morphology - mean) * 1.2 * (1.0 - abs(2.0 * cover - 1.0)), 0.0, 1.0);
+    // Depth is counted in the field's own spread at this pixel.
+    float rise = max(field.x - threshold, 0.0) / max(field.y, 0.02);
+    // Relief keeps rising through a deck's interior (a saturating height
+    // left overcast flat), so its lumps still shade.
+    float relief = max(field.z - threshold, 0.0) / max(field.y, 0.02);
+    vec3 near = vec3(opacity, mix(0.62, 0.93, smoothstep(0.0, 1.1, rise)), relief / (relief + 2.5));
+    // Once a pixel spans several km the cut is a step of a nearly flat
+    // field: show the observed cover as the fraction it is, with the
+    // (low-passed) field left as texture, and thin cover greyer.
+    float far = smoothstep(2.0, 10.0, max(km_x, km_y));
+    float wide_opacity = clamp(cover + (field.x - 0.5) * 1.2 * (1.0 - abs(2.0 * cover - 1.0)), 0.0, 1.0);
     vec3 wide = vec3(wide_opacity, mix(0.55, 0.9, smoothstep(0.3, 0.95, cover)), wide_opacity);
-    return mix(near, wide, far);
+    vec3 cloud = mix(near, wide, far);
+    // A thin veil (thin cirrus, haze-thin stratus) lets most of what is
+    // below through and reflects less: drawn opaque white, a cirrus shield
+    // read as a flat snowfield over the sea.
+    float veil = smoothstep(0.0, 0.55, props.y);
+    return vec3(cloud.x * mix(0.3, 1.0, veil), cloud.y * mix(0.65, 1.0, props.y), cloud.z);
 }
 
-float live_cloud_opacity(vec2 map_uv, vec3 n) {
-    return live_cloud(map_uv, n, 0.0).x;
-}
-
-float sample_cloud_density(vec2 mesh_uv0, vec3 cloud_normal) {
+float sample_cloud_density(vec2 mesh_uv0, vec3 cloud_normal, vec3 props) {
     if (clouds_off()) return 0.0;
-    return live_clouds() ? live_cloud_opacity(mesh_uv0, cloud_normal) : nasa_cloud_opacity(mesh_uv0);
+    return live_clouds() ? live_cloud(mesh_uv0, cloud_normal, 0.0, props).x : nasa_cloud_opacity(mesh_uv0);
 }
 
 
@@ -1392,10 +1449,20 @@ void main() {
         // shell and attenuate direct sun by the density found there.
         float cloud_shadow = 0.0;
         if (mu_sun > -0.02) {
-            float sun_leg = sphere_intersection(point + normal * 0.0005, sun, cloud_radius);
+            vec3 lifted = point + normal * 0.0005;
+            float sun_leg = sphere_intersection(lifted, sun, cloud_radius);
             if (sun_leg > 0.0) {
-                vec3 shadow_normal = normalize(point + normal * 0.0005 + sun * sun_leg);
-                cloud_shadow = clamp(sample_cloud_density(sphere_uv(shadow_normal), shadow_normal), 0.0, 1.0);
+                vec3 shadow_normal = normalize(lifted + sun * sun_leg);
+                vec3 shadow_props = cloud_props(sphere_uv(shadow_normal));
+                // The shadow falls from the cloud's own height: a fair-
+                // weather cumulus at 1.5 km casts it ~3 km out at 30
+                // degrees, not the 9.5 km of the mean 5.5 km shell, which
+                // set every small cloud's shadow apart from it.
+                if (live_cloud_props()) {
+                    float leg = sphere_intersection(lifted, sun, surface_radius * (1.0 + shadow_props.x / R_GROUND));
+                    if (leg > 0.0) shadow_normal = normalize(lifted + sun * leg);
+                }
+                cloud_shadow = clamp(sample_cloud_density(sphere_uv(shadow_normal), shadow_normal, shadow_props), 0.0, 1.0);
             }
         }
         // Thick cloud blocks ~90 % of the direct beam; thin cloud forward-
@@ -1506,17 +1573,28 @@ void main() {
         if (through_cloud) {
             vec3 cloud_normal = normalize(camera + ray * (t_cloud / KM_PER_UNIT));
             vec2 cloud_uv = sphere_uv(cloud_normal);
+            vec3 props = cloud_props(cloud_uv);
+            // Clouds sit at their observed top height: met at the mean 5.5 km
+            // shell, the ray is carried on to its own layer (one parallax
+            // step; heights vary over ~20 km, so one is enough).
+            if (live_cloud_props()) {
+                float t_layer = sphere_intersection(camera, ray, surface_radius * (1.0 + props.x / R_GROUND)) * KM_PER_UNIT;
+                if (t_layer > 0.0 && t_layer < t_ground) {
+                    cloud_normal = normalize(camera + ray * (t_layer / KM_PER_UNIT));
+                    cloud_uv = sphere_uv(cloud_normal);
+                }
+            }
             float view_mu = max(dot(cloud_normal, -ray), 0.05);
             float slant = min(sqrt(1.0 - view_mu * view_mu) / view_mu, 12.0);
             vec3 cloud_sample;
             if (live_clouds()) {
-                cloud_sample = live_cloud(cloud_uv, cloud_normal, slant);
+                cloud_sample = live_cloud(cloud_uv, cloud_normal, slant, props);
             } else {
                 float nasa = 1.0 - pow(1.0 - nasa_cloud_opacity(cloud_uv), 1.0 + CLOUD_ASPECT * slant);
                 cloud_sample = vec3(nasa, nasa_cloud_albedo(cloud_uv), nasa);
             }
             float cloud_opacity = cloud_sample.x;
-            float r_cloud = R_GROUND + 5.5;
+            float r_cloud = R_GROUND + props.x;
             // Cloud tops are lumpy: shade them as a height field whose
             // relief follows the cloud's depth (~1.5 km from edge to core).
             // Its slope comes from screen-space derivatives (no fetches),
@@ -1548,7 +1626,7 @@ void main() {
             // term keeps sunset tops lit, as ISS photos show.
             float cloud_lambert = 0.12 * smoothstep(-0.02, 0.05, cloud_mu) + 0.88 * max(cloud_mu, 0.0);
             vec3 cloud_sun = light_transmittance(r_cloud, cloud_mu, SUN_ANGULAR_RADIUS) * sun_irradiance
-                * solar_visibility(cloud_normal * cloud_radius);
+                * solar_visibility(cloud_normal * (surface_radius * r_cloud / R_GROUND));
             vec3 cloud_sky = sky_irradiance_at(r_cloud, cloud_mu) * sun_irradiance;
             vec3 cloud_moon = light_transmittance(r_cloud, cloud_moon_mu, MOON_ANGULAR_RADIUS) * moon_irradiance;
             float cloud_night = 1.0 - smoothstep(-0.12, 0.0, cloud_mu);

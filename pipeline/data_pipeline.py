@@ -29,17 +29,80 @@ from urllib.request import Request, urlopen
 import warnings
 
 
+# `watch` paces itself by the wall clock. time.sleep counts CLOCK_MONOTONIC,
+# which stops while the machine is suspended: after a six-hour suspend the
+# loop slept on for up to 30 more minutes with clouds ten hours old, which
+# the renderer replaces with the static NASA map once they pass six hours
+# (2026-11-05: resumed 00:08, refreshed 00:35). A full update runs at least
+# every WATCH_INTERVAL, and sooner once GMGSI has posted an hour newer than
+# the clouds on screen (posted ~35-40 min after the hour), so they are an
+# hour old instead of up to two and a half.
+WATCH_INTERVAL = 1800
+WATCH_POLL = 300
+WATCH_SLICE = 30
+WATCH_MIN_SPACING = 600
+
+
+def watch_due(now, last_run, newest_hour, observed_hour):
+    """Whether `watch` should run an update at wall time `now` (seconds):
+    never yet, the clock moved back, the interval elapsed (also after a
+    suspend, when the wall clock jumps), or GMGSI has an hour newer than the
+    one the clouds were observed in (not more often than WATCH_MIN_SPACING)."""
+    if last_run is None or now < last_run or now - last_run >= WATCH_INTERVAL:
+        return True
+    if newest_hour is None or now - last_run < WATCH_MIN_SPACING:
+        return False
+    return observed_hour is None or newest_hour > observed_hour
+
+
+def _gmgsi_newest_hour(now):
+    """Start (unix seconds) of the newest hour with both GMGSI channels
+    posted, or None. One small bucket listing per channel and hour."""
+    for back in range(3):
+        hour = int(now // 3600 - back) * 3600
+        stamp = time.strftime("%Y/%m/%d/%H", time.gmtime(hour))
+        try:
+            if all(b"<Key>" in urlopen(Request(
+                    f"https://noaa-gmgsi-pds.s3.amazonaws.com/?list-type=2&prefix=GMGSI_{product}/{stamp}/",
+                    headers={"User-Agent": "earth-native"}), timeout=30).read(200_000)
+                   for product in ("VIS", "LW")):
+                return hour
+        except Exception:
+            # Only a hint (the interval still runs updates); a truncated
+            # response (http.client.IncompleteRead is not an OSError) must
+            # not end the service.
+            return None
+    return None
+
+
+def _observed_clouds_hour():
+    """Start of the hour the clouds on screen were observed in, or None."""
+    data = Path(os.environ.get("EARTH_NATIVE_DATA_DIR") or Path(
+        os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "earth-native")
+    try:
+        observed = json.loads((data / "weather" / "current.json").read_text()).get("clouds_unix_utc")
+        return int(observed // 3600) * 3600 if observed else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def _watch_in_children():
     """`watch`: run each update in a fresh child process, before numpy and
     the GRIB/HDF5 readers are imported here, so the ~250 MB an update needs
-    goes back to the system for the 30 minutes in between (the resident
-    loop kept it all)."""
+    goes back to the system in between (the resident loop kept it all)."""
+    last_run = last_poll = None
+    newest = None
     while True:
-        result = subprocess.run([sys.executable, os.path.abspath(__file__), "weather"])
-        if result.returncode != 0:
-            print(f"Weather update failed (exit {result.returncode}); retaining last good data",
-                  file=sys.stderr, flush=True)
-        time.sleep(1800)
+        now = time.time()
+        if last_run is not None and (last_poll is None or now - last_poll >= WATCH_POLL or now < last_poll):
+            newest, last_poll = _gmgsi_newest_hour(now), now
+        if watch_due(now, last_run, newest, _observed_clouds_hour()):
+            last_run = time.time()
+            result = subprocess.run([sys.executable, os.path.abspath(__file__), "weather"])
+            if result.returncode != 0:
+                print(f"Weather update failed (exit {result.returncode}); retaining last good data",
+                      file=sys.stderr, flush=True)
+        time.sleep(WATCH_SLICE)
 
 
 if __name__ == "__main__" and sys.argv[1:] == ["watch"]:
@@ -268,6 +331,112 @@ def periodic_noise(size, beta=2.0, seed=80):
     return np.round(field * 255).astype(np.uint8)
 
 
+def _gaussianize(field, sd=0.15):
+    """Rank-map a field onto a normal distribution (mean 0.5, `sd`), so a
+    threshold at a quantile of the standard normal cuts exactly that share."""
+    from statistics import NormalDist
+    order = np.argsort(field, axis=None, kind="stable")
+    quantiles = (np.arange(field.size) + 0.5) / field.size
+    normal = NormalDist(0.5, sd)
+    values = np.array([normal.inv_cdf(q) for q in quantiles], dtype=np.float64)
+    out = np.empty(field.size)
+    out[order] = values
+    return np.clip(out.reshape(field.shape), 0.0, 1.0)
+
+
+def _periodic_spectrum(size, rng, beta, low=0.0, high=1.0, stretch=1.0):
+    """Tileable noise with a 1/f^beta spectrum kept between `low` and `high`
+    (cycles per texel); `stretch` > 1 elongates features along x."""
+    spectrum = np.fft.fft2(rng.standard_normal((size, size)))
+    fy = np.fft.fftfreq(size)[:, None]
+    fx = np.fft.fftfreq(size)[None, :] * stretch
+    radius = np.sqrt(fx * fx + fy * fy)
+    radius[0, 0] = 1.0
+    band = (radius >= low) & (radius <= high)
+    return np.real(np.fft.ifft2(np.where(band, spectrum / radius ** (beta / 2), 0.0)))
+
+
+def cumulus_cells(size, rng, spacing=20.0):
+    """Tileable field of convective cells: clustered points `spacing`
+    texels apart on average, each a dome whose height and radius grow with
+    its own size (lognormal), with lobed detail over everything. Cut high,
+    only the largest domes show, as separate rounded puffs; lower, more and
+    wider ones merge into clusters with lanes between them, as fair-weather
+    cumulus is seen from orbit. (Distance to the nearest point, Worley F1,
+    gave every cell the same peak, so a high cut left a dot at every
+    centre: salt, not cloud.)"""
+    cells = int(round(size * size / (spacing * spacing)))
+    centres = []
+    while len(centres) < cells:
+        # Clusters of a few cells around parents, plus a scatter.
+        parent = rng.random(2) * size
+        for _ in range(int(rng.integers(1, 6))):
+            centres.append((parent + rng.normal(0.0, spacing * 1.2, 2)) % size)
+    centres = np.array(centres[:cells])
+    sizes = np.clip(np.exp(rng.normal(0.0, 0.35, cells)), 0.4, 2.2)
+    radius = 0.5 * spacing
+    # Domes join by a smooth maximum (log-sum-exp, sharpness k): a hard
+    # maximum creased every join, which the shaded tops drew as thin dark
+    # polygons, a cobblestone deck.
+    k = 6.0
+    total = np.zeros((size, size))
+    for (cx, cy), s in zip(centres, sizes):
+        reach = int(np.ceil(s * radius)) + 1
+        offsets = np.arange(-reach, reach + 1)
+        xs, ys = (int(cx) + offsets) % size, (int(cy) + offsets) % size
+        dx, dy = (int(cx) + offsets) - cx, (int(cy) + offsets) - cy
+        dome = s * np.sqrt(np.maximum(1.0 - (dy[:, None] ** 2 + dx[None, :] ** 2) / (s * radius) ** 2, 0.0))
+        block = np.ix_(ys, xs)
+        total[block] += np.where(dome > 0.0, np.exp(k * dome) - 1.0, 0.0)
+    field = np.log1p(total) / k
+    # Lobed, cauliflower edges: detail between ~8 and ~40 texels, weak
+    # enough that the domes, not the detail, decide where cloud is; it also
+    # orders the clear ground between them.
+    edge = _periodic_spectrum(size, rng, 2.0, low=0.025, high=0.12)
+    return field / field.std() + 0.25 * edge / edge.std()
+
+
+def cloud_noise_texture(size=1024, seed=80):
+    """The renderer's tiling noise (BGRA, sRGB-encoded RGB). R is the 256
+    texel 1/f^2 fractal it always was, repeated (sampled at the same
+    coordinates it reads the same values; ocean streaks and the lightning
+    use it). G cumulus cells, B an independent 1/f^2 fractal (no detail
+    under ~16 texels: shaded cloud tops read texel-scale detail as grain)
+    and alpha (linear) fibres stretched 6:1 for cirrus, over the whole texture so
+    their tiles repeat four times less often (a 256 texel tile of cells
+    printed a visible grid of dots from orbit). G, B and A are normal with
+    mean 0.5 and sd 0.15 after the sampler's decode and independent of each
+    other, so the shader's variance-preserving blends stay normal and the
+    cloud cover is cut at a normal quantile."""
+    gray = np.tile(periodic_noise(256, seed=seed), (size // 256, size // 256))
+    rng = np.random.default_rng(seed + 1)
+    linear = np.stack([_gaussianize(cumulus_cells(size, rng)),
+                       _gaussianize(_periodic_spectrum(size, rng, 2.0, high=0.06)),
+                       _gaussianize(_periodic_spectrum(size, rng, 2.6, low=0.001, stretch=6.0))], axis=-1)
+    srgb = np.round(bcn.linear_to_srgb(linear[:, :, :2]) * 255).astype(np.uint8)
+    rgb = np.dstack([gray, srgb[:, :, 0], srgb[:, :, 1]])
+    alpha = np.round(linear[:, :, 2] * 255).astype(np.uint8)
+    return rgb, alpha
+
+
+def ensure_cloud_noise():
+    """Installs built before the cloud noise grew its G, B and alpha
+    channels keep the 256 texel gray texture; write the current one into the
+    active textures once (the renderer reads it at its next start). R stays
+    the same field, so a renderer still running on the old texture sees no
+    change."""
+    try:
+        directory = DATA / json.loads((DATA / "active.json").read_text())["textures"]
+        if json.loads((directory / "tiling-noise.bgra.json").read_text()).get("width") == 1024:
+            return False
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    rgb, alpha = cloud_noise_texture()
+    preview(directory, "tiling-noise", rgb, "srgb", alpha)
+    print("Cloud noise texture upgraded to 1024 texels with cell, fractal and fibre channels", flush=True)
+    return True
+
+
 def preview(directory, name, rgb, color_space="linear", alpha=None):
     height, width = rgb.shape[:2]
     if rgb.ndim == 2:
@@ -359,7 +528,8 @@ def build(width):
     # Ancillary authored control maps are replaced by neutral values in the direct data shader.
     for name, value in [("desert", 255)]:
         assets[name] = preview(directory, name, np.full((4, 4), value, dtype=np.uint8), "srgb" if name == "noise" else "linear")
-    assets["tiling-noise"] = preview(directory, "tiling-noise", periodic_noise(256), "srgb")
+    noise_rgb, noise_alpha = cloud_noise_texture()
+    assets["tiling-noise"] = preview(directory, "tiling-noise", noise_rgb, "srgb", noise_alpha)
     assets["cloud-empty"] = preview(directory, "cloud-empty", np.zeros((4, 4), dtype=np.uint8), alpha=np.zeros((4, 4), dtype=np.uint8))
     # NASA/JPL main-ring boundaries; a modeled optical-depth strip, not a photograph.
     radius = np.linspace(74658, 136775, 4096)
@@ -385,6 +555,9 @@ def select_ranges(index):
     wanted = {("TCDC", "entire atmosphere"): "cloud", ("CAPE", "surface"): "cape", ("PRATE", "surface"): "rain"}
     wanted[("CWAT", "entire atmosphere (considered as a single layer)")] = "water"
     wanted[("LCDC", "low cloud layer")] = "low"
+    # Skin temperature (the sea surface over open water): bounds the clear
+    # infrared reference there (`cloud_cover`).
+    wanted[("TMP", "surface")] = "skin"
     found = {}
     for row, following in zip(rows, rows[1:]):
         name = wanted.get(tuple(row[3:5]))
@@ -631,17 +804,60 @@ def gmgsi_counts(data, product):
     return data
 
 
+def gmgsi_sector_of(lon):
+    """Index into GMGSI_SATELLITES of the satellite each longitude is taken
+    from (the nearest one; the mosaic's seams lie midway)."""
+    satellites = np.asarray(GMGSI_SATELLITES)
+    return np.argmin(np.abs((np.asarray(lon)[:, None] - satellites[None, :] + 180.0) % 360.0 - 180.0), axis=1)
+
+
+# A file can carry a whole satellite sector of fill. The 10.7 um mosaic of
+# 2026-11-03 16 UTC held Himawari as 0 counts (99.9 % north of 15 N, flagged
+# in the file's dqf) and Meteosat as 255. Read as the warmest ground ever
+# seen, the zeros set the night clear-sky composite over East Asia and the
+# west Pacific to 0, from which it relaxes 0.6 counts an hour: two days later
+# every pixel there still read as cloud, a white block with straight edges.
+# Isolated flagged pixels are real (0 is clear desert hotter than the scale,
+# ~330 K); a sector with more than this fraction flagged within 60 degrees
+# of the equator is dropped, and the model fills it.
+GMGSI_BROKEN_SECTOR = 0.25
+
+
+def gmgsi_reject_broken_sectors(data, dqf, lat, lon):
+    """Infrared `data` (counts, NaN at fills) with every satellite sector
+    whose flagged share (dqf nonzero or fill) exceeds GMGSI_BROKEN_SECTOR set
+    to NaN. Returns the data and the indices of the dropped sectors."""
+    rows = np.abs(lat) < 60.0
+    flagged = (dqf != 0) | ~np.isfinite(data)
+    owner = gmgsi_sector_of(lon)
+    dropped = []
+    for sector in range(len(GMGSI_SATELLITES)):
+        columns = owner == sector
+        block = flagged[np.ix_(rows, columns)]
+        if block.size and block.mean() > GMGSI_BROKEN_SECTOR:
+            data[:, columns] = np.nan
+            dropped.append(sector)
+    return data, dropped
+
+
 def gmgsi_equirect(payload, product, size=CLOUD_SIZE):
     """GMGSI 0-255 counts (Mercator, +-72.7 deg) resampled bilinearly to an
     equirectangular grid; NaN outside the mosaic or where data are missing
-    (bilinear taps spread a gap to its edges, so no seam of fill counts)."""
+    (bilinear taps spread a gap to its edges, so no seam of fill counts).
+    Infrared sectors that are mostly fill are dropped whole."""
     import h5py
     with h5py.File(io.BytesIO(payload), "r") as stream:
         data = stream["data"][0]
+        dqf = stream["dqf"][0] if "dqf" in stream else np.zeros(data.shape, np.int8)
         lat = stream["lat"][:, 0].astype(np.float64)
         lon = stream["lon"][0, :].astype(np.float64)
     data = gmgsi_counts(data, product)
     lon = np.where(lon > 179.95, lon - 360.0, lon)
+    if product == "LW":
+        data, dropped = gmgsi_reject_broken_sectors(data, dqf, lat, lon)
+        if dropped:
+            print("GMGSI infrared sectors mostly fill, model used instead: "
+                  + ", ".join(f"{GMGSI_SATELLITES[index]:+.1f}" for index in dropped), file=sys.stderr, flush=True)
     if np.any(np.diff(lon) <= 0) or np.any(np.diff(lat) >= 0):
         raise ValueError("unexpected GMGSI grid ordering")
     width, height = size
@@ -734,10 +950,9 @@ def balance_satellites(field, reach_degrees=20.0, window_degrees=1.6, limit=0.5)
     return out
 
 
-def solar_cosine(when, size=CLOUD_SIZE):
-    """Cosine of the solar zenith angle on the grid (NOAA low-precision
-    formulae, ~0.1 degree): enough to normalise visible brightness."""
-    width, height = size
+def solar_position(when):
+    """Solar declination and subsolar longitude, both in radians (NOAA
+    low-precision formulae, ~0.1 degree)."""
     day = when.timetuple().tm_yday
     hours = when.hour + when.minute / 60 + when.second / 3600
     gamma = 2 * math.pi / 365 * (day - 1 + (hours - 12) / 24)
@@ -746,10 +961,114 @@ def solar_cosine(when, size=CLOUD_SIZE):
                    - 0.002697 * math.cos(3 * gamma) + 0.00148 * math.sin(3 * gamma))
     equation = 229.18 * (0.000075 + 0.001868 * math.cos(gamma) - 0.032077 * math.sin(gamma)
                          - 0.014615 * math.cos(2 * gamma) - 0.040849 * math.sin(2 * gamma))
+    return declination, math.radians(180.0 - (hours * 60 + equation) / 4)
+
+
+def _grid(size):
+    width, height = size
     lat = np.radians(90.0 - (np.arange(height) + 0.5) * 180.0 / height)[:, None]
-    lon = -180.0 + (np.arange(width) + 0.5) * 360.0 / width
-    hour_angle = np.radians((hours * 60 + equation + 4 * lon) / 4 - 180)[None, :]
-    return np.sin(lat) * math.sin(declination) + np.cos(lat) * math.cos(declination) * np.cos(hour_angle)
+    lon = np.radians(-180.0 + (np.arange(width) + 0.5) * 360.0 / width)[None, :]
+    return lat, lon
+
+
+def solar_cosine(when, size=CLOUD_SIZE):
+    """Cosine of the solar zenith angle on the grid: enough to normalise
+    visible brightness."""
+    declination, subsolar = solar_position(when)
+    lat, lon = _grid(size)
+    return np.sin(lat) * math.sin(declination) + np.cos(lat) * math.cos(declination) * np.cos(lon - subsolar)
+
+
+# Clear ocean in the GMGSI visible channel, as `albedo` (reflectance over the
+# solar cosine): the darkest 5 % of ocean pixels in 24 hourly mosaics of
+# 2026-10-29..11-05, binned by view and solar cosine (mu_v, mu_s) away from
+# sunglint, fit within +-0.02 where the bins are clear enough to trust (sky
+# path radiance grows toward the disc edge and a low Sun), plus the glint
+# (10th percentile, 0.142 at the specular point, 0.034 by 20 degrees). Clear
+# ocean is ~0.03, where the old two-day "darkest recently seen" composite had
+# drifted up to 0.19 over the cloudy Southern Ocean and taken persistent
+# decks for the sea, and a glint the composite never saw (it moves with the
+# hour) for cloud.
+OCEAN_PATH = (0.0223, 0.039, 0.0078, 0.0125)
+OCEAN_GLINT = (0.108, 9.0)
+GEOSTATIONARY_RADII = 42164.0 / 6371.0
+
+
+def clear_ocean_albedo(when, size=CLOUD_SIZE):
+    """Clear-ocean visible albedo and the sunglint tilt (degrees between the
+    surface normal and the half vector of Sun and satellite) on the grid,
+    each pixel seen by the satellite of its GMGSI sector."""
+    declination, subsolar = solar_position(when)
+    lat, lon = _grid(size)
+    satellite = np.radians(np.asarray(GMGSI_SATELLITES))[gmgsi_sector_of(np.degrees(lon[0]))][None, :]
+    k = GEOSTATIONARY_RADII
+    cos_lat = np.cos(lat).astype(np.float32)
+    cos_sat = (cos_lat * np.cos(lon - satellite)).astype(np.float32)
+    distance = np.sqrt(k * k - 2.0 * k * cos_sat + 1.0)
+    mu_v = (k * cos_sat - 1.0) / distance
+    mu_s = (np.sin(lat) * math.sin(declination) + cos_lat * math.cos(declination) * np.cos(lon - subsolar)).astype(np.float32)
+    view_sun = (k * math.cos(declination) * np.cos(satellite - subsolar) - mu_s) / distance
+    half = np.clip((mu_v + mu_s) / np.sqrt(np.maximum(2.0 + 2.0 * view_sun, 1e-6)), -1.0, 1.0)
+    tilt = np.degrees(np.arccos(half))
+    a, b, c, d = OCEAN_PATH
+    view, sun = 1.0 / np.clip(mu_v, 0.15, 1.0) - 1.0, 1.0 / np.clip(mu_s, 0.12, 1.0) - 1.0
+    albedo = a + b * view + c * sun + d * view * sun + OCEAN_GLINT[0] * np.exp(-(tilt / OCEAN_GLINT[1]) ** 2)
+    return np.minimum(albedo, 0.25).astype(np.float32), tilt.astype(np.float32)
+
+
+def water_mask(size=CLOUD_SIZE):
+    """Open water on the grid (bool) from the water alpha of the day texture
+    the renderer draws (BC3 alpha, mip 1 of each hemisphere), cached beside
+    the weather; None when the textures are not there."""
+    cache = DATA / "weather" / f"water-{size[0]}x{size[1]}.npy"
+    try:
+        mask = np.load(cache)
+        if mask.shape == (size[1], size[0]):
+            return mask.astype(bool)
+    except (OSError, ValueError):
+        pass
+    try:
+        active = json.loads((DATA / "active.json").read_text())["textures"]
+        halves = [bcn.bc3_alpha_mip(DATA / active / f"day-{side}.bc3", 1) for side in ("west", "east")]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    mask = np.concatenate(halves, axis=1) > 127
+    if mask.shape != (size[1], size[0]):
+        mask = np.asarray(Image.fromarray(mask.astype(np.uint8) * 255).resize(size, Image.Resampling.BOX)) > 127
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    atomic_bytes(cache, _npy(mask.astype(np.uint8)))
+    return mask
+
+
+def brightness_temperature_counts(kelvin):
+    """GMGSI 10.7 um counts of a brightness temperature (the McIDAS scale:
+    0.5 K a count above 242 K, 1 K below)."""
+    kelvin = np.asarray(kelvin, dtype=np.float32)
+    return np.where(kelvin >= 242.0, 660.0 - 2.0 * kelvin, 418.0 - kelvin)
+
+
+# Clear-sky composites (`clearsky.npz`). No clear surface at night is
+# warmer than 310 K (40 counts): a lower night value is fill or a broken
+# file and is forgotten. The visible composite relaxes 0.1 a day where the
+# infrared sees no cloud (snow, a wet season) and a fifth of that under
+# cloud, so it keeps the ground it last saw clear instead of becoming the
+# deck that sat there for two days.
+IR_NIGHT_FLOOR = 40.0
+VIS_CLEAR_FLOOR = 0.01
+VIS_RELAX_CLEAR, VIS_RELAX_CLOUDY = 0.004, 0.0008
+
+
+def relax_clear_sky(vis_clear, ir_day, ir_night, hours, albedo, ir, is_day, ir_clear):
+    """One composite update: drop implausible values, relax toward brighter
+    and colder by `hours` and take what is observed when it is darker or
+    warmer."""
+    vis_clear = np.where(vis_clear >= VIS_CLEAR_FLOOR, vis_clear, np.nan)
+    ir_night = np.where(ir_night >= IR_NIGHT_FLOOR, ir_night, np.nan)
+    rate = np.where(ir_clear, VIS_RELAX_CLEAR, VIS_RELAX_CLOUDY)
+    vis_clear = np.fmin(vis_clear + rate * hours, np.where(albedo >= VIS_CLEAR_FLOOR, albedo, np.nan))
+    ir_day = np.fmin(ir_day + 0.6 * hours, np.where(is_day, ir, np.nan))
+    ir_night = np.fmin(ir_night + 0.6 * hours, np.where(~is_day & (ir >= IR_NIGHT_FLOOR), ir, np.nan))
+    return vis_clear.astype(np.float32), ir_day.astype(np.float32), ir_night.astype(np.float32)
 
 
 def smoothstep(edge0, edge1, x):
@@ -763,7 +1082,7 @@ def _npy(array):
     return stream.getvalue()
 
 
-def live_clouds(now, gfs_cloud, gfs_low, aerosol=None, sea_ice=None):
+def live_clouds(now, gfs_cloud, gfs_low, aerosol=None, sea_ice=None, gfs_skin=None):
     """Observed global cloud cover for right now from NOAA GMGSI.
 
     Visible (daytime) and 10.7 um infrared counts are compared with decaying
@@ -776,15 +1095,85 @@ def live_clouds(now, gfs_cloud, gfs_low, aerosol=None, sea_ice=None):
     mosaic (the poles) GFS. Returns RGBA uint8 (R cover; G sea-ice
     concentration when `sea_ice` is given, else cloud-top coldness; B and A
     the aerosol when `aerosol` is given, else observed fraction and 1), the
-    observation time and the observed deep convection on the 0.25 degree
-    weather grid (`steer_storms`).
+    observation time, the observed deep convection on the 0.25 degree
+    weather grid (`steer_storms`) and what the cloud is (`cloud_properties`).
+    `gfs_skin` (K, 0.25 degree), when given, bounds the infrared clear-sky
+    reference over open water.
     """
     vis_url, vis_hour = gmgsi_latest("VIS", now)
     ir_url, ir_hour = gmgsi_latest("LW", now)
     vis = gmgsi_equirect(download(vis_url, limit=40_000_000), "VIS")
     ir = gmgsi_equirect(download(ir_url, limit=40_000_000), "LW")
     observed = datetime.fromtimestamp(min(vis_hour.timestamp(), ir_hour.timestamp()), timezone.utc) + timedelta(minutes=5)
-    cosine = solar_cosine(vis_hour + timedelta(minutes=5))
+    return cloud_cover(now, vis, ir, vis_hour + timedelta(minutes=5), observed, gfs_cloud, gfs_low,
+                       aerosol, sea_ice, gfs_skin)
+
+
+def cloud_fraction(excess):
+    """Share of a ~8 km pixel that is cloud, from how much brighter than
+    clear ground it is: broken cloud mixes in-cloud albedo (~0.35-0.5 for
+    small cumulus) with the clear surface, so the share grows linearly with
+    the excess. The old S-curve (smoothstep 0.02-0.45) counted a trade
+    cumulus field at 25 % as 9 %, and ISS photos showed broken cloud over
+    sea the renderer drew clear."""
+    return np.clip((excess - 0.02) / 0.35, 0.0, 1.0)
+
+
+def _bt(counts):
+    return np.where(counts <= 176.0, (660.0 - counts) / 2.0, 418.0 - counts)
+
+
+PROPS_SIZE = (2048, 1024)
+
+
+def cloud_properties(cover, vis_excess, vis_cloud, vis_surface, ir, ir_cold, day, fill, edge):
+    """What the cloud in each pixel is, for the renderer (`clouds-props`,
+    2048x1024 BGRA): R top height (km / 16), G optical thickness (0 a thin
+    veil, 1 an opaque deck), B ice share (high and thin: cirrus), A 1.
+
+    Height is how much colder than the clear surface the 10.7 um top is, at
+    6.5 K a km, credited to the cloudy share of the pixel; thin cirrus reads
+    low (it lets warmth through), deep convection right. Thickness is the
+    in-cloud albedo by day (the excess over clear divided among the cloudy
+    share); at night only height speaks for it. Where the model filled the
+    observation, a mid-level default."""
+    cold = np.nan_to_num(_bt(ir_cold) - _bt(ir), nan=0.0)
+    share = np.clip(cover, 0.3, 1.0)
+    top = np.clip(cold / 6.5 / share, 0.5, 15.0)
+    in_cloud = np.clip(np.nan_to_num(vis_surface + np.maximum(vis_excess, 0.0)
+                                     / np.maximum(np.nan_to_num(vis_cloud), 0.25), nan=0.0), 0.0, 1.0)
+    night_thickness = 0.45 + 0.55 * smoothstep(3.0, 11.0, top)
+    thickness = np.where(np.isfinite(vis_excess), day * smoothstep(0.12, 0.7, in_cloud) + (1 - day) * night_thickness,
+                         night_thickness)
+    ice = smoothstep(5.5, 8.5, top) * (1.0 - smoothstep(0.35, 0.8, thickness))
+    model = np.clip(fill + (1.0 - edge), 0.0, 1.0)
+    top = model * 3.0 + (1.0 - model) * top
+    thickness = model * 0.7 + (1.0 - model) * thickness
+    ice = (1.0 - model) * ice
+    width, height = PROPS_SIZE
+    def shrink(field, weight=None):
+        if weight is None:
+            return np.asarray(Image.fromarray(np.asarray(field, np.float32)).resize(PROPS_SIZE, Image.Resampling.BOX))
+        # Weighted by cover, so clear ground does not pull a cloud's
+        # height and thickness down at its edges.
+        num = np.asarray(Image.fromarray(np.asarray(field * weight, np.float32)).resize(PROPS_SIZE, Image.Resampling.BOX))
+        den = np.asarray(Image.fromarray(np.asarray(weight, np.float32)).resize(PROPS_SIZE, Image.Resampling.BOX))
+        return np.where(den > 1e-3, num / np.maximum(den, 1e-3), shrink(field))
+    weight = np.clip(cover, 0.02, 1.0).astype(np.float32)
+    props = np.stack([shrink(top, weight) / 16.0, shrink(thickness, weight), shrink(ice, weight),
+                      np.ones((height, width), np.float32)], axis=-1)
+    return np.round(np.clip(props, 0, 1) * 255).astype(np.uint8)
+
+
+def _upsample(field):
+    return np.asarray(Image.fromarray(np.round(np.clip(field, 0, 1) * 255).astype(np.uint8))
+                      .resize(CLOUD_SIZE, Image.Resampling.BICUBIC)) / 255.0
+
+
+def cloud_cover(now, vis, ir, vis_time, observed, gfs_cloud, gfs_low, aerosol=None, sea_ice=None, gfs_skin=None):
+    """`live_clouds` from GMGSI fields already on the grid (visible and
+    infrared counts, NaN where missing), updating the clear-sky composites."""
+    cosine = solar_cosine(vis_time, CLOUD_SIZE)
     # Counts are ~255 sqrt(reflectance); normalise by the solar cosine.
     albedo = (vis / 255.0) ** 2 / np.maximum(cosine, 0.12)
     albedo[cosine < 0.1] = np.nan
@@ -795,31 +1184,23 @@ def live_clouds(now, gfs_cloud, gfs_low, aerosol=None, sea_ice=None):
         vis_clear = stored["vis"].astype(np.float32)
         ir_day, ir_night = stored["ir_day"].astype(np.float32), stored["ir_night"].astype(np.float32)
         hours = min(max((now.timestamp() - float(stored["time"])) / 3600, 0), 72)
-    except (OSError, KeyError, ValueError):
+        if vis_clear.shape != albedo.shape or ir_day.shape != albedo.shape or ir_night.shape != albedo.shape:
+            raise ValueError("clear-sky composite of another size")
+    except Exception:
+        # Only a cache: any unreadable state (a truncated or foreign file
+        # raises zipfile.BadZipFile or EOFError, not OSError) starts over
+        # instead of stopping every update.
         vis_clear, ir_day, ir_night, hours = nan.copy(), nan.copy(), nan.copy(), 0
-    # Composites relax upward (brighter / colder) over ~2 days unless
-    # re-observed clear, so snowfall or a wet season is followed. Infrared
-    # keeps day and night composites: clear deserts are ~30 counts warmer
-    # in the afternoon than before dawn.
-    vis_clear = np.fmin(vis_clear + 0.004 * hours, albedo)
+    # A composite poisoned by a broken file (see GMGSI_BROKEN_SECTOR) is
+    # forgotten before it is used, not only in the stored copy.
+    ir_night = np.where(ir_night >= IR_NIGHT_FLOOR, ir_night, np.nan)
     is_day = cosine > 0.1
-    ir_day = np.fmin(ir_day + 0.6 * hours, np.where(is_day, ir, np.nan))
-    ir_night = np.fmin(ir_night + 0.6 * hours, np.where(is_day, np.nan, ir))
-    state.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=state.parent, prefix=".incoming-", suffix=".npz", delete=False) as stream:
-        np.savez_compressed(stream, vis=vis_clear.astype(np.float16), ir_day=ir_day.astype(np.float16),
-                            ir_night=ir_night.astype(np.float16), time=now.timestamp())
-        temporary = Path(stream.name)
-    os.replace(temporary, state)
-    # Until a composite exists, fall back to fixed surface guesses.
-    vis_surface = np.where(np.isfinite(vis_clear), np.minimum(vis_clear, 0.45), 0.12)
     lat = 90.0 - (np.arange(CLOUD_SIZE[1]) + 0.5) * 180.0 / CLOUD_SIZE[1]
     ir_fallback = np.broadcast_to((65 + 60 * (np.abs(lat) / 72.0) ** 2)[:, None], albedo.shape)
-    # The composite cannot tell a satellite looking toward the Sun (glint,
-    # haze) from one looking away: match the two at every seam of the mosaic.
-    vis_excess = balance_satellites(albedo - vis_surface)
-    vis_cloud = smoothstep(0.02, 0.45, vis_excess)
-    day = smoothstep(0.10, 0.34, cosine)
+    water = water_mask(CLOUD_SIZE)
+    ocean = np.zeros(albedo.shape, bool) if water is None else water.copy()
+    if sea_ice is not None:
+        ocean &= sea_ice < 0.15
     # Clear ground is coldest near sunrise and warmest after noon, and where
     # it sits in that cycle varies by region (a dry plateau is still at its
     # night temperature at 10 am). Cloud is what is colder than the night
@@ -829,12 +1210,54 @@ def live_clouds(now, gfs_cloud, gfs_low, aerosol=None, sea_ice=None):
     # switching composites at sunrise drew.
     ir_cold = np.where(np.isfinite(ir_night), ir_night, np.where(np.isfinite(ir_day), ir_day, ir_fallback))
     ir_warm = np.where(np.isfinite(ir_day), ir_day, ir_cold)
+    if gfs_skin is not None:
+        # The composites keep the warmest recently seen, which is a cloud
+        # top where cloud sat for two days (the ITCZ, storm tracks). Over
+        # open water clear sky is never 10 K colder than the sea surface at
+        # 10.7 um (water vapour takes 1-7 K), so the reference may not be
+        # colder than that; land skin swings too far within a model step.
+        sea = brightness_temperature_counts(np.asarray(Image.fromarray(np.asarray(gfs_skin, np.float32))
+                                                       .resize(CLOUD_SIZE, Image.Resampling.BILINEAR)) - 10.0)
+        ir_cold = np.where(ocean, np.minimum(ir_cold, sea), ir_cold)
+        ir_warm = np.where(ocean, np.minimum(ir_warm, sea), ir_warm)
+    # Until a composite exists, fall back to fixed surface guesses.
+    vis_surface = np.where(np.isfinite(vis_clear), np.minimum(vis_clear, 0.45), 0.12)
+    # Open water is the modelled clear ocean (with its glint), raised by up
+    # to 0.08 where the composite says it is consistently brighter (shallow
+    # banks, silt). Ice-covered sea keeps the composite.
+    ocean_albedo, _ = clear_ocean_albedo(vis_time, CLOUD_SIZE)
+    ocean_surface = np.maximum(ocean_albedo, np.fmin(vis_clear, ocean_albedo + 0.08))
+    vis_surface = np.where(ocean, ocean_surface, vis_surface)
+    # The modelled reference cannot tell a satellite looking toward the Sun
+    # (glint, haze) from one looking away any better than the composite
+    # did: match the two at every seam of the mosaic.
+    vis_excess = balance_satellites(albedo - vis_surface)
+    # Dust and smoke brighten the sea too (~0.08 per unit optical depth at
+    # these angles), and they are drawn as haze, not cloud.
+    if aerosol is not None:
+        vis_excess = vis_excess - np.where(ocean, 0.08 * _upsample(aerosol[0] / 4.0) * 4.0, 0.0)
+    vis_cloud = cloud_fraction(vis_excess)
+    day = smoothstep(0.10, 0.34, cosine)
     brightened = day * np.nan_to_num(smoothstep(0.0, 0.02, vis_excess))
     ir_cloud = np.fmax(smoothstep(16.0, 60.0, ir - ir_cold), brightened * smoothstep(16.0, 60.0, ir - ir_warm))
-    def upsample(field):
-        return np.asarray(Image.fromarray(np.round(np.clip(field, 0, 1) * 255).astype(np.uint8))
-                          .resize(CLOUD_SIZE, Image.Resampling.BICUBIC)) / 255.0
-    gfs, low = upsample(gfs_cloud), upsample(gfs_low)
+    # Composites relax upward (brighter / colder) unless re-observed clear,
+    # so snowfall or a wet season is followed. Infrared keeps day and night
+    # composites: clear deserts are ~30 counts warmer in the afternoon than
+    # before dawn.
+    ir_clear = ~(np.nan_to_num(ir - ir_cold, nan=0.0) > 8.0)
+    vis_clear, ir_day, ir_night = relax_clear_sky(vis_clear, ir_day, ir_night, hours, albedo, ir, is_day, ir_clear)
+    state.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=state.parent, prefix=".incoming-", suffix=".npz", delete=False) as stream:
+        np.savez_compressed(stream, vis=vis_clear.astype(np.float16), ir_day=ir_day.astype(np.float16),
+                            ir_night=ir_night.astype(np.float16), time=now.timestamp())
+        temporary = Path(stream.name)
+    os.replace(temporary, state)
+    upsample = _upsample
+    # The model's low cloud is 0 or 100 % in whole 0.25 degree cells; drawn
+    # at 80 % it made flat plateaus with stepped edges over the night side.
+    low_soft = np.asarray(Image.fromarray(np.round(np.clip(gfs_low, 0, 1) * 255).astype(np.uint8))
+                          .filter(ImageFilter.GaussianBlur(1.5)), dtype=np.float32) / 255.0
+    gfs, low = upsample(gfs_cloud), upsample(low_soft)
     # Infrared cannot see warm low cloud: at night the model's low layer
     # stands in for it (never its high cloud, which infrared observes).
     # Where the visible segment is missing by day, the infrared carries it.
@@ -858,8 +1281,9 @@ def live_clouds(now, gfs_cloud, gfs_low, aerosol=None, sea_ice=None):
         aod, angstrom = aerosol
         extra = [upsample((angstrom + 0.5) / 3.0), upsample(np.sqrt(aod / 4.0))]
     rgba = np.stack([cover, height if sea_ice is None else sea_ice, *extra], axis=-1)
+    props = cloud_properties(cover, vis_excess, vis_cloud, vis_surface, ir, ir_cold, day, fill, edge)
     return np.round(np.clip(rgba, 0, 1) * 255).astype(np.uint8), int(observed.timestamp()), \
-        deep_convection(ir, ir_cold, lat)
+        deep_convection(ir, ir_cold, lat), props
 
 
 def deep_convection(ir, ir_cold, lat):
@@ -928,6 +1352,10 @@ def retained_cloud_metadata(existing, now):
 
 
 def weather():
+    try:
+        ensure_cloud_noise()
+    except (OSError, ValueError) as error:
+        print(f"Cloud noise texture not upgraded: {error}", file=sys.stderr, flush=True)
     now = datetime.now(timezone.utc)
     cycle = now.replace(hour=now.hour // 6 * 6, minute=0, second=0, microsecond=0)
     existing_path = DATA / "weather" / "current.json"
@@ -940,7 +1368,7 @@ def weather():
             index = download(base + ".idx", limit=200_000).decode()
             ranges = select_ranges(index)
             raw_fields = DATA / "weather" / "gfs-fields.npy"
-            if existing.get("valid_unix_utc") == int(candidate.timestamp()) and existing.get("packing_version") == 4 and (DATA / "weather" / "gfs-low-cloud.npy").exists():
+            if existing.get("valid_unix_utc") == int(candidate.timestamp()) and existing.get("packing_version") == 4 and (DATA / "weather" / "gfs-low-cloud.npy").exists() and (DATA / "weather" / "gfs-skin.npy").exists():
                 if raw_fields.exists():
                     # The model fields as decoded: the texture holds storms
                     # steered onto the last observation, which must not compound.
@@ -968,6 +1396,7 @@ def weather():
                 atomic_bytes(raw_fields, _npy(packed))
                 low_cloud = np.clip(fields["low"] / 100, 0, 1)
                 atomic_bytes(DATA / "weather" / "gfs-low-cloud.npy", _npy(low_cloud.astype(np.float16)))
+                atomic_bytes(DATA / "weather" / "gfs-skin.npy", _npy(np.clip(fields["skin"], 150, 350).astype(np.float32)))
             try:
                 aurora, aurora_utc = aurora_field()
             except (OSError, ValueError, KeyError) as error:
@@ -982,6 +1411,12 @@ def weather():
                 except (OSError, ValueError):
                     low_cloud = packed[:, :, 0] / 255.0
                 try:
+                    skin = np.load(DATA / "weather" / "gfs-skin.npy").astype(np.float32)
+                    if skin.shape != (720, 1440):
+                        raise ValueError("cached skin temperature malformed")
+                except (OSError, ValueError):
+                    skin = None
+                try:
                     aod, angstrom, aerosol_utc = aerosol_field(now)
                     aerosol = (aod, angstrom)
                 except (HTTPError, OSError, ValueError, KeyError) as error:
@@ -992,8 +1427,10 @@ def weather():
                 except (HTTPError, OSError, ValueError, KeyError) as error:
                     print(f"OSI SAF sea ice unavailable, oceans stay open: {error}", file=sys.stderr, flush=True)
                     sea_ice, sea_ice_utc = None, 0
-                clouds, clouds_utc, convection = live_clouds(now, packed[:, :, 0] / 255.0, low_cloud, aerosol, sea_ice)
+                clouds, clouds_utc, convection, props = live_clouds(now, packed[:, :, 0] / 255.0, low_cloud, aerosol, sea_ice, skin)
                 clouds_asset = preview(generation, "clouds", clouds[:, :, :3], alpha=clouds[:, :, 3])
+                # Read by the renderer beside the clouds (<clouds>-props.bgra).
+                preview(generation, "clouds-props", props[:, :, :3], alpha=props[:, :, 3])
                 clouds_meta = {"clouds_texture": str(generation / clouds_asset["file"]), "clouds_sha256": clouds_asset["sha256"],
                                "clouds_unix_utc": clouds_utc, "clouds_source": "NOAA-NESDIS-GMGSI-VIS-LW+GFS",
                                "clouds_width": CLOUD_SIZE[0], "clouds_height": CLOUD_SIZE[1],
@@ -1017,7 +1454,8 @@ def weather():
             atomic_json(existing_path, metadata)
             snapshots = sorted(path for path in existing_path.parent.iterdir()
                                if path.is_dir() and re.fullmatch(r"\d{8}T\d{2}-\d{10}", path.name))
-            owned = {"fields.bgra", "fields.bgra.json", "clouds.bgra", "clouds.bgra.json"}
+            owned = {"fields.bgra", "fields.bgra.json", "clouds.bgra", "clouds.bgra.json",
+                     "clouds-props.bgra", "clouds-props.bgra.json"}
             # One previous generation covers a reload in progress. A cloud
             # observation retained after fetch failures may live in an older
             # generation; protect that one until replaced or six hours old.

@@ -19,7 +19,8 @@ class DataPipelineTests(unittest.TestCase):
             "1:0:d=x:TCDC:entire atmosphere:anl:", "2:100:d=x:CAPE:surface:anl:",
             "3:400:d=x:PRATE:surface:anl:",
             "4:600:d=x:CWAT:entire atmosphere (considered as a single layer):anl:",
-            "5:900:d=x:LCDC:low cloud layer:anl:", "6:1000:d=x:TMP:surface:anl:"])
+            "5:900:d=x:LCDC:low cloud layer:anl:", "6:1000:d=x:TMP:surface:anl:",
+            "7:1200:d=x:TMP:2 m above ground:anl:"])
         with tempfile.TemporaryDirectory() as directory, patch.object(pipeline, "DATA", Path(directory)), \
                 patch.object(pipeline, "CLOUD_SIZE", (4, 2)), patch.object(pipeline, "datetime") as clock, \
                 patch.object(pipeline, "download", return_value=index.encode()), \
@@ -32,6 +33,7 @@ class DataPipelineTests(unittest.TestCase):
             fields = pipeline.preview(old, "fields", np.zeros((720, 1440, 3), np.uint8))
             clouds = pipeline.preview(old, "clouds", np.ones((2, 4, 3), np.uint8))
             np.save(root / "gfs-low-cloud.npy", np.zeros((720, 1440), np.float16))
+            np.save(root / "gfs-skin.npy", np.full((720, 1440), 290.0, np.float32))
             observation = int((now - timedelta(hours=1)).timestamp())
             existing = dict(packing_version=4, valid_unix_utc=int(now.timestamp()),
                             texture=str(old / fields["file"]), sha256=fields["sha256"],
@@ -74,6 +76,151 @@ class DataPipelineTests(unittest.TestCase):
         vis = pipeline.gmgsi_counts(np.array([[0.0, 1.0, 255.0]]), "VIS")
         self.assertTrue(np.isnan(vis[0, 0]))
         self.assertEqual(list(vis[0, 1:]), [1.0, 255.0])
+
+    def test_a_sector_of_fill_is_dropped_whole_and_isolated_fill_kept(self):
+        # 2026-11-03 16 UTC: Himawari north of 15 N was 0 counts, flagged.
+        lon = np.linspace(-179.9, 179.9, 720)
+        lat = np.linspace(72.0, -72.0, 145)
+        data = np.full((lat.size, lon.size), 120.0)
+        dqf = np.zeros(data.shape, np.int8)
+        himawari = pipeline.gmgsi_sector_of(lon) == len(pipeline.GMGSI_SATELLITES) - 1
+        broken = (lat > 15.0)[:, None] & himawari[None, :]
+        data[broken], dqf[broken] = 0.0, 10
+        # A few saturated hot-desert pixels in Meteosat's sector are real.
+        data[70:72, 360:362], dqf[70:72, 360:362] = 0.0, 10
+        out, dropped = pipeline.gmgsi_reject_broken_sectors(data.copy(), dqf, lat, lon)
+        self.assertEqual(dropped, [len(pipeline.GMGSI_SATELLITES) - 1])
+        self.assertTrue(np.isnan(out[:, himawari]).all())
+        self.assertTrue(np.isfinite(out[:, ~himawari]).all())
+        self.assertEqual(out[70, 360], 0.0)
+
+    def test_a_poisoned_night_composite_is_forgotten(self):
+        # Zeros from a broken file, two days relaxed: 31 counts (314 K) at
+        # night, which no clear surface reaches. The next night observation
+        # replaces it instead of every pixel reading as cloud.
+        shape = (2, 3)
+        vis_clear = np.full(shape, 0.05, np.float32)
+        ir_day = np.full(shape, 70.0, np.float32)
+        ir_night = np.array([[31.0, 31.0, 80.0], [31.0, np.nan, 80.0]], np.float32)
+        ir = np.array([[95.0, 150.0, 95.0], [np.nan, 92.0, 70.0]], np.float32)
+        is_day = np.zeros(shape, bool)
+        albedo = np.full(shape, np.nan, np.float32)
+        _, _, night = pipeline.relax_clear_sky(vis_clear, ir_day, ir_night, 0.5, albedo, ir, is_day,
+                                               np.ones(shape, bool))
+        self.assertEqual(night[0, 0], 95.0)        # forgotten, re-observed
+        self.assertEqual(night[0, 1], 150.0)       # only what is seen now
+        self.assertEqual(night[0, 2], 80.3)        # healthy: relaxed 0.3
+        self.assertTrue(np.isnan(night[1, 0]))     # nothing seen: unknown
+        self.assertEqual(night[1, 2], 70.0)
+        # Warmer than 310 K at night is not clear ground either.
+        _, _, night = pipeline.relax_clear_sky(vis_clear, ir_day, ir_night, 0.5, albedo,
+                                               np.full(shape, 20.0, np.float32), is_day, np.ones(shape, bool))
+        self.assertTrue(np.isnan(night[0, 0]))
+
+    def test_visible_composite_keeps_the_ground_under_a_lasting_deck(self):
+        # Two days under a deck the infrared sees: the clear ground (0.08)
+        # rises by a fifth of the clear-sky rate, not to the deck (0.5).
+        clear = np.array([[0.08, 0.08]], np.float32)
+        albedo = np.array([[0.5, 0.5]], np.float32)
+        nan = np.full((1, 2), np.nan, np.float32)
+        vis, _, _ = pipeline.relax_clear_sky(clear, nan, nan, 48.0, albedo, nan, np.ones((1, 2), bool),
+                                             np.array([[False, True]]))
+        self.assertAlmostEqual(float(vis[0, 0]), 0.08 + 48 * pipeline.VIS_RELAX_CLOUDY, places=5)
+        self.assertAlmostEqual(float(vis[0, 1]), 0.08 + 48 * pipeline.VIS_RELAX_CLEAR, places=5)
+
+    def test_clear_ocean_glint_lies_between_satellite_and_sun(self):
+        from datetime import datetime, timezone
+        when = datetime(2026, 11, 5, 20, 5, tzinfo=timezone.utc)
+        size = (720, 360)
+        albedo, tilt = pipeline.clear_ocean_albedo(when, size)
+        lat = 90.0 - (np.arange(size[1]) + 0.5) * 180.0 / size[1]
+        lon = -180.0 + (np.arange(size[0]) + 0.5) * 360.0 / size[0]
+        declination, subsolar = pipeline.solar_position(when)
+        # GOES-West (137 W): the specular point lies about midway between
+        # the sub-satellite point (0, -137) and the subsolar point.
+        sector = pipeline.gmgsi_sector_of(lon) == 0
+        row, column = np.unravel_index(np.argmin(np.where(sector[None, :], tilt, 99.0)), tilt.shape)
+        subsolar_lon = (np.degrees(subsolar) + 180.0) % 360.0 - 180.0
+        self.assertAlmostEqual(lat[row], np.degrees(declination) / 2, delta=3.0)
+        self.assertAlmostEqual(lon[column], (subsolar_lon - 137.0) / 2, delta=4.0)
+        self.assertLess(tilt[row, column], 1.5)
+        self.assertGreater(albedo[row, column], 0.12)
+        # Far from the glint, high Sun, near nadir: clear water is ~0.03.
+        far = (np.abs(lat[:, None]) < 8) & (np.abs(lon[None, :] + 137.0) < 4) & (tilt > 25)
+        if far.any():
+            self.assertLess(float(albedo[far].max()), 0.06)
+
+    def test_watch_runs_after_a_suspend_and_for_a_newer_hour(self):
+        hour = 1793908800
+        self.assertTrue(pipeline.watch_due(hour, None, None, None))
+        # Resumed six hours later: the wall clock says the interval passed.
+        self.assertTrue(pipeline.watch_due(hour + 6 * 3600, hour, None, hour))
+        self.assertTrue(pipeline.watch_due(hour - 60, hour, None, hour))
+        # A newer GMGSI hour is fetched without waiting the full interval...
+        self.assertTrue(pipeline.watch_due(hour + 900, hour, hour + 3600, hour))
+        # ...but not twice in ten minutes, and nothing new means wait.
+        self.assertFalse(pipeline.watch_due(hour + 300, hour, hour + 3600, hour))
+        self.assertFalse(pipeline.watch_due(hour + 900, hour, hour, hour))
+        self.assertFalse(pipeline.watch_due(hour + 900, hour, None, hour))
+
+    def test_broken_cloud_share_grows_with_brightness(self):
+        # A field of small cumulus (in-cloud ~0.45) over sea (0.035) at 25 %
+        # cover is ~0.10 brighter than clear: about a quarter cloud.
+        share = pipeline.cloud_fraction(np.array([0.0, 0.02, 0.104, 0.37, 0.6]))
+        self.assertEqual(share[0], 0.0)
+        self.assertEqual(share[1], 0.0)
+        self.assertAlmostEqual(float(share[2]), 0.24, delta=0.02)
+        self.assertEqual(share[3], 1.0)
+        self.assertEqual(share[4], 1.0)
+
+    def test_cloud_properties_tell_cirrus_from_cumulus_and_storms(self):
+        shape = (4, 8)
+        ones = np.ones(shape, np.float32)
+        def props(cover, excess, ir, day=1.0):
+            vis_cloud = pipeline.cloud_fraction(np.full(shape, excess))
+            with patch.object(pipeline, "PROPS_SIZE", (4, 2)):
+                out = pipeline.cloud_properties(np.full(shape, cover), np.full(shape, excess), vis_cloud,
+                                                np.full(shape, 0.035), np.full(shape, ir), np.full(shape, 65.0),
+                                                np.full(shape, day), 0 * ones, ones)
+            return 16.0 * out[0, 0, 0] / 255.0, out[0, 0, 1] / 255.0, out[0, 0, 2] / 255.0
+        storm = props(1.0, 0.7, 215.0)          # 203 K top, bright: deep convection
+        cirrus = props(0.9, 0.04, 160.0)        # 250 K top, barely brighter: a veil
+        cumulus = props(0.3, 0.1, 70.0)         # 295 K, a few K colder: low cloud
+        self.assertGreater(storm[0], 12.0)
+        self.assertGreater(storm[1], 0.9)
+        self.assertLess(storm[2], 0.1)
+        self.assertGreater(cirrus[0], 6.0)
+        self.assertLess(cirrus[1], 0.3)
+        self.assertGreater(cirrus[2], 0.5)
+        self.assertLess(cumulus[0], 2.0)
+        self.assertLess(cumulus[2], 0.05)
+
+    def test_old_cloud_noise_is_upgraded_once_with_the_same_red_channel(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(pipeline, "DATA", Path(directory)):
+            textures = Path(directory) / "textures"
+            textures.mkdir()
+            pipeline.atomic_json(Path(directory) / "active.json", {"textures": "textures"})
+            old = pipeline.periodic_noise(256)
+            pipeline.preview(textures, "tiling-noise", old, "srgb")
+            self.assertTrue(pipeline.ensure_cloud_noise())
+            self.assertFalse(pipeline.ensure_cloud_noise())
+            meta = json.loads((textures / "tiling-noise.bgra.json").read_text())
+            self.assertEqual((meta["width"], meta["height"], meta["color_space"]), (1024, 1024, "srgb"))
+            bgra = np.fromfile(textures / "tiling-noise.bgra", np.uint8).reshape(1024, 1024, 4)
+            self.assertTrue(np.array_equal(bgra[:, :, 2], np.tile(old, (4, 4))))
+
+    def test_brightness_temperatures_map_to_gmgsi_counts(self):
+        self.assertEqual(list(pipeline.brightness_temperature_counts([330.0, 297.5, 242.0, 203.0])),
+                         [0.0, 65.0, 176.0, 215.0])
+
+    def test_bc4_decode_inverts_encode(self):
+        rng = np.random.default_rng(3)
+        image = np.clip(rng.normal(128, 60, (16, 24)), 0, 255).astype(np.uint8)
+        image[:4, :4] = 200     # flat block
+        decoded = bcn.decode_bc4(bcn.encode_bc4(image), 24, 16)
+        self.assertEqual(decoded.shape, image.shape)
+        self.assertLessEqual(int(np.abs(decoded.astype(int) - image).max()), 20)
+        self.assertTrue((decoded[:4, :4] == 200).all())
 
     def test_gmgsi_seams_lie_midway_between_the_satellites(self):
         # The sector boundaries measured in the 2026-10 mosaics.
@@ -135,9 +282,10 @@ class DataPipelineTests(unittest.TestCase):
             "3:400:d=2026090512:PRATE:surface:anl:",
             "4:600:d=2026090512:CWAT:entire atmosphere (considered as a single layer):anl:",
             "5:900:d=2026090512:LCDC:low cloud layer:anl:",
-            "6:1000:d=2026090512:TMP:surface:anl:"])
+            "6:1000:d=2026090512:TMP:surface:anl:",
+            "7:1200:d=2026090512:TMP:2 m above ground:anl:"])
         self.assertEqual(pipeline.select_ranges(index), {"cloud": (0, 99), "cape": (100, 399), "rain": (400, 599),
-                                                         "water": (600, 899), "low": (900, 999)})
+                                                         "water": (600, 899), "low": (900, 999), "skin": (1000, 1199)})
         with self.assertRaises(ValueError):
             pipeline.select_ranges("\n".join(index.splitlines()[:3]))
 

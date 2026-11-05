@@ -129,6 +129,42 @@ def encode_bc3(rgba):
     return np.concatenate((alpha, colour), axis=1).tobytes()
 
 
+def decode_bc4(payload, width, height):
+    """BC4 UNORM payload (or the 8-byte alpha blocks of BC3) -> (H, W) uint8."""
+    block = np.frombuffer(payload, dtype=np.uint8).reshape(height // 4, width // 4, 8)
+    e0, e1 = block[..., 0].astype(np.float32), block[..., 1].astype(np.float32)
+    bits = np.zeros(block.shape[:2], dtype=np.uint64)
+    for byte in range(6):
+        bits |= block[..., 2 + byte].astype(np.uint64) << np.uint64(8 * byte)
+    index = np.stack([((bits >> np.uint64(3 * texel)) & np.uint64(7)).astype(np.int64) for texel in range(16)], axis=-1)
+    six = (e0 > e1)[..., None]
+    palette = np.empty(block.shape[:2] + (8,), dtype=np.float32)
+    palette[..., 0], palette[..., 1] = e0, e1
+    for i in range(2, 8):
+        eight = ((8 - i) * e0 + (i - 1) * e1) / 7.0
+        six_step = ((6 - i) * e0 + (i - 1) * e1) / 5.0 if i < 6 else np.full_like(e0, 0.0 if i == 6 else 255.0)
+        palette[..., i] = np.where(six[..., 0], eight, six_step)
+    texels = np.take_along_axis(palette, index, axis=-1).reshape(height // 4, width // 4, 4, 4)
+    return np.round(texels.transpose(0, 2, 1, 3).reshape(height, width)).astype(np.uint8)
+
+
+def bc3_alpha_mip(path, mip):
+    """Alpha of mip `mip` of a renderer BC3 preview texture (payload with its
+    `.json` sidecar listing the mips)."""
+    import json
+    from pathlib import Path
+    meta = json.loads(Path(str(path) + ".json").read_text())
+    if meta.get("pixel_format") != "bc3":
+        raise ValueError(f"{path} is not BC3")
+    level = meta["mips"][mip]
+    width, height = level["width"], level["height"]
+    count = (width // 4) * (height // 4)
+    raw = np.fromfile(path, dtype=np.uint8, count=count * 16, offset=level["byte_offset"])
+    if raw.size != count * 16:
+        raise ValueError(f"{path} is truncated")
+    return decode_bc4(raw.reshape(count, 16)[:, :8].tobytes(), width, height)
+
+
 ENCODERS = {"bc1": (encode_bc1, 3), "bc3": (encode_bc3, 4), "bc4": (encode_bc4, 1)}
 
 

@@ -94,47 +94,51 @@ lunar shadow falls over Mexico and Texas as in the DSCOVR/EPIC image of that day
   has no sea ice, so the daily EUMETSAT OSI SAF concentration (10 km, both
   poles) lays pack ice over open water (albedo 0.70/0.75/0.80, no glint).
 - **Clouds, live:** hourly NOAA GMGSI geostationary mosaics (visible by day,
-  10.7 µm infrared by night, ~10 km). Each is compared with a decaying
-  clear-sky composite of the same place, so deserts, snow and sea ice are
-  not mistaken for cloud. The mosaic joins five satellites along fixed
-  meridians (178.2° W, 106.1° W, 37.7° W, 22.7° E, 93.1° E), and the one
-  looking toward the Sun reads clear sea and haze up to 0.4 brighter than
-  its neighbour (sunglint, forward scattering): a straight edge down the
-  globe with false cloud on one side. The offset is measured across each
-  seam (median over 1.6° of latitude, so real cloud cancels) and taken off
-  the brighter side, easing out over 20° of longitude. GFS low cloud fills
-  in warm low cloud at night, and GFS covers the poles beyond the mosaic.
-  The observed cover (B-spline upsampled, so the 10 km grid leaves no
-  straight edges) is read as a cloud
-  fraction. Where inside it the cloud sits comes from a fractal projected
-  triplanar from the sphere (isotropic, no lat/lon shear) mixed with the 1 km
-  texture of the NASA cloud composite: that field is cut at its
-  (1 − cover) quantile, measured over the textures, so the cloudy area keeps
-  the observed fraction. Broken cloud is many small cells (trade cumulus in
-  ISS footage, median 2 km), where an overcast deck is organised at large
-  scales: below ~60 % cover the fractal's fine tile carries the field (with
-  its mean and variance kept, so the cover quantiles stay valid) and the
-  composite, whose large static decks clumped broken cloud into a few big
-  blobs, weighs less. Edges are sharp at ISS scale, a pixel or two wide
-  (antialiased), and how far the field rises above the cut stands in for
-  optical depth: thin fringes are grey (albedo 0.62), cores white (0.93),
-  reached sooner so decks read bright and lumpy rather than as a grey mottle.
-  Once a pixel spans more than ~1.5-8 km (the globe view, the
-  horizon), the mips have averaged the field toward its mean and the cut
-  would switch at 50 % cover, so the observed cover is shown as the
-  fraction it is instead, textured by the low-passed field, thin cover
-  greyer. The shell is at 5.5 km with Sun-traced shadows; thick cloud blocks
-  ~90 % of the direct beam (the footage's cumulus shadows on the sea are
-  nearly black). Two things a
-  flat shell lacks are restored without extra texture fetches: cloud tops
-  are shaded as a height field (~1.5 km from edge to core, its slope from
-  screen-space derivatives, with wrapped lighting since light diffuses
-  inside a cloud), so they show lit and shaded sides under a low Sun; and
-  clouds have sides, so a field of fraction f hides
-  1 − (1 − f)^(1 + 0.25 tan θ) of the ground at view zenith angle θ and
-  broken cloud closes up toward the horizon. The fractal's fine octave is
-  read two mips down (rounded ~0.5 km elements instead of specks). Without
-  the feed, the NASA composite is shown as it is.
+  10.7 µm infrared by night, ~8 km). Cloud is what is brighter than clear
+  ground (visible) or colder than it (infrared). Clear land is a decaying
+  composite of the darkest and warmest recently seen there (it relaxes a
+  fifth as fast under cloud the infrared sees, so it keeps the ground rather
+  than becoming a deck that sat for two days); clear open water is modelled:
+  sky path radiance by view and solar cosine plus each satellite's sunglint,
+  fit to the darkest 5 % of ocean pixels in 24 hourly mosaics (~0.03 at
+  nadir, 0.14 at the specular point). Over the sea the infrared reference may
+  not be colder than the GFS sea surface minus 10 K. Infrared sectors that
+  are mostly fill are dropped whole, and a night composite warmer than 310 K
+  is forgotten. The mosaic joins five satellites along fixed meridians
+  (178.2° W, 106.1° W, 37.7° W, 22.7° E, 93.1° E), and the one looking
+  toward the Sun reads clear sea and haze up to 0.4 brighter than its
+  neighbour: the offset is measured across each seam and taken off the
+  brighter side. GFS low cloud (softened over ~40 km) fills in warm low
+  cloud at night, and GFS covers the poles beyond the mosaic.
+  Cover is the share of each pixel that is cloud, linear in the brightness
+  excess (broken cumulus mixes in-cloud albedo ~0.4 with the sea); with it
+  come the cloud's top height (how much colder than the surface, 6.5 K a
+  km), optical thickness (in-cloud albedo by day, height at night) and ice
+  share (high and thin).
+  Where inside a pixel the cloud sits comes from noise projected triplanar
+  from the sphere (no lat/lon shear), made of channels that are each normal
+  (mean 0.5, sd 0.15) and independent: convective cells (domes ~1.6 km
+  apart, sized lognormally, joined by a smooth maximum), a 1/f² fractal with
+  nothing finer than 1.6 km, and fibres stretched 6:1. Broken cloud is
+  cells grouped by the fractal into clusters with lanes, a deck the
+  fractal's rifts with cells as lumps, ice cloud fibres; a fine octave at
+  ~280 m frays every edge. Nothing in it is larger than ~25 km, so structure
+  at the data's scales is the data's (the static 2002 NASA cloud map is no
+  longer mixed in). The field is cut at the normal quantile of (1 − cover),
+  with the sd the pixel's mip leaves (measured per channel), so the cloudy
+  area keeps the observed fraction near and far. Edges are a pixel or two
+  wide, softer on ice cloud; how far the field rises above the cut is the
+  albedo (grey fringes 0.62, white cores 0.93) and, without the fine octave,
+  the relief that shades the tops. Thin cloud is drawn translucent
+  (opacity down to 0.3, albedo down to 0.65 of thick cloud). Each cloud sits
+  at its observed top height (one parallax step from the mean 5.5 km
+  shell), and its shadow falls from there: a 1.5 km cumulus casts it ~3 km
+  out at 30° of Sun, not 9.5 km. Thick cloud blocks ~90 % of the direct
+  beam. Clouds have sides, so a field of fraction f hides
+  1 − (1 − f)^(1 + 0.25 tan θ) of the ground at view zenith angle θ. Once a
+  pixel spans more than ~2-10 km the observed cover is shown as the fraction
+  it is, textured by the low-passed field. Without the feed, the NASA
+  composite is shown as it is.
 - **Night:** VIIRS Black Marble 2016 lights at 500 m (stored 32768×16384),
   decoded with a gentler curve than sRGB at the faint end (exponent 1.6, the
   brightest cores unchanged), so villages and roads form the carpet of
