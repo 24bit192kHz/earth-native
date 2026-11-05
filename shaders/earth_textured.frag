@@ -1449,7 +1449,13 @@ void main() {
         // shell and attenuate direct sun by the density found there.
         float cloud_shadow = 0.0;
         if (mu_sun > -0.02) {
-            vec3 lifted = point + normal * 0.0005;
+            // 0.0005 scene units is 4.1 km (8178 km a unit): the sun leg of
+            // the single 5.5 km shell has always started there, which set
+            // its shadows ~1.4 km/tan(elevation) out, about where a low
+            // cloud's fall; kept without observed heights. With them the
+            // leg starts at the ground (8 m up), or every cloud under 4 km
+            // was above the leg's start and cast nothing of its own.
+            vec3 lifted = point + normal * (live_cloud_props() ? 1.0e-6 : 0.0005);
             float sun_leg = sphere_intersection(lifted, sun, cloud_radius);
             if (sun_leg > 0.0) {
                 vec3 shadow_normal = normalize(lifted + sun * sun_leg);
