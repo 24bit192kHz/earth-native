@@ -243,6 +243,7 @@ def bake_night_radiance(viirs, work):
 SETTLE_SIGMA = 1.5      # texels (~0.8 km at 30 deg): the neighbourhood whose light follows its buildings
 SETTLE_FLOOR = 0.15     # share of the light kept where it was (roads, yards, sky glow)
 SETTLE_BRIGHT = (40.0, 160.0)  # nW: a texel's light above this stays where observed
+SETTLE_ORPHAN = (0.002, 0.008)  # built-up share: none within 0.8 km below the first, a town within 2.5 km above their sum
 SETTLE_EPS = 0.005      # built-up share every texel counts with (unmapped buildings; 0.02 left the Nile fields at 0.6-0.8 of their light)
 
 def gaussian_kernel(sigma):
@@ -284,7 +285,17 @@ def settle_band(v, B):
     m = SETTLE_FLOOR * local + (1.0 - SETTLE_FLOOR) * B
     gathered = moving * m / np.maximum(blur_band(m, SETTLE_SIGMA), 1e-9)
     wide = 3.0 * SETTLE_SIGMA
-    return v * keep + gathered * blur_band(moving, wide) / np.maximum(blur_band(gathered, wide), 1e-9)
+    settled = gathered * blur_band(moving, wide) / np.maximum(blur_band(gathered, wide), 1e-9)
+    # Blooming: the product spreads a settlement's light a few km over empty
+    # ground (a grey skirt beside the Nile valley the footage does not show).
+    # Light with nothing built within ~0.8 km but buildings within ~2.5 km is
+    # carried onto them (m G*(light / G*m): exact in total); light with
+    # nothing built within ~2.5 km (desert roads, flares) stays.
+    near = blur_band(B, wide) - SETTLE_EPS
+    alone = 1.0 - np.clip((local - SETTLE_EPS) / SETTLE_ORPHAN[0], 0.0, 1.0)
+    by_town = np.clip((near - SETTLE_ORPHAN[0]) / SETTLE_ORPHAN[1], 0.0, 1.0)
+    orphan = settled * (alone * by_town)
+    return v * keep + (settled - orphan) + m * blur_band(orphan / np.maximum(blur_band(m, wide), 1e-9), wide)
 
 def settle_radiance(mip0, built_path, work, radiance_key):
     """VIIRS-like radiance put on the buildings it comes from. The product is
@@ -300,7 +311,7 @@ def settle_radiance(mip0, built_path, work, radiance_key):
     import hashlib, inspect
     formula = hashlib.sha256(inspect.getsource(settle_band).encode() + inspect.getsource(blur_band).encode()).hexdigest()[:16]
     key = (source_key(built_path) + " | " + radiance_key
-           + f" | {formula} {SETTLE_SIGMA} {SETTLE_FLOOR} {SETTLE_EPS} {SETTLE_BRIGHT} {WIDTH}x{HEIGHT}")
+           + f" | {formula} {SETTLE_SIGMA} {SETTLE_FLOOR} {SETTLE_EPS} {SETTLE_BRIGHT} {SETTLE_ORPHAN} {WIDTH}x{HEIGHT}")
     if cached(path, WIDTH * HEIGHT * 4, key):
         log("settled radiance: reusing"); return np.memmap(path, np.float32, "r", shape=(HEIGHT, WIDTH))
     bw, bh = 2 * WIDTH, 2 * HEIGHT
@@ -502,6 +513,14 @@ def self_test():
     flare = np.zeros((h, w), np.float32); flare[32, 64] = 300.0
     kept = settle_band(flare, np.full((h, w), SETTLE_EPS, np.float32))
     assert abs(float(kept[32, 64]) - 300.0) < 1e-3, "light with no buildings near stays as observed"
+    skirt = np.zeros((h, w), np.float32); skirt[24:40, 50:78] = 4.0          # a town's light blooming over empty ground
+    Bt = np.full((h, w), SETTLE_EPS, np.float32); Bt[30:34, 62:66] += 0.5
+    moved = settle_band(skirt, Bt)
+    assert abs(float(moved.sum()) / float(skirt.sum()) - 1.0) < 0.02, moved.sum() / skirt.sum()
+    assert moved[31, 55:59].mean() < 0.6 * skirt[31, 55:59].mean(), "a bloom skirt 2-4 km from a town goes onto the town"
+    assert moved[31:33, 62:66].mean() > 1.5 * skirt[31:33, 62:66].mean(), "and the town gains it"
+    road = np.zeros((h, w), np.float32); road[32, :] = 6.0
+    assert np.allclose(settle_band(road, np.full((h, w), SETTLE_EPS, np.float32)), road, atol=1e-4), "a road with nothing built near stays"
     print("settle_band self-test: ok")
 
 def main():

@@ -109,7 +109,10 @@ flare and port light is not where the buildings are (in the Rumaila oil
 field near Basra one 10 %-built texel among flares had collected their
 light, 309 → 2279 nW). Uniform weights change nothing: a city built up
 everywhere keeps its streets and cores, and light with no buildings near
-(flares, mines, ships) stays as observed. Along the Nile the fields between
+(flares, mines, ships) stays as observed. Light with nothing built within
+~0.8 km but a town within ~2.5 km (the product's blooming over empty ground)
+is carried onto the town's buildings (source fringe light along the Nile 0.84
+→ 0.41 of observed). Along the Nile the fields between
 villages lose most of their light (texels above 2 nW 21745 → 15393 in
 24.5-27.5° N); totals stay within 1 % (Nile 0.990, Basra 0.998, Chicago
 1.000). `night-viirs-bake --self-test` checks these properties.
