@@ -1351,7 +1351,15 @@ def cloud_cover(now, vis, ir, vis_time, observed, gfs_cloud, gfs_low, aerosol=No
     # at 80 % it made flat plateaus with stepped edges over the night side.
     low_soft = np.asarray(Image.fromarray(np.round(np.clip(gfs_low, 0, 1) * 255).astype(np.uint8))
                           .filter(ImageFilter.GaussianBlur(1.5)), dtype=np.float32) / 255.0
-    gfs, low = upsample(gfs_cloud), upsample(low_soft)
+    # Beyond the mosaic (|lat| > 72.7) the cover is the model's alone, and it
+    # comes as 0, ~0.5 or 1 in whole 0.25 degree cells; near the pole a cell
+    # is 28 x 5 km, so its steps drew rectangular patches and a flat disk
+    # over Antarctica. Smoothed like the low layer, to the equator's ground
+    # resolution (a longitude box of 1/cos(latitude) cells) and ~40 km.
+    gfs_soft = polar_resample(np.round(np.clip(gfs_cloud, 0, 1) * 255).astype(np.uint8))
+    gfs_soft = np.asarray(Image.fromarray(np.pad(gfs_soft, ((0, 0), (6, 6)), mode="wrap"))
+                          .filter(ImageFilter.GaussianBlur(1.5)), dtype=np.float32)[:, 6:-6] / 255.0
+    gfs, low = upsample(gfs_soft), upsample(low_soft)
     # Infrared cannot see warm low cloud: at night the model's low layer
     # stands in for it (never its high cloud, which infrared observes).
     # Where the visible segment is missing by day, the infrared carries it.
