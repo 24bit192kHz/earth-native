@@ -865,8 +865,11 @@ vec3 live_cloud(vec2 map_uv, vec3 n, float slant, vec3 props) {
     // Its spread falls with the mip (~1/sqrt(2) a level for this correlated
     // field), so from afar the cut softens to the observed fraction as for
     // the noise. 0 = no imagery.
-    if (live_cloud_detail()) {
-        float detail = live_cloud_detail_at(map_uv, dx, dy);
+    // Only where the cover is partial (clear sky and full decks cut the same
+    // with or without it), and one tap once a pixel spans the imagery's
+    // texels (the B-spline matters only where they are magnified).
+    if (live_cloud_detail() && cover > 0.01 && cover < 0.99) {
+        float detail = footprint > 2.0 ? textureGrad(clouds_ba, map_uv, dx, dy).r : live_cloud_detail_at(map_uv, dx, dy);
         if (detail > 0.5 / 255.0) {
             float detail_spread = 0.15 * exp2(-0.5 * max(log2(footprint / 2.44), 0.0));
             const float noise_share = 0.6;
