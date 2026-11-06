@@ -86,10 +86,24 @@ def _getmap(server, layer, when, lat0, lon0, lat1, lon1, width, height):
     return grey
 
 
-def _available(server, layer, when, sub_lon):
-    """Whether the layer has an image at `when` (a small probe at the
-    sub-satellite point with real structure, not a blank answer)."""
-    probe = _getmap(server, layer, when, -10, sub_lon - 10, 10, sub_lon + 10, 64, 64)
+def _available(server, layer, when, sub_lon, visible=False):
+    """Whether the layer has an image at `when` (a small probe with real
+    structure, not a blank answer). A visible band is probed where its disk
+    is most sunlit: at the sub-satellite point a dawn disk is still dark,
+    and Himawari's visible band was skipped at 21Z while its eastern half
+    was in daylight (the West Pacific then had only noise)."""
+    lat, lon = 0.0, sub_lon
+    if visible:
+        best = -2.0
+        for la in (-40.0, -20.0, 0.0, 20.0, 40.0):
+            for dl in (-50.0, -25.0, 0.0, 25.0, 50.0):
+                mu = float(_mu_sun(when, np.array(la), np.array(sub_lon + dl)))
+                if mu > best:
+                    best, lat, lon = mu, la, sub_lon + dl
+        if best < DAY_MU:
+            return False
+    lon = (lon + 180.0) % 360.0 - 180.0
+    probe = _getmap(server, layer, when, lat - 10, lon - 10, lat + 10, lon + 10, 64, 64)
     return probe is not None and probe.std() > 2.0
 
 
@@ -184,7 +198,8 @@ def fetch_mosaic(when, log=print, water=None):
     wet = _water(water)
     jobs, used = [], []
     for name, sub_lon, server, vis, ir in SATELLITES:
-        layers = [(kind, layer) for kind, layer in (("vis", vis), ("ir", ir)) if _available(server, layer, when, sub_lon)]
+        layers = [(kind, layer) for kind, layer in (("vis", vis), ("ir", ir))
+                  if _available(server, layer, when, sub_lon, visible=kind == "vis")]
         if not layers:
             log(f"cloud detail: {name} has no imagery at {when:%Y-%m-%d %H:%M}Z")
             continue
@@ -258,7 +273,11 @@ def gaussianise(coded, histogram):
 
 
 def mips(level0):
-    """Means over the texels that have imagery (0 = none), down to 8 wide."""
+    """Means over the texels that have imagery (0 = none), down to 8 wide.
+    A coarse texel is imagery only when all four finer ones are: the
+    renderer reads 2.5 levels up to fade the imagery out before its edge,
+    where filtering blends the zeros in (with 2 of 4 the coarse edge lay
+    outside the fine one and drew dark rings)."""
     levels = [level0]
     current = level0
     while current.shape[1] > 8 and current.shape[0] % 8 == 0 and current.shape[1] % 8 == 0:
@@ -267,7 +286,7 @@ def mips(level0):
         valid = blocks > 0
         count = valid.sum(axis=(1, 3))
         mean = np.where(valid, blocks, 0).sum(axis=(1, 3)) / np.maximum(count, 1)
-        current = np.where(count >= 2, np.clip(np.round(mean), 1, 255), 0).astype(np.uint8)
+        current = np.where(count == 4, np.clip(np.round(mean), 1, 255), 0).astype(np.uint8)
         levels.append(current)
     return levels
 

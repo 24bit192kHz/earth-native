@@ -899,14 +899,23 @@ vec3 live_cloud(vec2 map_uv, vec3 n, float slant, vec4 props) {
     if (live_cloud_detail() && (cover > 0.01 || thin_tau > 0.02) && cover < 0.99) {
         float detail = footprint > 2.0 ? textureGrad(clouds_ba, map_uv, dx, dy).r : live_cloud_detail_at(map_uv, dx, dy);
         if (detail > 0.5 / 255.0) {
+            // Near the imagery's edge a tap blends real structure with the
+            // zeros beyond it, which read as structure far below the mean:
+            // the veil and the cloud were cut away in a dark ring around
+            // every patch of imagery (a mesh over the glint) and along a
+            // straight line where one satellite's band ended. A mip texel
+            // is imagery only when all its finer texels are
+            // (cloud_detail.py), so 2.5 levels up the edge lies 4-8 texels
+            // inside; the imagery fades into the noise before it.
+            float inside = smoothstep(0.3, 0.47, textureLod(clouds_ba, map_uv, max(log2(footprint / 2.44), 0.0) + 2.5).r);
             // The imagery's own streaks shape it below the veil's 20 km.
-            thin_shape = clamp(1.0 + 3.0 * (detail - 0.5), 0.0, 2.5);
+            thin_shape = mix(1.0, clamp(1.0 + 3.0 * (detail - 0.5), 0.0, 2.5), inside);
             float detail_spread = 0.15 * exp2(-0.5 * max(log2(footprint / 2.44), 0.0));
             const float noise_share = 0.6;
             const float norm = 0.8575;          // 1 / sqrt(1 + 0.6^2)
-            field = vec3(0.5 + norm * (detail - 0.5 + noise_share * (field.x - 0.5)),
-                         norm * sqrt(detail_spread * detail_spread + noise_share * noise_share * field.y * field.y),
-                         0.5 + norm * (detail - 0.5 + noise_share * (field.z - 0.5)));
+            field = mix(field, vec3(0.5 + norm * (detail - 0.5 + noise_share * (field.x - 0.5)),
+                                    norm * sqrt(detail_spread * detail_spread + noise_share * noise_share * field.y * field.y),
+                                    0.5 + norm * (detail - 0.5 + noise_share * (field.z - 0.5))), inside);
         }
     }
     // Cut at the (1 - cover) quantile of the whole field (sd 0.15). What the

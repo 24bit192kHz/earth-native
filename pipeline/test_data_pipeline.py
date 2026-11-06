@@ -814,6 +814,27 @@ class CloudDetailTests(unittest.TestCase):
         self.assertEqual(mips[1].shape, (4, 8))
         self.assertEqual(int(mips[1][0, 0]), 200)
         self.assertEqual(int(mips[1][0, 4]), 0)      # under two imaged texels: no data
+        edge = np.full((8, 16), 200, np.uint8)
+        edge[0, 0] = 0                                # three of four imaged: still no data
+        self.assertEqual(int(cloud_detail.mips(edge)[1][0, 0]), 0)
+        self.assertEqual(int(cloud_detail.mips(edge)[1][0, 1]), 200)
+
+    def test_visible_band_is_probed_where_the_disk_is_sunlit(self):
+        boxes = []
+        def fake(server, layer, when, lat0, lon0, lat1, lon1, width, height):
+            boxes.append(((lat0 + lat1) / 2, (lon0 + lon1) / 2))
+            return np.tile(np.arange(64, dtype=np.uint8) * 3, (64, 1))
+        # 21Z: Himawari's sub-point (140.7 E) is before dawn, its east is lit.
+        when = pipeline.datetime(2026, 11, 6, 21, tzinfo=pipeline.timezone.utc)
+        with patch.object(cloud_detail, "_getmap", side_effect=fake):
+            self.assertTrue(cloud_detail._available("s", "vis", when, 140.7, visible=True))
+            self.assertTrue(cloud_detail._available("s", "ir", when, 140.7))
+        self.assertGreater((boxes[0][1] - 140.7) % 360.0, 20.0)   # probed east, in daylight
+        self.assertLess((boxes[0][1] - 140.7) % 360.0, 90.0)
+        self.assertAlmostEqual(boxes[1][1], 140.7)    # infrared at the sub-point
+        midnight = pipeline.datetime(2026, 11, 6, 15, tzinfo=pipeline.timezone.utc)
+        with patch.object(cloud_detail, "_getmap", side_effect=fake):
+            self.assertFalse(cloud_detail._available("s", "vis", midnight, 140.7, visible=True))
 
     def test_payload_round_trips_through_bc4(self):
         rng = np.random.default_rng(5)
