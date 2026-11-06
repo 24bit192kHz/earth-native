@@ -1449,7 +1449,7 @@ def weather():
                         import cloud_detail
                         detail, detail_meta, share = cloud_detail.build(
                             datetime.fromtimestamp(clouds_utc, timezone.utc),
-                            log=lambda message: print(message, file=sys.stderr, flush=True))
+                            log=lambda message: print(message, file=sys.stderr, flush=True), water=water_mask())
                         if share > 0.05:
                             atomic_bytes(generation / "clouds-detail.bc4", detail)
                             atomic_json(generation / "clouds-detail.bc4.json", detail_meta)

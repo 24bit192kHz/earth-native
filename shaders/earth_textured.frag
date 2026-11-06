@@ -762,6 +762,33 @@ vec3 cloud_props(vec2 map_uv) {
     return vec3(16.0 * props.x, props.y, props.z);
 }
 
+// The observed structure (binding 5), B-spline upsampled as the cover is:
+// bilinear, the cut traced its 2.4 km texel grid as straight edges. Texels
+// without imagery are 0; a tap that reaches one returns below the 0.5/255
+// test only where most of the footprint has none.
+float live_cloud_detail_at(vec2 map_uv, vec2 dx, vec2 dy) {
+    vec2 size = vec2(textureSize(clouds_ba, 0));
+    vec2 p = map_uv * size - 0.5;
+    vec2 i = floor(p);
+    vec2 f = p - i;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+    vec2 g0 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0 + (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0;
+    vec2 h0 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0 / g0;
+    vec2 h1 = (f3 / 6.0) / (1.0 - g0);
+    vec2 uv0 = (i + 0.5 - 1.0 + h0) / size;
+    vec2 uv1 = (i + 0.5 + 1.0 + h1) / size;
+    vec2 g1 = 1.0 - g0;
+    float a = textureGrad(clouds_ba, uv0, dx, dy).r;
+    float b = textureGrad(clouds_ba, vec2(uv1.x, uv0.y), dx, dy).r;
+    float c = textureGrad(clouds_ba, vec2(uv0.x, uv1.y), dx, dy).r;
+    float d = textureGrad(clouds_ba, uv1, dx, dy).r;
+    // Any tap without imagery: no structure here (a 0 mixed in would read
+    // as clear sky).
+    if (min(min(a, b), min(c, d)) < 0.5 / 255.0) return 0.0;
+    return g0.y * (g0.x * a + g1.x * b) + g1.y * (g0.x * c + g1.x * d);
+}
+
 // Cubic B-spline upsampling of the ~10 km cover in four bilinear taps.
 // Bilinear alone has kinks on the texel grid, which a sharp cloud edge
 // traces as straight, rectangular outlines.
@@ -829,18 +856,24 @@ vec3 live_cloud(vec2 map_uv, vec3 n, float slant, vec3 props) {
     float texture_weight = 1.0 - smoothstep(3.0, 9.0, min(km_x, km_y));
     field = vec3(0.5 + (field.xz - 0.5) * texture_weight, field.y * texture_weight).xzy;
     // Where the 1 km geostationary imagery saw the same hour, its structure
-    // (standardised over ~7 km: mean 0.5, sd 0.15 like the noise) is where
-    // inside the observed cover the cloud is, down to its 2.4 km texels:
-    // the real cells, streets and edges instead of the noise's. The noise's
-    // fine octave still frays them below that. Its spread falls with the mip
-    // (~1/sqrt(2) a level for this correlated field), so from afar the cut
-    // softens to the observed fraction as for the noise. 0 = no imagery.
+    // (standardised over ~7 km: mean 0.5, sd 0.15 like the noise) says where
+    // inside the observed cover the cloud is, down to its 2.4 km texels: the
+    // real cells, streets and edges instead of the noise's placement. The
+    // noise stays in the sum (weight 0.6 of the imagery's, renormalised to
+    // sd 0.15) as the lumpy texture below the imagery's texels: alone, the
+    // bilinearly magnified imagery cut into flat blobs with straight edges.
+    // Its spread falls with the mip (~1/sqrt(2) a level for this correlated
+    // field), so from afar the cut softens to the observed fraction as for
+    // the noise. 0 = no imagery.
     if (live_cloud_detail()) {
-        float detail = textureGrad(clouds_ba, map_uv, dx, dy).r;
+        float detail = live_cloud_detail_at(map_uv, dx, dy);
         if (detail > 0.5 / 255.0) {
-            float detail_lod = max(log2(footprint / 2.44), 0.0);
-            float fine = (field.x - field.z) * 0.6;
-            field = vec3(detail + fine, 0.15 * exp2(-0.5 * detail_lod), detail);
+            float detail_spread = 0.15 * exp2(-0.5 * max(log2(footprint / 2.44), 0.0));
+            const float noise_share = 0.6;
+            const float norm = 0.8575;          // 1 / sqrt(1 + 0.6^2)
+            field = vec3(0.5 + norm * (detail - 0.5 + noise_share * (field.x - 0.5)),
+                         norm * sqrt(detail_spread * detail_spread + noise_share * noise_share * field.y * field.y),
+                         0.5 + norm * (detail - 0.5 + noise_share * (field.z - 0.5)));
         }
     }
     // Cut at the (1 - cover) quantile of the whole field (sd 0.15). What the

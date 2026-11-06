@@ -443,25 +443,29 @@ if __name__ == "__main__":
 
 
 class CloudDetailTests(unittest.TestCase):
-    def test_structure_keeps_the_cover_quantile_and_marks_no_data(self):
+    def test_structure_marks_flat_areas_and_ranks_bright_cloud(self):
         rng = np.random.default_rng(3)
-        h, w = 64, 128
-        with patch.object(cloud_detail, "HEIGHT", h), patch.object(cloud_detail, "WIDTH", w):
-            # A skewed cumulus field (few bright texels over a dark sea) and a
-            # gap with no imagery.
-            value = np.clip(20 + 200 * (rng.random((h, w)) > 0.9) + rng.normal(0, 4, (h, w)), 0, 255).astype(np.uint8)
-            band = np.ones((h, w), np.uint8)
-            band[:, :16] = 0
-            coded = cloud_detail.standardise(value, band)
-        self.assertTrue((coded[:, :16] == 0).all())
-        valid = coded[:, 16:].astype(np.float32) / 255
-        self.assertTrue((valid > 0).all())
-        # Gaussianised: a cut at the normal quantile for 10 % cover keeps ~10 %.
-        threshold = 0.5 + 0.15 * 1.2816
-        self.assertAlmostEqual(float((valid > threshold).mean()), 0.10, delta=0.04)
-        # ... and the cloudy texels are the bright ones of the imagery.
-        bright = value[:, 16:] > 120
-        self.assertGreater(float((valid > threshold)[bright].mean()), 0.8)
+        # A skewed cumulus field (few bright texels over a dark sea) beside a
+        # flat deck with JPEG-like noise.
+        cumulus = np.clip(20 + 200 * (rng.random((64, 64)) > 0.9) + rng.normal(0, 4, (64, 64)), 0, 255)
+        deck = np.clip(180 + rng.normal(0, 2, (64, 64)), 0, 255)
+        z, sd = cloud_detail._structure(np.hstack([cumulus, deck]).astype(np.uint8))
+        self.assertTrue((sd[8:-8, 72:-8] < cloud_detail.STRUCTURE_SD).all())     # the deck: no data
+        self.assertGreater(float((sd[8:-8, 8:56] > cloud_detail.STRUCTURE_SD).mean()), 0.95)
+        bright = cumulus[8:-8, 8:56] > 120
+        self.assertGreater(float(z[8:-8, 8:56][bright].mean()), 1.0)
+
+    def test_gaussianised_structure_keeps_the_cover_quantile(self):
+        rng = np.random.default_rng(4)
+        # Skewed codes (z-scores of a cumulus field), 0 = no data.
+        z = np.where(rng.random(20000) > 0.9, 2.5, -0.3) + rng.normal(0, 0.2, 20000)
+        coded = np.clip(np.round((0.5 + 0.15 * z) * 255), 1, 255).astype(np.uint8)
+        coded[:2000] = 0
+        out = cloud_detail.gaussianise(coded, np.bincount(coded, minlength=256).astype(float))
+        self.assertTrue((out[:2000] == 0).all())
+        valid = out[2000:].astype(np.float32) / 255
+        # A cut at the normal quantile for 10 % cover keeps ~10 %.
+        self.assertAlmostEqual(float((valid > 0.5 + 0.15 * 1.2816).mean()), 0.10, delta=0.03)
 
     def test_mips_average_only_imaged_texels(self):
         level = np.zeros((8, 16), np.uint8)

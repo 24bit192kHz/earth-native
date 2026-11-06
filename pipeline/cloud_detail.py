@@ -131,16 +131,58 @@ def _tiles_for(sub_lon):
     return out
 
 
-def fetch_mosaic(when, log=print):
-    """Brightness mosaic (uint8, 0 = no data) and the band of each texel
-    (0 none, 1 visible, 2 infrared), for the imagery at `when`."""
+MARGIN = 16                      # pixels fetched around each tile for its own standardisation
+# A texel's ~7 km neighbourhood must vary by this much (DN sd) to carry
+# structure; flatter (open sea, a uniform deck, smooth infrared) is no data,
+# and the renderer's noise carries it: standardised, JPEG noise in a uniform
+# night deck became a field of random holes.
+STRUCTURE_SD = 7.0
+
+
+def _structure(image):
+    """Local z-score of a tile (with its margin) and its local sd."""
+    v = image.astype(np.float32)
+    s1, s2 = v, v * v
+    for _ in range(2):           # two box passes ~ Gaussian
+        for axis in (0, 1):
+            s1, s2 = _box_clamped(s1, STANDARDISE_PX, axis), _box_clamped(s2, STANDARDISE_PX, axis)
+    sd = np.sqrt(np.maximum(s2 - s1 * s1, 0.0))
+    return (v - s1) / np.sqrt(sd * sd + FLOOR_DN * FLOOR_DN), sd
+
+
+def _box_clamped(a, radius, axis):
+    pad = [(0, 0), (0, 0)]
+    pad[axis] = (radius, radius)
+    padded = np.pad(a, pad, mode="edge")
+    c = np.cumsum(padded, axis=axis, dtype=np.float64)
+    c = np.concatenate([np.zeros_like(c.take([0], axis=axis)), c], axis=axis)
+    n = 2 * radius + 1
+    return ((c.take(np.arange(n, c.shape[axis]), axis=axis) - c.take(np.arange(0, c.shape[axis] - n), axis=axis)) / n).astype(np.float32)
+
+
+def _water(water):
+    """Open water at the detail grid from the weather's 4096x2048 mask (nearest)."""
+    if water is None:
+        return None
+    ry, rx = HEIGHT // water.shape[0], WIDTH // water.shape[1]
+    return water.astype(bool), ry, rx
+
+
+def fetch_mosaic(when, log=print, water=None):
+    """Structure (z-scores coded 0.5 + 0.15 z, uint8; 0 = none) and its
+    histogram, from the imagery at `when`. Each tile is standardised on its
+    own satellite's image (with a margin) before the mosaic, so the seam
+    between two satellites carries no brightness step. By day the visible
+    band is used over water only: over land, bright ground (deserts, salt
+    lakes) outranked cloud and drew white polygons; the infrared window (it
+    sees cloud as colder than the ground) takes land by day and everything
+    by night."""
     when = when.astimezone(timezone.utc).replace(second=0, microsecond=0)
     when -= timedelta(minutes=when.minute % 10)
     best = np.full((HEIGHT, WIDTH), 255, np.uint8)        # central angle, degrees
-    value = np.zeros((HEIGHT, WIDTH), np.uint8)
-    band = np.zeros((HEIGHT, WIDTH), np.uint8)
-    jobs = []
-    used = []
+    coded = np.zeros((HEIGHT, WIDTH), np.uint8)
+    wet = _water(water)
+    jobs, used = [], []
     for name, sub_lon, server, vis, ir in SATELLITES:
         layers = [(kind, layer) for kind, layer in (("vis", vis), ("ir", ir)) if _available(server, layer, when, sub_lon)]
         if not layers:
@@ -154,85 +196,52 @@ def fetch_mosaic(when, log=print):
             lons = lon_left + (np.arange(0, TILE, 64) + 32) * DEG
             mu = _mu_sun(when, lats[:, None], lons[None, :])
             for kind, layer in layers:
-                if (kind == "vis" and (mu >= DAY_MU).any()) or (kind == "ir" and (mu < DAY_MU).any()):
+                # Visible tiles only where some of it is daylit; infrared everywhere
+                # (land by day, all by night).
+                if kind == "ir" or (mu >= DAY_MU).any():
                     jobs.append((name, sub_lon, server, kind, layer, r, c))
 
     def one(job):
         name, sub_lon, server, kind, layer, r, c = job
-        lat_top = 90 - r * TILE * DEG
-        lon_left = -180 + c * TILE * DEG
-        image = _getmap(server, layer, when, lat_top - TILE * DEG, lon_left, lat_top, lon_left + TILE * DEG, TILE, TILE)
+        lat_top = 90 - (r * TILE - MARGIN) * DEG
+        lon_left = -180 + (c * TILE - MARGIN) * DEG
+        span = (TILE + 2 * MARGIN) * DEG
+        image = _getmap(server, layer, when, lat_top - span, lon_left, lat_top, lon_left + span,
+                        TILE + 2 * MARGIN, TILE + 2 * MARGIN)
         return job, image
 
     with cf.ThreadPoolExecutor(6) as pool:
         for job, image in pool.map(one, jobs):
-            if image is None or image.shape != (TILE, TILE):
+            if image is None or image.shape != (TILE + 2 * MARGIN, TILE + 2 * MARGIN):
                 continue
             name, sub_lon, server, kind, layer, r, c = job
+            z, sd = _structure(image)
+            z, sd, image = (x[MARGIN:-MARGIN, MARGIN:-MARGIN] for x in (z, sd, image))
             y0, x0 = r * TILE, c * TILE
             lat = 90 - (y0 + np.arange(TILE) + 0.5) * DEG
             lon = -180 + (x0 + np.arange(TILE) + 0.5) * DEG
             angle = _central_deg(lat[:, None], lon[None, :], sub_lon)
             mu = _mu_sun(when, lat[:, None], lon[None, :])
-            usable = (image > FLOOR_DN) & (angle < MAX_CENTRAL_DEG) & (np.abs(lat[:, None]) < LAT_LIMIT)
-            usable &= (mu >= DAY_MU) if kind == "vis" else (mu < DAY_MU)
+            usable = (image > FLOOR_DN) & (angle < MAX_CENTRAL_DEG) & (np.abs(lat[:, None]) < LAT_LIMIT) & (sd > STRUCTURE_SD)
+            day = mu >= DAY_MU
+            if wet is not None:
+                mask, ry, rx = wet
+                sea = mask[(y0 + np.arange(TILE)) // ry][:, (x0 + np.arange(TILE)) // rx]
+            else:
+                sea = np.ones((TILE, TILE), bool)
+            usable &= (day & sea) if kind == "vis" else ~(day & sea)
             take = usable & (angle < best[y0:y0 + TILE, x0:x0 + TILE])
             best[y0:y0 + TILE, x0:x0 + TILE][take] = np.minimum(angle[take], 254).astype(np.uint8)
-            value[y0:y0 + TILE, x0:x0 + TILE][take] = image[take]
-            band[y0:y0 + TILE, x0:x0 + TILE][take] = 1 if kind == "vis" else 2
+            coded[y0:y0 + TILE, x0:x0 + TILE][take] = np.clip(
+                np.round((0.5 + 0.15 * np.clip(z[take], -3.2, 3.2)) * 255), 1, 255).astype(np.uint8)
     log(f"cloud detail: {len(jobs)} tiles at {when:%Y-%m-%d %H:%M}Z from {', '.join(used) or 'no satellite'}; "
-        f"{(band > 0).mean() * 100:.0f} % of the map")
-    return value, band
-
-
-def _box(a, radius, axis):
-    """Mean over a (2 radius + 1) box along `axis` (wrapping in longitude)."""
-    if axis == 1:
-        padded = np.concatenate([a[:, -radius:], a, a[:, :radius]], 1)
-    else:
-        padded = np.concatenate([a[:1].repeat(radius, 0), a, a[-1:].repeat(radius, 0)], 0)
-    c = np.cumsum(padded, axis=axis, dtype=np.float64)
-    c = np.concatenate([np.zeros_like(c.take([0], axis=axis)), c], axis=axis)
-    n = 2 * radius + 1
-    hi = c.take(np.arange(n, c.shape[axis]), axis=axis)
-    lo = c.take(np.arange(0, c.shape[axis] - n), axis=axis)
-    return ((hi - lo) / n).astype(np.float32)
-
-
-def standardise(value, band):
-    """Local structure, mean 0.5 and sd 0.15 within ~7 km; 0 where there is
-    no imagery. Infrared is inverted to coldness by the servers already
-    (cold = bright), so both bands read 'brighter = more cloud'."""
-    out = np.zeros((HEIGHT, WIDTH), np.uint8)
-    histogram = np.zeros(256, np.float64)
-    strip, margin = 512, 8 * STANDARDISE_PX
-    for y0 in range(0, HEIGHT, strip):
-        a0, a1 = max(y0 - margin, 0), min(y0 + strip + margin, HEIGHT)
-        v = value[a0:a1].astype(np.float32)
-        valid = (band[a0:a1] > 0).astype(np.float32)
-        w = valid
-        s1, s2, sw = v * w, v * v * w, w
-        for _ in range(2):       # two box passes ~ Gaussian
-            for axis in (0, 1):
-                s1, s2, sw = (_box(s1, STANDARDISE_PX, axis), _box(s2, STANDARDISE_PX, axis),
-                              _box(sw, STANDARDISE_PX, axis))
-        mean = s1 / np.maximum(sw, 1e-6)
-        var = np.maximum(s2 / np.maximum(sw, 1e-6) - mean * mean, 0.0)
-        z = (v - mean) / np.sqrt(var + FLOOR_DN * FLOOR_DN)
-        coded = np.clip(np.round((0.5 + 0.15 * np.clip(z, -3.2, 3.2)) * 255), 1, 255)
-        coded[(valid < 0.5) | (sw < 0.5)] = 0
-        rows = slice(y0 - a0, y0 - a0 + min(strip, HEIGHT - y0))
-        block = coded[rows].astype(np.uint8)
-        # Where there is structure (broken cloud, edges): the texels the cut
-        # will sort.
-        structured = (block > 0) & (var[rows] > 4 * FLOOR_DN * FLOOR_DN)
-        histogram += np.bincount(block[structured], minlength=256)
-        out[y0:min(y0 + strip, HEIGHT)] = block
-    # Broken cumulus is skewed (a few bright texels over a darker sea): a
-    # cut at a normal quantile then found too few cloudy texels (Coral Sea,
-    # 12 degree lens: 1.9 % cloud for a 5 % cover). Map the structured
-    # texels' distribution onto the normal one the renderer assumes.
-    return gaussianise(out, histogram)
+        f"structure on {(coded > 0).mean() * 100:.0f} % of the map")
+    histogram = np.bincount(coded.ravel(), minlength=256).astype(np.float64)
+    # Broken cumulus is skewed (a few bright texels over a darker sea): a cut
+    # at a normal quantile then found too few cloudy texels (Coral Sea, 12
+    # degree lens: 1.9 % cloud for a 5 % cover). Map the distribution onto
+    # the normal one the renderer assumes.
+    return gaussianise(coded, histogram)
 
 
 def gaussianise(coded, histogram):
@@ -280,9 +289,8 @@ def write(path, coded, when):
         "layout": "equirectangular", "mips": entries}
 
 
-def build(when, log=print):
-    """(payload, sidecar dict, share of the map covered) for imagery at `when`."""
-    value, band = fetch_mosaic(when, log)
-    coverage = float((band > 0).mean())
-    payload, meta = write(None, standardise(value, band), when)
-    return payload, meta, coverage
+def build(when, log=print, water=None):
+    """(payload, sidecar dict, share of the map with structure) for imagery at `when`."""
+    coded = fetch_mosaic(when, log, water)
+    payload, meta = write(None, coded, when)
+    return payload, meta, float((coded > 0).mean())
