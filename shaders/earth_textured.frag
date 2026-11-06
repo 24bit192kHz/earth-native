@@ -104,8 +104,18 @@ const float surface_saturation = 1.0;
 // --- Atmosphere (src/sky.rs) ---------------------------------------------
 const float R_GROUND = 6378.137;
 const float R_TOP = 6478.137;
-const vec3 RAYLEIGH_SCATTERING = vec3(7.117000e-3, 1.374500e-2, 3.323300e-2);
-const float RAYLEIGH_SCALE = 8.0;
+const vec3 RAYLEIGH_SCATTERING = vec3(6.767600e-3, 1.307020e-2, 3.160150e-2);
+// Air stacked as the US Standard Atmosphere 1976 (src/sky.rs air_density):
+// scale height 9.3 km to 11 km, 6.4 km to 47 km, 7.9 km above.
+float air_density(float h) {
+    return exp(-(h * (1.0 / 9.3) + max(h - 11.0, 0.0) * (1.0 / 6.4 - 1.0 / 9.3) + max(h - 47.0, 0.0) * (1.0 / 7.9 - 1.0 / 6.4)));
+}
+const float AIR_COLUMN = 8.413026;
+// Column above a height below 47 km (cloud tops), km of sea-level air.
+float air_column_above(float h) {
+    float d = air_density(h);
+    return h < 11.0 ? 9.3 * (d - 0.306421) + 1.962741 : 6.4 * (d - 0.001105126) + 0.00871985;
+}
 const vec3 OZONE_ABSORPTION = vec3(2.785000e-3, 1.779000e-3, 0.000000e0);
 // Aerosol optical depth 0.18 at 550 nm, Angstrom 0.5, scale height 3.0 km:
 // boundary-layer haze plus the free troposphere's. With all of it under a
@@ -355,7 +365,7 @@ void march(vec3 origin, vec3 direction, float t0, float t1, float dense, int ste
         previous = t;
         float r = length(p);
         float h = r - R_GROUND;
-        float rayleigh_density = exp(-max(h, 0.0) / RAYLEIGH_SCALE);
+        float rayleigh_density = air_density(max(h, 0.0));
         float aerosol_density = exp(-max(h, 0.0) / AEROSOL_SCALE);
         float ozone_density = max(1.0 - abs(h - 25.0) / 15.0, 0.0);
         vec3 rayleigh = RAYLEIGH_SCATTERING * rayleigh_density;
@@ -1836,7 +1846,7 @@ void main() {
         // Add the difference: two-stream forward fractions (Rayleigh 1/2,
         // aerosol 0.91 x its albedo) match that solution to ~5 % near nadir
         // and ~10 % at 70 degrees.
-        vec3 forward_depth = 0.5 * RAYLEIGH_SCATTERING * RAYLEIGH_SCALE
+        vec3 forward_depth = 0.5 * RAYLEIGH_SCATTERING * AIR_COLUMN
             + (0.91 * AEROSOL_ALBEDO * AEROSOL_SCALE) * aerosol_extinction_at(normal);
         ground += (exp(forward_depth / max(view_cos, 0.2)) - 1.0)
             * (ground - GROUND_HAZE_ALBEDO * (sun_beam * max(mu_sun, 0.0) + sky));
@@ -1961,7 +1971,7 @@ void main() {
             // forward, in their colour, not the grey 0.12 of the table. The
             // haze over a cloud is the climatological one: little of the
             // load is above the tops, and the local fetch cost 8 registers.
-            vec3 above_forward = 0.5 * RAYLEIGH_SCATTERING * RAYLEIGH_SCALE * exp(-props.x / RAYLEIGH_SCALE)
+            vec3 above_forward = 0.5 * RAYLEIGH_SCATTERING * air_column_above(props.x)
                 + (0.91 * AEROSOL_ALBEDO * AEROSOL_SCALE) * AEROSOL_EXTINCTION * exp(-props.x / AEROSOL_SCALE);
             cloud_day += (exp(above_forward / max(view_mu, 0.2)) - 1.0)
                 * (cloud_day - GROUND_HAZE_ALBEDO * (cloud_sun * max(cloud_mu, 0.0) + cloud_sky));

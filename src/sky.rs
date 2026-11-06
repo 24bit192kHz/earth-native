@@ -13,8 +13,9 @@
 //! the limb and the far haze cyan.
 //!
 //! Constituents:
-//! - air: Rayleigh scattering (Bodhaine et al. 1999 dispersion, 13.56e-3 /km
-//!   at 550 nm), scale height 8 km;
+//! - air: Rayleigh scattering (Bodhaine et al. 1999 dispersion), vertical
+//!   optical depth 0.057/0.110/0.266, stacked as the US Standard Atmosphere
+//!   1976 (`air_density`);
 //! - ozone: Chappuis-band absorption (Serdyuchenko/Gorshelev 2013 cross
 //!   sections at 223 K), a 25 km-peaked layer (tent, 15 km half width) of
 //!   ~300 DU column;
@@ -29,8 +30,43 @@ use std::f64::consts::PI;
 pub const GROUND_KM: f64 = 6_378.137;
 pub const TOP_KM: f64 = GROUND_KM + 100.0;
 
-pub const RAYLEIGH_SCATTERING: [f64; 3] = [7.117e-3, 13.745e-3, 33.233e-3];
-pub const RAYLEIGH_SCALE_KM: f64 = 8.0;
+/// Sea-level coefficients, for the vertical optical depth the former single
+/// 8 km exponential had (7.117/13.745/33.233e-3 per km x 8 km) over the
+/// 8.413 km column of `air_density`.
+pub const RAYLEIGH_SCATTERING: [f64; 3] = [6.7676e-3, 1.30702e-2, 3.16015e-2];
+/// Air density relative to sea level is a piecewise exponential through the
+/// US Standard Atmosphere 1976 (within 5 % to 45 km): scale height 9.3 km in
+/// the troposphere, 6.4 km through the cold tropopause and stratosphere,
+/// 7.9 km above 47 km. One 8 km exponential put twice the real air at
+/// 40-60 km, so the limb glow faded over 6.7 km of height where the
+/// registered ISS photo ISS075-E-198901 fades over 5.6 km.
+pub const AIR_SCALE_KM: [f64; 3] = [9.3, 6.4, 7.9];
+pub const AIR_BREAK_KM: [f64; 2] = [11.0, 47.0];
+
+pub fn air_density(h: f64) -> f64 {
+    let h = h.max(0.0);
+    let [h0, h1, h2] = AIR_SCALE_KM;
+    let [b0, b1] = AIR_BREAK_KM;
+    (-(h / h0 + (h - b0).max(0.0) * (1.0 / h1 - 1.0 / h0) + (h - b1).max(0.0) * (1.0 / h2 - 1.0 / h1))).exp()
+}
+
+/// Column of air above `h` up to the top of the atmosphere, in km of
+/// sea-level air (8.413 from the ground).
+pub fn air_column_above(h: f64) -> f64 {
+    let h = h.max(0.0);
+    let [h0, h1, h2] = AIR_SCALE_KM;
+    let [b0, b1] = AIR_BREAK_KM;
+    let top = air_density(TOP_KM - GROUND_KM);
+    let above_b1 = h2 * (air_density(b1) - top);
+    let above_b0 = h1 * (air_density(b0) - air_density(b1)) + above_b1;
+    if h < b0 {
+        h0 * (air_density(h) - air_density(b0)) + above_b0
+    } else if h < b1 {
+        h1 * (air_density(h) - air_density(b1)) + above_b1
+    } else {
+        h2 * (air_density(h) - top)
+    }
+}
 pub const OZONE_ABSORPTION: [f64; 3] = [2.785e-3, 1.779e-3, 0.0];
 pub const OZONE_PEAK_KM: f64 = 25.0;
 pub const OZONE_HALF_WIDTH_KM: f64 = 15.0;
@@ -75,7 +111,7 @@ struct Medium {
 
 fn medium(h: f64) -> Medium {
     let h = h.max(0.0);
-    let dr = (-h / RAYLEIGH_SCALE_KM).exp();
+    let dr = air_density(h);
     let dm = (-h / AEROSOL_SCALE_KM).exp();
     let dozone = (1.0 - (h - OZONE_PEAK_KM).abs() / OZONE_HALF_WIDTH_KM).max(0.0);
     let (ms, me) = (aerosol_scattering(), aerosol_extinction());
@@ -492,13 +528,33 @@ mod tests {
         // Rayleigh (0.057/0.110/0.266) + aerosol + ozone (~0.04/0.03/0).
         let aerosol = aerosol_extinction().map(|b| b * AEROSOL_SCALE_KM);
         for c in 0..3 {
-            let rayleigh = RAYLEIGH_SCATTERING[c] * RAYLEIGH_SCALE_KM;
+            let rayleigh = RAYLEIGH_SCATTERING[c] * air_column_above(0.0);
             let ozone = OZONE_ABSORPTION[c] * OZONE_HALF_WIDTH_KM;
             let expected = rayleigh + aerosol[c] + ozone;
             assert!((tau[c] / expected - 1.0).abs() < 0.01, "channel {c}: {} vs {expected}", tau[c]);
         }
         // The green band's effective wavelength is 545 nm.
         assert!((aerosol[1] / AEROSOL_OPTICAL_DEPTH_550 - 1.0).abs() < 0.005);
+    }
+
+    #[test]
+    fn air_follows_the_standard_atmosphere() {
+        // US Standard Atmosphere 1976, density over sea level.
+        for &(h, rho) in &[(5.0, 0.6012), (10.0, 0.3376), (15.0, 0.1590), (20.0, 0.07258), (25.0, 0.03261),
+                           (30.0, 0.01503), (40.0, 0.003228), (50.0, 8.36e-4)] {
+            let tolerance = if h < 45.0 { 0.06 } else { 0.2 };
+            assert!((air_density(h) / rho - 1.0).abs() < tolerance, "{h} km: {} vs {rho}", air_density(h));
+        }
+        assert!((air_column_above(0.0) - 8.413).abs() < 0.005, "{}", air_column_above(0.0));
+        // The vertical optical depth is the former 8 km exponential's.
+        assert!((RAYLEIGH_SCATTERING[1] * air_column_above(0.0) / (13.745e-3 * 8.0) - 1.0).abs() < 1e-4);
+        // The column above matches a direct sum.
+        for &h in &[0.0, 3.0, 11.0, 20.0, 47.0, 60.0] {
+            let steps = 20_000;
+            let dz = (TOP_KM - GROUND_KM - h) / steps as f64;
+            let sum: f64 = (0..steps).map(|i| air_density(h + (i as f64 + 0.5) * dz) * dz).sum();
+            assert!((air_column_above(h) / sum - 1.0).abs() < 1e-4, "{h}: {} vs {sum}", air_column_above(h));
+        }
     }
 
     #[test]
@@ -536,6 +592,12 @@ mod tests {
         let shader = include_str!("../shaders/earth_textured.frag");
         let vec3 = |v: [f64; 3]| format!("vec3({:.6e}, {:.6e}, {:.6e})", v[0], v[1], v[2]);
         assert!(shader.contains(&format!("RAYLEIGH_SCATTERING = {};", vec3(RAYLEIGH_SCATTERING))), "Rayleigh");
+        let [h0, h1, h2] = AIR_SCALE_KM;
+        let [b0, b1] = AIR_BREAK_KM;
+        assert!(shader.contains(&format!("exp(-(h * (1.0 / {h0:?}) + max(h - {b0:?}, 0.0) * (1.0 / {h1:?} - 1.0 / {h0:?}) + max(h - {b1:?}, 0.0) * (1.0 / {h2:?} - 1.0 / {h1:?})))")), "air density");
+        assert!(shader.contains(&format!("AIR_COLUMN = {:.6};", air_column_above(0.0))), "air column {:.6}", air_column_above(0.0));
+        assert!(shader.contains(&format!("{h0:?} * (d - {:.6}) + {:.6}", air_density(b0), air_column_above(b0))), "column above {:.6} {:.6}", air_density(b0), air_column_above(b0));
+        assert!(shader.contains(&format!("{h1:?} * (d - {:.9}) + {:.8}", air_density(b1), air_column_above(b1))), "column above b1 {:.9} {:.8}", air_density(b1), air_column_above(b1));
         assert!(shader.contains(&format!("OZONE_ABSORPTION = {};", vec3(OZONE_ABSORPTION))), "ozone");
         assert!(shader.contains(&format!("AEROSOL_EXTINCTION = {};", vec3(aerosol_extinction()))), "aerosol {}", vec3(aerosol_extinction()));
         assert!(shader.contains(&format!("AEROSOL_ALBEDO = {AEROSOL_ALBEDO:?};")), "albedo");
