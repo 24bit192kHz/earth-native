@@ -11,7 +11,7 @@
 //    mip pyramid, the far field from the bright sources analytically so it
 //    stays continuous across monitors;
 //  - natural vignetting (cos^4, partly corrected as a camera profile does);
-//  - a filmic response, mild saturation and dithered 8-bit output with
+//  - a filmic response, channel mixing and dithered 8-bit output with
 //    exposure-dependent sensor noise.
 
 layout(location = 0) noperspective in vec2 in_uv;
@@ -138,22 +138,21 @@ void main() {
     float cos_axis = ray.z;
     colour *= mix(1.0, cos_axis * cos_axis * cos_axis * cos_axis, 0.4);
 
-    // Camera colour rendering. The sensor's green channel reaches into the
-    // blue (and its blue into the green), and the raw conversion only partly
-    // undoes it: Rayleigh blue comes out azure, open water a little teal.
-    // Rows sum to one, so greys stay grey. Half the crosstalk calibrated on
-    // the (remastered) cosma footage: with it and a 1.3 saturation, open
-    // ocean read red/green 0.35-0.38 in linear light where the camera's own
-    // JPEG (ISS075-E-198901) and DSCOVR EPIC natural colour read 0.50-0.58
-    // at the same blue/green (1.75-1.95), and land turned pink. Now 0.48-0.51
-    // and 1.85-1.98, land red/green 1.35 (EPIC 1.37).
+    // Camera colour rendering. A camera records deep blues less saturated
+    // than the scene's colorimetric colour (the open sea, ~2.4 blue/green in
+    // scene light, reads 1.85 in the Z 9's JPEGs and 1.75 in EPIC): the
+    // channels share a little light. Rows sum to one, so greys stay grey.
+    // Fitted, with no extra saturation, to raw ISS075 JPEGs once the haze
+    // over the ground was right (earth_textured.frag, forward scatter):
+    // Sahara red/green 1.40 and 1.27, blue/green 0.86 and 0.87 (photos
+    // 1.40/0.85 and 1.26/0.88); eastern Pacific sea 0.44/1.94 (0.50/1.85).
     float grade = post.tone.y;
-    colour = vec3(colour.r, mix(colour.g, colour.b, 0.1 * grade), mix(colour.b, colour.g, 0.05 * grade));
+    colour = vec3(mix(colour.r, colour.g, 0.05 * grade), mix(colour.g, colour.b, 0.1 * grade), mix(colour.b, colour.g, 0.2 * grade));
 
-    // Photographic grade: contrast in log space around mid-grey and a mild
-    // saturation boost (1.1, a camera's standard picture style; the "vivid"
-    // 1.3 of the processed Earth Observation frames over-saturated sea and
-    // land against raw camera JPEGs and EPIC), then the film curve.
+    // Photographic grade: contrast in log space around mid-grey, no extra
+    // saturation (the "vivid" 1.3 of processed Earth Observation frames, then
+    // 1.1, over-saturated sea and land against raw camera JPEGs once the
+    // haze was right), then the film curve.
     float scene_luma = max(dot(colour, vec3(0.2126, 0.7152, 0.0722)), 1.0e-6);
     float contrast = mix(1.0, post.tone.x, grade);
     colour *= pow(min(scene_luma, 1.0e3) / 0.18, contrast - 1.0);
@@ -161,7 +160,7 @@ void main() {
     // Past clipping a sensor's channels saturate together: highlights run
     // to white. Without this an overexposed twilight arc kept its hue and
     // printed hard yellow and cyan lines where one channel was absent.
-    float saturation = mix(1.0, 1.1, grade) * (1.0 - smoothstep(1.0, 6.0, scene_luma));
+    float saturation = 1.0 - smoothstep(1.0, 6.0, scene_luma);
     colour = max(mix(vec3(scene_luma), colour, saturation), vec3(0.0));
     colour = camera_curve(colour);
     float luma = dot(colour, vec3(0.2126, 0.7152, 0.0722));

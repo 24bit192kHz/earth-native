@@ -109,6 +109,8 @@ const vec3 AEROSOL_EXTINCTION = vec3(5.562149e-2, 6.027460e-2, 6.708204e-2);
 const float AEROSOL_ALBEDO = 0.94;
 const float AEROSOL_SCALE = 3.0;
 const float AEROSOL_G = 0.68;
+// The ground albedo the multiple-scattering table was baked with (src/sky.rs).
+const float GROUND_HAZE_ALBEDO = 0.12;
 const float SUN_ANGULAR_RADIUS = 0.004654;
 const float MOON_ANGULAR_RADIUS = 0.004516;
 
@@ -1542,6 +1544,20 @@ void main() {
         vec3 glint = cox_munk_glint(normal, sun, ray) * sun_beam * ((1.0 - cloud_shadow) * calm);
         glint = mix(vec3(dot(glint, vec3(0.2126, 0.7152, 0.0722))), glint, 0.75);
         ground += water * (glint + fresnel * sky * (1.0 + 1.5 * (1.0 - view_cos)));
+        // Light the ground reflects and the air then scatters forward still
+        // reaches the camera from about the same place, in the ground's own
+        // colour, but the march's transmittance removes it as if absorbed;
+        // the multiple-scattering table gives it back only as the haze of a
+        // grey 0.12 ground (src/sky.rs GROUND_ALBEDO). From orbit the
+        // Sahara read blue/green 1.02 where a successive-orders solution of
+        // this same atmosphere gives 0.89, and the open sea was too bright.
+        // Add the difference: two-stream forward fractions (Rayleigh 1/2,
+        // aerosol 0.91 x its albedo) match that solution to ~5 % near nadir
+        // and ~10 % at 70 degrees.
+        vec3 forward_depth = 0.5 * RAYLEIGH_SCATTERING * RAYLEIGH_SCALE
+            + (0.91 * AEROSOL_ALBEDO * AEROSOL_SCALE) * aerosol_extinction_at(normal);
+        ground += (exp(forward_depth / max(view_cos, 0.2)) - 1.0)
+            * (ground - GROUND_HAZE_ALBEDO * (sun_beam * max(mu_sun, 0.0) + sky));
 
         // Night: moonlight, starlight/airglow and city lights.
         vec3 moon_beam = light_transmittance(r_ground, mu_moon, MOON_ANGULAR_RADIUS) * moon_irradiance;
@@ -1647,9 +1663,18 @@ void main() {
             vec3 cloud_sky = sky_irradiance_at(r_cloud, cloud_mu) * sun_irradiance;
             vec3 cloud_moon = light_transmittance(r_cloud, cloud_moon_mu, MOON_ANGULAR_RADIUS) * moon_irradiance;
             float cloud_night = 1.0 - smoothstep(-0.12, 0.0, cloud_mu);
-            vec3 cloud_colour = cloud_albedo * (cloud_sun * cloud_lambert * relief_light + 0.6 * cloud_sky
-                + (cloud_moon * max(cloud_moon_mu, 0.0) * moon_relief + NIGHT_SKY_IRRADIANCE)
-                    * NIGHT_TINT * night_gain(cloud_mu));
+            vec3 cloud_day = cloud_albedo * (cloud_sun * cloud_lambert * relief_light + 0.6 * cloud_sky);
+            // As for the ground: the air above the tops scatters their light
+            // forward, in their colour, not the grey 0.12 of the table. The
+            // haze over a cloud is the climatological one: little of the
+            // load is above the tops, and the local fetch cost 8 registers.
+            vec3 above_forward = 0.5 * RAYLEIGH_SCATTERING * RAYLEIGH_SCALE * exp(-props.x / RAYLEIGH_SCALE)
+                + (0.91 * AEROSOL_ALBEDO * AEROSOL_SCALE) * AEROSOL_EXTINCTION * exp(-props.x / AEROSOL_SCALE);
+            cloud_day += (exp(above_forward / max(view_mu, 0.2)) - 1.0)
+                * (cloud_day - GROUND_HAZE_ALBEDO * (cloud_sun * max(cloud_mu, 0.0) + cloud_sky));
+            vec3 cloud_colour = cloud_day
+                + cloud_albedo * (cloud_moon * max(cloud_moon_mu, 0.0) * moon_relief + NIGHT_SKY_IRRADIANCE)
+                    * NIGHT_TINT * night_gain(cloud_mu);
             if (cloud_night > 0.0) {
                 // Thunderstorm lightning as seen from orbit: the flash lights the
                 // cloud from inside, so it takes the cloud's own shape,

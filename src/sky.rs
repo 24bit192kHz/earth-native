@@ -541,6 +541,7 @@ mod tests {
         assert!(shader.contains(&format!("AEROSOL_ALBEDO = {AEROSOL_ALBEDO:?};")), "albedo");
         assert!(shader.contains(&format!("AEROSOL_SCALE = {AEROSOL_SCALE_KM:?};")), "scale");
         assert!(shader.contains(&format!("AEROSOL_G = {AEROSOL_G:?};")), "g");
+        assert!(shader.contains(&format!("GROUND_HAZE_ALBEDO = {GROUND_ALBEDO:?};")), "multiple-scattering ground albedo");
     }
 
     #[test]

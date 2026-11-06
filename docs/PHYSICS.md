@@ -56,6 +56,24 @@ lunar shadow falls over Mexico and Texas as in the DSCOVR/EPIC image of that day
   blue, where ISS footage shows a pale haze layer under the blue (limb R/G at
   half its peak brightness 0.20-0.58 in three videos). Units: a white
   Lambertian surface under a zenith Sun at 1 AU is 1.
+- **Light reflected and then scattered forward:** the march's
+  transmittance removes everything the air scatters out of a view ray, and
+  the multiple-scattering table returns the part that came from the ground
+  only as the haze of a grey 0.12 ground. In reality most of the light the
+  ground reflects and the air then scatters forward still reaches the camera
+  from about the same place, in the ground's colour. The shader adds the
+  difference, `(exp(τ_fwd/μ) − 1) × (L_ground − 0.12 E)`, with two-stream
+  forward fractions (Rayleigh ½, aerosol 0.91 × its albedo), for the ground
+  and, through the air above them, for cloud tops. Against a
+  successive-orders radiative-transfer solution of the same atmosphere
+  (scalar, plane-parallel, Lambertian ground) the term is within ~5 % near
+  nadir and ~10 % at 70°. From DSCOVR's distance the Sahara's blue/green
+  went from 1.02 to 0.95 in scene light (the solution gives 0.89) and the
+  open sea's brightness relative to cloud from 0.097 to 0.066 (EPIC 0.066).
+  EPIC's natural-colour product itself reads the desert at 0.67: fitted
+  channel by channel against the render it is a gain plus an offset shaped
+  like Rayleigh haze (blue/green 2.2, red/green 0.40), i.e. it removes most of
+  the haze, so it is no reference for the desert's colour.
 - **Colour bands, not wavelengths:** every coefficient is its spectrum
   averaged over one sRGB colour-matching function (CIE 1931 via the
   Wyman–Sloan–Shirley fit and the sRGB matrix) under a 5778 K Sun, which is
@@ -359,19 +377,23 @@ a full-frame camera behind an ISS window (`shaders/post.frag`):
   small glow instead of a white fog), an analytic veiling-glare point spread
   for the Sun and the Moon (with a lens-acceptance cut-off off-frame), and
   60 %-corrected vignetting.
-- **Colour rendering:** a sensor's green channel reaches into the blue and
-  the raw conversion only partly undoes it, so Rayleigh blue photographs
-  azure and open water teal: green takes 20 % of blue and blue 10 % of green
-  (rows sum to one, greys stay grey). Against the reference video the open
-  ocean's blue/green went from 2.3 to 1.7 (video 1.4-2.0) and red/green
-  from 0.51 to 0.40 (0.26-0.36); land moves by less than 0.05.
+- **Colour rendering:** a camera does not record deep blues as
+  saturated as the scene's colorimetric colour: the open sea that a
+  colorimetric camera would see at blue/green ~2.4 reads 1.85 in the Z 9's
+  JPEGs and 1.75 in EPIC. The grade mixes the channels (rows sum to one,
+  greys stay grey): red takes 5 % of green, green 10 % of blue and blue
+  20 % of green, fitted to raw ISS075 JPEGs over the Sahara (31051, 167851:
+  red/green 1.40 and 1.27, blue/green 0.86 and 0.87 against 1.40/0.85 and
+  1.26/0.88) and the eastern Pacific (198901: sea 0.44/1.94 against
+  0.50/1.85).
 - **Development:** log-space contrast around mid-grey (1.22 by day, 1.35
   at night: at 1.55 the faint lights, the Milky Way and the 630 nm band fell
-  into the toe), a ×1.3 saturation
-  (the "vivid" picture style of processed Earth-observation frames) that
-  fades to none between 1 and 6× white, so clipped highlights run to white
-  as a sensor's do, a filmic curve with a long shoulder, gain-dependent sensor grain and dithered 8-bit
-  output.
+  into the toe), no extra saturation (the ×1.3 "vivid" style of processed
+  Earth-observation frames, then ×1.1, over-saturated sea and land against
+  raw camera JPEGs once the haze was right); saturation fades to none
+  between 1 and 6× white, so clipped highlights run to white as a sensor's
+  do; a filmic curve with a long shoulder, gain-dependent sensor grain and
+  dithered 8-bit output.
 
 Presents are motion-gated, so an idle desktop re-renders only when the scene
 moves by at least half a pixel, or while the virtual texture is streaming.
@@ -379,7 +401,9 @@ moves by at least half a pixel, or while the virtual texture is streaming.
 ## Remaining approximations
 
 Spherical Earth surface (WGS84 equatorial radius), UTC ≈ UT1 (< 0.9 s),
-three colour bands (exact only for thin paths), aerosol sampled once per ray
+three colour bands (exact only for thin paths), forward-scattered reflected
+light as a two-stream correction (plane-parallel; the haze over clouds is the
+climatology), aerosol sampled once per ray
 (the Sun's path uses the tables' climatology), a 2004 surface composite
 (seasonal but not today's snow or vegetation), clouds as one 5.5 km shell,
 empirical aurora structure, cloud relief from derivatives (no cast
