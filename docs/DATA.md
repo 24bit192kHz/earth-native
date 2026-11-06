@@ -191,6 +191,24 @@ at night and beyond 66° from a sub-satellite point the veil is 0. ~7 s,
 ~14 MB of downloads and ~340 MB of RAM at peak an hour (measured);
 `EARTH_NATIVE_NO_CLOUD_VEIL=1` skips it.
 
+**Cloud motion.** A cover is 50-110 minutes old while it is shown (GMGSI
+posts ~40 minutes after its hour; each 30-minute generation stays up until
+the next). Before writing the textures the job moves the observation on to
+the middle of the half hour it will be shown, by the GFS wind at each cell's
+cloud top (`pipeline/cloud_wind.py`): the forecast nearest the observation,
+UGRD/VGRD at 850, 700, 500 and 300 hPa (9 byte-range requests, 6.7 MB,
+retried, 2 minutes at most), interpolated to the height in `clouds-props` R
+and smoothed over ~100 km weighted by cloud cover. The cover (R of
+`clouds.bgra`, and G when it holds cloud-top coldness instead of sea ice),
+all of `clouds-props.bgra` with its veil, and the observed storms that steer
+the lightning take the value upwind, bilinearly; the observed structure
+(before BC4 encoding, where 0 means no imagery) the nearest texel (one
+semi-Lagrangian step, at most 2 hours). Sea ice and aerosol stay where they
+are. The manifest's `clouds_unix_utc` stays the observation time;
+`clouds_carried_seconds` records the move. ~10 s and ~440 MB of RAM while it
+runs (under the job's 2.9 GB peak). `EARTH_NATIVE_NO_CLOUD_WIND=1` skips it,
+and a failed wind download leaves the cover where it was observed.
+
 `data_pipeline.py aurora-preview --kp 7` swaps tonight's OVATION oval for a
 synthetic storm of that Kp (Feldstein-Starkov-style boundaries in magnetic
 latitude and local time), labelled `SYNTHETIC` in the manifest, to review the

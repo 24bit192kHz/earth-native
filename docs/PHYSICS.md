@@ -193,8 +193,19 @@ lunar shadow falls over Mexico and Texas as in the DSCOVR/EPIC image of that day
   beam. Clouds have sides, so a field of fraction f hides
   1 − (1 − f)^(1 + 0.25 tan θ) of the ground at view zenith angle θ. Once a
   pixel spans more than ~2-10 km the observed cover is shown as the fraction
-  it is, textured by the low-passed field. Without the feed, the NASA
-  composite is shown as it is.
+  it is, textured by the low-passed field. The observation is drawn where
+  its clouds are now, not where they were: the weather job carries cover,
+  properties, veil and structure along the GFS wind at each cloud's top to
+  the middle of the half hour it is shown (pipeline/cloud_wind.py; the
+  cover is otherwise 50-110 minutes old, and over a storm track a frame
+  matched its data hour at 0.58 but the satellite 70 minutes later at
+  0.10). On 2026-09-28 over the western Atlantic it doubled the map's
+  high-passed correlation with GOES-19 85 minutes later (0.12 to 0.24); in
+  rendered ISS frames, where the sub-grid texture does not move with the
+  data, 0.652 to 0.664 (0.661-0.662 at the +-15 min a 30-minute job leaves).
+  Doing the same per pixel in this shader (one wind fetch a pixel) cost
+  1.5-4 % of the Earth pass, so it is done once a job in the pipeline.
+  Without the feed, the NASA composite is shown as it is.
 - **Night:** VIIRS-like 2025 annual radiance (Chen et al., version 2) at
   ~0.5 km (stored 65536×32768 as log2 radiance), where Black Marble 2016 (an
   8-bit display product, still the fallback) saturates at ~20-30 nW cm⁻²

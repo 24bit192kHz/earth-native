@@ -1361,6 +1361,38 @@ def retained_cloud_metadata(existing, now):
     return {key: value for key, value in existing.items() if key.startswith("clouds_") or key in extra}
 
 
+def carry_clouds(clouds, props, props_alpha, convection, cycle, clouds_utc, now, cloud_g=False):
+    """The observed cover (R of `clouds`, and G when it holds the cloud-top
+    coldness rather than sea ice: `cloud_g`; aerosol stays), its
+    properties and veil, and the observed storms, moved on by the GFS wind
+    at their cloud tops to the middle of the half hour this job's
+    generation is shown (cloud_wind.py). Returns them, the same move for
+    the observed structure (None when there is nothing to carry) and the
+    seconds carried."""
+    import cloud_wind
+    seconds = cloud_wind.seconds_to_carry(clouds_utc, now.timestamp())
+    if seconds <= 0.0:
+        return clouds, props, props_alpha, convection, None, 0.0
+    rows, cols = clouds.shape[0] // props.shape[0], clouds.shape[1] // props.shape[1]
+    cover_cells = (clouds[:, :, 0].astype(np.float32) / 255.0).reshape(
+        props.shape[0], rows, props.shape[1], cols).mean(axis=(1, 3))
+    u, v, valid = cloud_wind.build(cycle, datetime.fromtimestamp(clouds_utc, timezone.utc),
+                                   props[:, :, 0].astype(np.float32) / 255.0 * 16.0, download, decode_grib,
+                                   cover=cover_cells)
+    move = lambda field: cloud_wind.warp(field, u, v, seconds)
+    clouds = clouds.copy()
+    moving = [0, 1] if cloud_g else [0]
+    clouds[:, :, moving] = move(clouds[:, :, moving])
+    props, props_alpha = move(props), move(np.asarray(props_alpha))
+    if convection is not None:
+        convection = move(convection)
+    # The structure's 0 means "no imagery": nearest texel, never blended.
+    carry = lambda field: cloud_wind.warp(field, u, v, seconds, linear=False)
+    print(f"clouds carried {seconds / 60:.0f} min along the GFS {valid:%H}Z wind at their tops",
+          file=sys.stderr, flush=True)
+    return clouds, props, props_alpha, convection, carry, seconds
+
+
 def weather():
     try:
         ensure_cloud_noise()
@@ -1438,7 +1470,6 @@ def weather():
                     print(f"OSI SAF sea ice unavailable, oceans stay open: {error}", file=sys.stderr, flush=True)
                     sea_ice, sea_ice_utc = None, 0
                 clouds, clouds_utc, convection, props = live_clouds(now, packed[:, :, 0] / 255.0, low_cloud, aerosol, sea_ice, skin)
-                clouds_asset = preview(generation, "clouds", clouds[:, :, :3], alpha=clouds[:, :, 3])
                 # Thin cloud the opaque cover leaves out: GOES-19/18 optical
                 # depth of the same hour in the properties' alpha
                 # (cloud_veil.py; 255 = no veil, as before it existed).
@@ -1453,6 +1484,18 @@ def weather():
                             props_alpha = cloud_veil.to_alpha(veil)
                     except Exception as error:  # an enhancement, never a failure
                         print(f"thin cloud veil unavailable, opaque cover only: {error}", file=sys.stderr, flush=True)
+                # The observation as it stands in the middle of the half hour
+                # it is shown: moved on by the GFS wind at its cloud tops
+                # (cloud_wind.py). Without the wind it stays where observed.
+                carry, carried = None, 0.0
+                if not os.environ.get("EARTH_NATIVE_NO_CLOUD_WIND"):
+                    try:
+                        clouds, props, props_alpha, convection, carry, carried = carry_clouds(
+                            clouds, props, props_alpha, convection, candidate, clouds_utc, now,
+                            cloud_g=sea_ice is None)
+                    except Exception as error:  # an enhancement, never a failure
+                        print(f"cloud wind unavailable, the cover stays where observed: {error}", file=sys.stderr, flush=True)
+                clouds_asset = preview(generation, "clouds", clouds[:, :, :3], alpha=clouds[:, :, 3])
                 # Read by the renderer beside the clouds (<clouds>-props.bgra).
                 preview(generation, "clouds-props", props[:, :, :3], alpha=props_alpha)
                 # Where inside the ~8 km cover the cloud is, from the 1 km
@@ -1463,7 +1506,8 @@ def weather():
                         import cloud_detail
                         detail, detail_meta, share = cloud_detail.build(
                             datetime.fromtimestamp(clouds_utc, timezone.utc),
-                            log=lambda message: print(message, file=sys.stderr, flush=True), water=water_mask())
+                            log=lambda message: print(message, file=sys.stderr, flush=True), water=water_mask(),
+                            carry=carry)
                         if share > 0.05:
                             atomic_bytes(generation / "clouds-detail.bc4", detail)
                             atomic_json(generation / "clouds-detail.bc4.json", detail_meta)
@@ -1471,6 +1515,7 @@ def weather():
                         print(f"observed cloud structure unavailable, noise stays: {error}", file=sys.stderr, flush=True)
                 clouds_meta = {"clouds_texture": str(generation / clouds_asset["file"]), "clouds_sha256": clouds_asset["sha256"],
                                "clouds_unix_utc": clouds_utc, "clouds_source": "NOAA-NESDIS-GMGSI-VIS-LW+GFS",
+                               "clouds_carried_seconds": int(round(carried)),
                                "clouds_width": CLOUD_SIZE[0], "clouds_height": CLOUD_SIZE[1],
                                "aerosol_unix_utc": aerosol_utc, "aerosol_source": "NOAA-GEFS-Aerosols-analysis",
                                "sea_ice_unix_utc": sea_ice_utc, "sea_ice_source": "EUMETSAT-OSI-SAF-OSI-401",

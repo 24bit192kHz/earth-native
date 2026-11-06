@@ -289,8 +289,12 @@ def write(path, coded, when):
         "layout": "equirectangular", "mips": entries}
 
 
-def build(when, log=print, water=None):
-    """(payload, sidecar dict, share of the map with structure) for imagery at `when`."""
+def build(when, log=print, water=None, carry=None):
+    """(payload, sidecar dict, share of the map with structure) for imagery
+    at `when`, moved by `carry` (a function of the coded map, the weather
+    job's cloud motion) when given."""
     coded = fetch_mosaic(when, log, water)
+    if carry is not None:
+        coded = carry(coded)
     payload, meta = write(None, coded, when)
     return payload, meta, float((coded > 0).mean())

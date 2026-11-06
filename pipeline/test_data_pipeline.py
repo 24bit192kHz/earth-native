@@ -11,11 +11,13 @@ import os
 import bcn
 import cloud_detail
 import cloud_veil
+import cloud_wind
 import data_pipeline as pipeline
 
 # The weather job's imagery step reaches GIBS/EUMETView; tests stay offline.
 os.environ["EARTH_NATIVE_NO_CLOUD_DETAIL"] = "1"
 os.environ["EARTH_NATIVE_NO_CLOUD_VEIL"] = "1"
+os.environ["EARTH_NATIVE_NO_CLOUD_WIND"] = "1"
 
 
 class DataPipelineTests(unittest.TestCase):
@@ -523,6 +525,194 @@ class CloudVeilTests(unittest.TestCase):
             veil, share = cloud_veil.build(datetime(2026, 9, 28, 16, tzinfo=timezone.utc), (64, 32), log=lambda m: None)
         self.assertEqual(share, 0.0)
         self.assertEqual(float(veil.max()), 0.0)
+
+
+class CloudWindTests(unittest.TestCase):
+    @staticmethod
+    def _gfs(value):
+        """Fake GFS download/decode: value(level_index, is_v) -> 720x1440 field."""
+        keys = [(var, level) for level, _ in cloud_wind.LEVELS for var in ("UGRD", "VGRD")]
+        def download(url, limit=None, byte_range=None):
+            if url.endswith(".idx"):
+                rows = [f"{n + 1}:{n * 100}:d=2026092812:{var}:{level}:3 hour fcst:" for n, (var, level) in enumerate(keys)]
+                return "\n".join(rows + [f"{len(rows) + 1}:{len(rows) * 100}:d=2026092812:TMP:surface:3 hour fcst:"]).encode()
+            return str(byte_range[0] // 100).encode()
+        def decode(payload, valid):
+            level, is_v = divmod(int(payload.decode()), 2)
+            return value(level, is_v)
+        return download, decode
+
+    def test_wind_is_taken_at_the_cloud_top(self):
+        from datetime import datetime, timezone
+        # u = 10, 20, 30, 40 m/s and v = -5 at 850, 700, 500, 300 hPa.
+        download, decode = self._gfs(lambda level, is_v: np.full((720, 1440), -5.0 if is_v else 10.0 * (level + 1)))
+        top = np.array([[1.0, 3.0, 4.3, 9.2, 14.0]], np.float32)
+        u, v, valid = cloud_wind.build(datetime(2026, 9, 28, 12, tzinfo=timezone.utc), datetime(2026, 9, 28, 16, 5, tzinfo=timezone.utc),
+                                       top, download, decode)
+        self.assertEqual(valid, datetime(2026, 9, 28, 15, tzinfo=timezone.utc))   # nearest 3-hourly forecast
+        np.testing.assert_allclose(u[0], [10.0, 20.0, 25.0, 40.0, 40.0], atol=1e-4)  # clamped below and above, interpolated
+        np.testing.assert_allclose(v[0], -5.0, atol=1e-4)
+
+    def test_wind_download_retries_resets_but_not_missing_files(self):
+        from datetime import datetime, timezone
+        from urllib.error import HTTPError
+        download, decode = self._gfs(lambda level, is_v: np.full((720, 1440), 7.0))
+        calls = []
+        def flaky(url, **kwargs):
+            calls.append(url)
+            if len(calls) in (1, 3):
+                raise ConnectionResetError(104, "Connection reset by peer")
+            return download(url, **kwargs)
+        when = datetime(2026, 9, 28, 12, tzinfo=timezone.utc)
+        with patch.object(cloud_wind.time, "sleep") as sleep:
+            u, _, _ = cloud_wind.build(when, when, np.full((2, 4), 1.5, np.float32), flaky, decode)
+            np.testing.assert_allclose(u, 7.0, atol=1e-4)
+            self.assertEqual(len(calls), 11)                       # idx + 8 fields + 2 retries
+            self.assertEqual(sleep.call_count, 2)
+            def missing(url, **kwargs):
+                calls.append(url)
+                raise HTTPError(url, 404, "Not Found", {}, None)
+            calls.clear()
+            with self.assertRaises(HTTPError):
+                cloud_wind.build(when, when, np.full((2, 4), 1.5, np.float32), missing, decode)
+            self.assertEqual(len(calls), 1)
+            # A server where every request times out three times and then
+            # answers would take 9 x 89 s; the job gives up at the budget.
+            clock, tries = [0.0], {}
+            def slow(url, **kwargs):
+                key = (url, str(kwargs.get("byte_range")))
+                tries[key] = tries.get(key, 0) + 1
+                clock[0] += 25.0                                    # a socket timeout, or the answer
+                if tries[key] < 4:
+                    raise TimeoutError("timed out")
+                return download(url, **kwargs)
+            sleep.side_effect = lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+            with patch.object(cloud_wind.time, "monotonic", side_effect=lambda: clock[0]):
+                with self.assertRaisesRegex(TimeoutError, "time budget"):
+                    cloud_wind.build(when, when, np.full((2, 4), 1.5, np.float32), slow, decode)
+            self.assertLessEqual(clock[0], cloud_wind.FETCH_BUDGET_SECONDS + 25.0)
+            self.assertLess(sum(tries.values()), 9)                 # 4 for the idx, 2 for the first field
+
+    def test_wind_is_smoothed_by_cover(self):
+        from datetime import datetime, timezone
+        # 850 hPa wind 20 m/s east on the west half of the map, 0 on the east.
+        def value(level, is_v):
+            field = np.zeros((720, 1440))
+            if not is_v:
+                field[:, :720] = 20.0
+            return field
+        download, decode = self._gfs(value)
+        top = np.full((1024, 2048), 1.5, np.float32)
+        cover = np.zeros_like(top)
+        cover[:, 1000:1024] = 1.0                  # a cloud bank on the west side of the step
+        when = datetime(2026, 9, 28, 12, tzinfo=timezone.utc)
+        u, v, _ = cloud_wind.build(when, when, top, download, decode, cover=cover)
+        np.testing.assert_allclose(u[:, 400], 20.0, atol=1e-3)     # far from the step: unchanged
+        np.testing.assert_allclose(u[:, 1600], 0.0, atol=1e-3)
+        np.testing.assert_allclose(v, 0.0, atol=1e-3)
+        # Clear cells just east of the bank move mostly with it (unweighted,
+        # they would take the clear air's calm: ~2 m/s six cells past the step).
+        self.assertGreater(float(u[512, 1030]), 10.0)
+        plain, _, _ = cloud_wind.build(when, when, top, download, decode)
+        self.assertLess(float(plain[512, 1030]), 4.0)
+        self.assertLess(float(u[512, 1050]), 1.0)                  # ~100 km on: the clear air again
+
+    def test_warp_carries_texels_downwind_and_wraps(self):
+        field = np.zeros((2048, 4096, 2), np.uint8)
+        field[1024, 100] = (200, 7)
+        field[1024, 4093] = (90, 3)
+        u = np.full((8, 16), 20.0, np.float32)     # any wind grid
+        v = np.full((8, 16), 10.0, np.float32)
+        moved = cloud_wind.warp(field, u, v, 3600.0, linear=False)
+        # 72 km east = 7.4 texels of 9.78 km at the equator; 36 km north = 3.7 rows.
+        self.assertEqual(tuple(moved[1020, 107]), (200, 7))
+        self.assertEqual(tuple(moved[1020, 4]), (90, 3))          # across the antimeridian
+        self.assertEqual(int((moved[..., 0] > 0).sum()), 2)        # nothing smeared, zeros stay zero
+        self.assertIs(cloud_wind.warp(field, u, v, 0.0), field)
+
+    def test_linear_warp_keeps_sub_texel_motion_and_scales_with_latitude(self):
+        height, width = 1024, 2048                  # 19.5 km texels
+        cols = np.arange(width, dtype=np.float32)
+        ramp = np.tile(np.sin(2 * np.pi * cols / width * 8)[None, :], (height, 1)).astype(np.float32)
+        u = np.full((4, 8), 10.0, np.float32)
+        v = np.zeros((4, 8), np.float32)
+        seconds = 3600.0                            # 36 km east
+        moved = cloud_wind.warp(ramp, u, v, seconds)
+        for row, lat in ((512, 0.0), (171, 60.0)):
+            lat_row = 90.0 - (row + 0.5) * 180.0 / height
+            shift = 36e3 / (2 * np.pi * cloud_wind.EARTH_RADIUS_M * np.cos(np.radians(lat_row))) * width
+            expected = np.sin(2 * np.pi * (cols - shift) / width * 8)
+            np.testing.assert_allclose(moved[row], expected, atol=2e-3)   # 1.85 texels at the equator, 3.7 at 60 N
+        self.assertAlmostEqual(lat_row, 60.0, delta=0.2)          # row 171: 59.85 N
+        # Northward wind takes the field north: a front at row 600 is found 1.85 rows up.
+        front = np.zeros((height, width), np.uint8)
+        front[600:] = 200
+        north = cloud_wind.warp(front, np.zeros((4, 8), np.float32), np.full((4, 8), 10.0, np.float32), seconds)
+        self.assertEqual(int(north[597, 0]), 0)
+        self.assertEqual(int(north[599, 0]), 200)
+        self.assertTrue(0 < int(north[598, 0]) < 200)             # the sub-texel edge, rounded to uint8
+
+    def test_warp_samples_the_wind_right_in_every_row_block(self):
+        # 4096 wide: 512 rows a block. The wind turns from east (north half)
+        # to west (south half); every block must read its own rows' wind.
+        height, width = 2048, 4096
+        cols = np.arange(width, dtype=np.float32)
+        ramp = np.tile(np.sin(2 * np.pi * cols / width * 4)[None, :], (height, 1)).astype(np.float32)
+        u = np.where(np.arange(16)[:, None] < 8, 10.0, -10.0) * np.ones((16, 32), np.float32)
+        v = np.zeros((16, 32), np.float32)
+        for linear in (True, False):
+            moved = cloud_wind.warp(ramp, u.astype(np.float32), v, 3600.0, linear=linear)
+            for row in (100, 700, 1300, 1900):                      # one row in each block
+                lat = 90.0 - (row + 0.5) * 180.0 / height
+                shift = 36e3 * np.sign(1023.5 - row) / (2 * np.pi * cloud_wind.EARTH_RADIUS_M * np.cos(np.radians(lat))) * width
+                expected = np.sin(2 * np.pi * (cols - (shift if linear else np.round(shift))) / width * 4)
+                np.testing.assert_allclose(moved[row], expected, atol=4e-3 if linear else 7e-3, err_msg=f"row {row} linear {linear}")
+
+    def test_carry_is_to_the_middle_of_the_half_hour_shown_and_capped(self):
+        self.assertEqual(cloud_wind.seconds_to_carry(1000, 1000 + 49 * 60), 64 * 60)
+        self.assertEqual(cloud_wind.seconds_to_carry(1000, 1000 + 5 * 3600), 2 * 3600)
+        self.assertEqual(cloud_wind.seconds_to_carry(1000, 0), 0.0)
+
+    def test_weather_job_carries_cover_properties_storms_and_structure_together(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 10, 5, 12, 0, tzinfo=timezone.utc)
+        observed = int(now.timestamp()) - 45 * 60                  # carried 60 minutes
+        clouds = np.zeros((512, 1024, 4), np.uint8)
+        clouds[246:266, 100:120] = (255, 77, 50, 60)               # cover, sea ice, aerosol
+        props = np.zeros((256, 512, 4), np.uint8)
+        props[118:138, 40:60] = (30, 40, 50, 60)
+        alpha = np.full((256, 512), 255, np.uint8)
+        alpha[118:138, 40:60] = 10
+        convection = np.zeros((720, 1440), np.float32)
+        convection[350:370, 130:150] = 1.0
+        wind = lambda *args, **kwargs: (np.full((256, 512), 50.0, np.float32), np.zeros((256, 512), np.float32), now)
+        centre = lambda row: float((row * np.arange(row.size)).sum() / row.sum())
+        with patch.object(cloud_wind, "build", side_effect=wind):
+            c, p, a, storms, carry, seconds = pipeline.carry_clouds(clouds, props, alpha, convection, now, observed, now)
+            self.assertEqual(seconds, 3600)
+            # 180 km east at the equator: 4.6 cells of 39 km, 2.3 of 78 km, 6.5 of 28 km.
+            self.assertAlmostEqual(centre(c[256, :, 0].astype(float)) - 109.5, 4.6, delta=0.1)
+            self.assertTrue(np.all(c[256, 106:123, 0] == 255))
+            self.assertTrue(np.all(c[256, 100:104, 0] == 0))
+            np.testing.assert_array_equal(c[..., 1:], clouds[..., 1:])   # sea ice and aerosol stay put
+            self.assertAlmostEqual(centre(p[128, :, 0].astype(float)) - 49.5, 2.3, delta=0.1)
+            self.assertAlmostEqual(centre(255.0 - a[128].astype(float)) - 49.5, 2.3, delta=0.1)
+            self.assertAlmostEqual(centre(storms[360].astype(float)) - 139.5, 6.5, delta=0.1)
+            detail = np.zeros((1024, 2048), np.uint8)
+            detail[512, 200] = 99
+            moved = carry(detail)                                   # nearest texel: 9.2 cells of 19.5 km
+            self.assertEqual(int(moved[512, 209]), 99)
+            self.assertEqual(int((moved > 0).sum()), 1)
+            # Without sea ice, G is the cloud-top coldness and moves with the cover.
+            c, *_ = pipeline.carry_clouds(clouds, props, alpha, None, now, observed, now, cloud_g=True)
+            self.assertAlmostEqual(centre(c[256, :, 1].astype(float)) - 109.5, 4.6, delta=0.1)
+            self.assertTrue(np.all(c[256, 106:123, 1] == 77))
+            # A cover observed after the half hour it serves is left alone.
+            same = pipeline.carry_clouds(clouds, props, alpha, None, now, int(now.timestamp()) + 3600, now)
+            self.assertIs(same[0], clouds)
+            self.assertIsNone(same[4])
+        self.assertEqual(int(clouds[256, 121, 0]), 0)               # the input is not modified
+
 
 if __name__ == "__main__":
     unittest.main()
