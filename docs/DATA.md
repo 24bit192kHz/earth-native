@@ -40,6 +40,7 @@ in the data directory). They are baked offline by `tools/earth-bake`
 | `vt/earth-day-MM.earthvt` | BC7 virtual texture, 65536×32768, 256 px pages + 4 px gutters, water mask in alpha, ≈ 3 GB per month | NASA Blue Marble NG 500 m monthly "world" (2004, no baked relief), 8 tiles of 21600², water from GEBCO 2026 |
 | `vt/earth-day.earthvt` | as above, one file for every month | Sentinel-2 cloudless 2016 (EOX) land, BMNG water mask (wettest month) and ocean (darkest month), BMNG January where Sentinel-2 has no data |
 | `textures/night.bc4` | BC4 32768×16384, 13 mips | NASA Black Marble 2016 500 m grayscale |
+| `earth-static.earthvt` (night layer) + `night-tail.bc4` | BC4 65536×32768, log2 radiance 0.5-1024 nW cm⁻² sr⁻¹ (11 stops), sidecar `color_space: linear` | Global NPP-VIIRS-like nighttime light, version 2, 2025 (Chen et al., Harvard Dataverse doi:10.7910/DVN/YGIVCD), 15″ annual radiance; `tools/night-viirs-bake` |
 | `textures/clouds.bc4` | BC4 32768×16384 | NASA Blue Marble cloud composite (1 km) |
 | `textures/relief.bc5` | BC5 normals 32768×16384 | GEBCO 2026 15″ grid |
 
@@ -70,6 +71,26 @@ from 4096 px down, 23 MB, always resident). When all four are present the
 renderer streams the rest on demand (`EARTH_NATIVE_STATIC_VT_BUDGET_MB`,
 default 96) and blends between the two nearest levels; the full-size maps
 are no longer loaded (VRAM 2.0 -> 0.85 GB with the 500 m set).
+
+**VIIRS-like night lights.** Black Marble 2016 is an 8-bit display product
+that saturates at ~20-30 nW cm⁻² sr⁻¹: every city's urban area is one
+plateau (Chicago's 85th and 97th percentiles are equal), so through a long
+lens a city was a flat blob. The NPP-VIIRS-like annual composite keeps the
+full range (suburbs 10-40, cores, airports and industry 100-400) at 15″:
+
+```sh
+# 2025_Version2.zip from doi:10.7910/DVN/YGIVCD (~100 MB; 12.5 GB unzipped)
+tools/night-viirs-bake --viirs nppviirs_like_V2_2025.tif \
+    --static-vt <texture set>/earth-static.earthvt --out <new set> --work <scratch>
+```
+
+It area-averages the radiance onto a 65536×32768 grid (~0.5 km at 45°),
+builds the mips in radiance, encodes log2 radiance as BC4 and writes a new
+`earth-static.earthvt` (6.1 GB; the NASA cloud map and the GEBCO relief are
+carried over, their finest level upsampled 2x) and `night-tail.bc4` (its
+sidecar says `color_space: linear`, which selects the decode). ~7 minutes,
+~20 GB of scratch. The renderer streams four levels instead of three at
+this size (every level finer than the 4096-wide tails).
 
 Sources: the Blue Marble NG "world" tiles
 (`world.2004MM.3x21600x21600.{A1..D2}.png`, NASA Visible Earth, one record

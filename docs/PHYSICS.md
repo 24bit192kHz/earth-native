@@ -157,11 +157,17 @@ lunar shadow falls over Mexico and Texas as in the DSCOVR/EPIC image of that day
   pixel spans more than ~2-10 km the observed cover is shown as the fraction
   it is, textured by the low-passed field. Without the feed, the NASA
   composite is shown as it is.
-- **Night:** VIIRS Black Marble 2016 lights at 500 m (stored 32768×16384),
-  decoded with a gentler curve than sRGB at the faint end (exponent 1.6, the
-  brightest cores unchanged), so villages and roads form the carpet of
-  2024-26 ISS footage (lit share of northern India's ground 8 % → 17 %,
-  footage ~32-36 %). Lamps are mostly white LED with a 15 % sodium share;
+- **Night:** VIIRS-like 2025 annual radiance (Chen et al., version 2) at
+  ~0.5 km (stored 65536×32768 as log2 radiance), where Black Marble 2016 (an
+  8-bit display product, still the fallback) saturates at ~20-30 nW cm⁻²
+  sr⁻¹ and drew every city's urban area as one plateau. One unit of
+  `CITY_RADIANCE` is 25 nW, Black Marble's saturation level, so suburbs,
+  towns and villages keep the brightness calibrated on ISS footage (the
+  carpet of villages and roads, lit share of northern India's ground
+  ~32-36 % in 2024-26 footage), while cores, airports and industry rise
+  4-16× above them as VIIRS measures, and Chicago's mile grid of arterials
+  shows through a 40° lens. Black Marble is decoded with a gentler curve
+  than sRGB at the faint end (exponent 1.6). Lamps are mostly white LED with a 15 % sodium share;
   light diffused by air or cloud (the halo over a city, low cloud lit from
   below) keeps the lamps' cream-white mix, never a sodium orange. Moonlight
   from Allen's lunar phase law and distance. Airglow is integrated as limb
@@ -350,10 +356,17 @@ a full-frame camera behind an ISS window (`shaders/post.frag`):
   not strand the new one at a high exposure behind the limit.
 - **The night side's own exposure:** city lights, moonlit cloud and ground
   (tinted slightly blue, the Purkinje shift), lightning, airglow and aurora
-  are drawn as a night series (EV 16) records them whatever the camera
-  exposure, eased in through twilight in stops (none with the Sun up, all
-  of it 14° down). They stay visible beside the daylit globe and under a
-  sunrise; at a night exposure the factor is one and the scene is physical.
+  are drawn as a night series records them whatever the camera exposure,
+  eased in through twilight in stops (none with the Sun up, all of it 14°
+  down). They stay visible beside the daylit globe and under a sunrise; at
+  a night exposure the factor is one and the scene is physical. The series
+  is EV 16 unless the night side's own key (the meter's night-weighted
+  85th percentile) needs less: at a fixed EV 16 a city filling a long lens
+  was driven 3-4 stops over the camera's own exposure into a flat white
+  blob. The meter's night draw also records how much of the light is
+  cities' (blue channel): a frame whose key is city light is exposed for
+  the lights (no night offset), as a photographer does through a long lens.
+  Chicago at 12° (ISS075-E-106201, 170 mm): EV 16 → 13.2.
 - **Local adaptation:** above 0.5 the luminance is compressed toward 1.2
   with the hue kept (after metering), so a twilight arc 2^7 over a night
   exposure keeps its orange, white and blue layers and city lights stay

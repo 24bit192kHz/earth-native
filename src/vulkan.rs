@@ -127,6 +127,9 @@ pub struct FrameUniforms {
     /// Binding 6 carries the observed clouds' properties (top height,
     /// thickness, ice share; `<clouds>-props.bgra` beside binding 12's file).
     pub live_cloud_props: bool,
+    /// The night lights are log2 VIIRS-like radiance (tools/night-viirs-bake),
+    /// not the sRGB-coded Black Marble product.
+    pub night_log_radiance: bool,
     pub camera_position: [f32; 3],
     pub camera_distance: f32,
     pub forward: [f32; 3],
@@ -168,6 +171,7 @@ impl Default for FrameUniforms {
             live_aerosol: false,
             live_sea_ice: false,
             live_cloud_props: false,
+            night_log_radiance: false,
             camera_position: [-5.5, 0.0, 0.0],
             camera_distance: 5.5,
             forward: [1.0, 0.0, 0.0],
@@ -607,6 +611,9 @@ struct ExposureController {
     /// twilight limiter's, which took ~35 s to open onto the night side and
     /// left a pan from night onto dusk-lit ground up to 15 stops too bright.
     steering_seconds: f32,
+    /// The night series' own exposure (EV, at most 16) and its target.
+    night_ev: f32,
+    night_target_ev: f32,
 }
 
 impl ExposureController {
@@ -617,7 +624,8 @@ impl ExposureController {
     const TIME_CONSTANT_S: f32 = 0.9;
 
     fn new() -> Self {
-        Self { ev: 0.0, target_ev: 0.0, last_update: None, snap_frames: 4, stale_frames: 0, frame: 0, cut_settle_seconds: 2.0, steering_seconds: 0.0 }
+        Self { ev: 0.0, target_ev: 0.0, last_update: None, snap_frames: 4, stale_frames: 0, frame: 0, cut_settle_seconds: 2.0, steering_seconds: 0.0,
+            night_ev: Self::NIGHT_SERIES_EV, night_target_ev: Self::NIGHT_SERIES_EV }
     }
 
     /// Daylight scenes, even dark ocean, are shot near the "sunny 16"
@@ -635,7 +643,11 @@ impl ExposureController {
     /// partly raised by a crescent in between (`MeterReading::sunlit`).
     const DUSK_COMPENSATION: f32 = 0.5;
 
-    fn target_for(log2_luminance: f32, sunlit: f32) -> f32 {
+    /// The night series' exposure ceiling: EV 16, unless the night side's
+    /// own key needs less.
+    const NIGHT_SERIES_EV: f32 = 16.0;
+
+    fn target_for(log2_luminance: f32, sunlit: f32, city: f32) -> f32 {
         let delta = log2_luminance - Self::DAY_LUMINANCE_LOG2;
         let ev = if delta < 0.0 {
             let beyond = -Self::ADAPTATION * delta - Self::DAY_LATITUDE_STOPS;
@@ -646,8 +658,12 @@ impl ExposureController {
         };
         // Night series keep moonlit land dark (~3 % grey) and let cloud and
         // lights carry the frame: ~1.5 stops below a full "normal" exposure.
+        // A frame whose key is city light is exposed for the lights instead,
+        // as through a long lens: Chicago at 170 mm (ISS075-E-106201) holds
+        // its 85th-percentile 500 m block at 0.19 of white, where the night
+        // offset put the city ~1.6 stops darker.
         let night = ((ev - 4.0) / 8.0).clamp(0.0, 1.0);
-        (ev - 1.6 * night * night * (3.0 - 2.0 * night)).clamp(Self::MIN_EV, Self::MAX_EV)
+        (ev - 1.6 * night * night * (3.0 - 2.0 * night) * (1.0 - city.clamp(0.0, 1.0))).clamp(Self::MIN_EV, Self::MAX_EV)
     }
 
     /// Log-space contrast of the photographic grade: the processed night
@@ -693,6 +709,8 @@ impl ExposureController {
         self.stale_frames = 2;
         self.ev = 0.0;
         self.target_ev = 0.0;
+        self.night_ev = Self::NIGHT_SERIES_EV;
+        self.night_target_ev = Self::NIGHT_SERIES_EV;
         self.last_update = None;
         self.cut_settle_seconds = 2.0;
     }
@@ -705,11 +723,14 @@ impl ExposureController {
             reading
         };
         if let Some(reading) = reading {
-            let (log2_luminance, sunlit) = match reading.band_log2 {
-                Some(band) if sunrise_in_view => (band, 0.0),
-                _ => (reading.log2_luminance, reading.sunlit),
+            let (log2_luminance, sunlit, city) = match reading.band_log2 {
+                Some(band) if sunrise_in_view => (band, 0.0, 0.0),
+                _ => (reading.log2_luminance, reading.sunlit, reading.city),
             };
-            self.target_ev = Self::target_for(log2_luminance, sunlit);
+            self.target_ev = Self::target_for(log2_luminance, sunlit, city);
+            self.night_target_ev = reading.night_log2
+                .map_or(Self::NIGHT_SERIES_EV, |night| Self::target_for(night, 0.0, reading.night_city))
+                .min(Self::NIGHT_SERIES_EV);
         }
         // A photographer never shoots a night exposure with the Sun in the
         // frame: its glare (added after metering) would white it out.
@@ -723,6 +744,7 @@ impl ExposureController {
             // drawing, see `converging`) until they describe the new view.
             self.snap_frames -= 1;
             self.ev = self.target_ev;
+            self.night_ev = self.night_target_ev;
         } else if self.target_ev < self.ev {
             if self.target_ev > Self::TWILIGHT_MIN_EV && sun_cap.is_none() && !sunrise_in_view
                 && self.cut_settle_seconds <= 0.0 && self.steering_seconds <= 0.0 {
@@ -739,6 +761,10 @@ impl ExposureController {
         } else {
             let opening = (self.target_ev - self.ev) * (1.0 - (-dt / Self::TIME_CONSTANT_S).exp());
             self.ev += if self.steering_seconds > 0.0 { opening } else { opening.min(Self::MAX_TWILIGHT_STOPS_PER_S * dt) };
+        }
+        if self.snap_frames == 0 {
+            // The night series adapts like the camera, both ways at its pace.
+            self.night_ev += (self.night_target_ev - self.night_ev) * (1.0 - (-dt / Self::TIME_CONSTANT_S).exp());
         }
         self.cut_settle_seconds = (self.cut_settle_seconds - dt).max(0.0);
         self.steering_seconds = (self.steering_seconds - dt).max(0.0);
@@ -898,11 +924,12 @@ impl MeterPipelines {
         textured_module: vk::ShaderModule,
         procedural_module: vk::ShaderModule,
         layout: vk::PipelineLayout,
+        night_log: bool,
     ) -> RendererResult<Self> {
         let mut created = Vec::with_capacity(4);
-        for (module, mode) in [(textured_module, 1), (textured_module, 2), (procedural_module, 1), (procedural_module, 2)] {
+        for (module, mode, log) in [(textured_module, 1, night_log), (textured_module, 2, night_log), (procedural_module, 1, false), (procedural_module, 2, false)] {
             match create_graphics_pipeline_with_flags(device, vertex_module, module, layout, HDR_FORMAT,
-                Blend::Transmittance, vk::PipelineCreateFlags::empty(), mode)
+                Blend::Transmittance, vk::PipelineCreateFlags::empty(), mode, log)
             {
                 Ok(pipeline) => created.push(pipeline),
                 Err(error) => {
@@ -1149,7 +1176,15 @@ enum VtKind {
 
 /// Levels of the static layers that stream (32K, 16K, 8K); coarser ones are
 /// the resident tails.
-const STATIC_VT_MIPS: u16 = 3;
+/// Width of the static layers' resident tails (tools/earth-bake static-vt,
+/// tools/night-viirs-bake): the virtual texture streams every finer level,
+/// three at 32768 wide, four at 65536.
+const STATIC_TAIL_WIDTH: u32 = 4096;
+
+fn static_vt_mips(layer: LayerDescriptor) -> u16 {
+    let levels = (layer.base_width / STATIC_TAIL_WIDTH).max(1).ilog2() as u16;
+    layer.mip_count.min(levels.max(1))
+}
 
 impl VtKind {
     /// Atlas formats in payload order (one per layer).
@@ -1194,7 +1229,7 @@ impl VtKind {
     fn streamed_mips(self, layer: LayerDescriptor) -> u16 {
         match self {
             Self::Day => layer.mip_count,
-            Self::Static => layer.mip_count.min(STATIC_VT_MIPS),
+            Self::Static => static_vt_mips(layer),
         }
     }
 }
@@ -1746,7 +1781,17 @@ struct OutputTarget {
 #[derive(Clone, Copy)]
 struct CameraSettings {
     preexposure: f32,
+    /// The night series' exposure in EV (ExposureController::night_ev),
+    /// packed beside the weather flag (`night_lane`).
+    night_ev: f32,
     post: PostFrame,
+}
+
+/// material_state.y: the night series' exposure over the camera's
+/// (earth_textured.frag night_series_ratio), its sign the weather-valid flag.
+fn night_lane(weather_flag: f32, night_ev: f32, preexposure: f32) -> f32 {
+    let ratio = (night_ev.exp2() / preexposure.max(1.0e-6)).clamp(1.0e-6, 1.0e9);
+    if weather_flag > 0.5 { ratio } else { -ratio }
 }
 
 struct DebugCapture {
@@ -2460,6 +2505,7 @@ impl Renderer {
         }
         uniforms.nasa_materials = self.nasa_materials;
         uniforms.nasa_clouds = self.nasa_clouds;
+        uniforms.night_log_radiance = self.night_emission.as_ref().is_some_and(NightEmissionPreview::log_radiance);
         if let Some(weather) = &self.weather {
             uniforms.weather_valid_unix_utc = weather.valid_unix_utc;
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
@@ -2678,9 +2724,10 @@ impl Renderer {
             // Only the streamed levels, each with the next coarser one for the
             // shader's blend between the two nearest levels.
             let mut wanted = std::collections::BTreeMap::<TileKey, TileRequest>::new();
-            for request in static_requests.into_iter().filter(|request| request.key.mip < STATIC_VT_MIPS) {
+            let streamed = static_vt_mips(layer);
+            for request in static_requests.into_iter().filter(|request| request.key.mip < streamed) {
                 let key = TileKey::new(layer.id, request.key.mip, request.key.x, request.key.y);
-                let parent = (key.mip + 1 < STATIC_VT_MIPS).then(|| TileKey::new(layer.id, key.mip + 1, key.x / 2, key.y / 2));
+                let parent = (key.mip + 1 < streamed).then(|| TileKey::new(layer.id, key.mip + 1, key.x / 2, key.y / 2));
                 for key in std::iter::once(key).chain(parent) {
                     let entry = wanted.entry(key).or_insert(TileRequest::visible(key, 0, request.requested_frame));
                     entry.priority = entry.priority.saturating_add(request.priority);
@@ -2914,7 +2961,8 @@ impl Renderer {
         let moon_preview = self.moon_preview.as_ref();
         let planet_previews = &self.planet_previews;
         let saturn_ring_preview = self.saturn_ring_preview.as_ref();
-        let pipeline = Pipeline::create(&device.device, color_format, device.shader_stats.is_some())?;
+        let night_log = self.night_emission.as_ref().is_some_and(NightEmissionPreview::log_radiance);
+        let pipeline = Pipeline::create(&device.device, color_format, device.shader_stats.is_some(), night_log)?;
         if let Some(loader) = &device.shader_stats {
             shader_stats::log(loader, pipeline.earth_textured);
         }
@@ -3146,6 +3194,7 @@ fn camera_settings(uniforms: FrameUniforms, body_selector: f32, exposure: &Expos
     let noise = 0.003 + 0.022 * ((exposure.ev - 7.0) / 8.0).clamp(0.0, 1.0);
     CameraSettings {
         preexposure,
+        night_ev: exposure.night_ev,
         post: PostFrame {
             // y: strength of the photographic grade. The planet maps are
             // processed photographs already; grading them again turned Mars
@@ -3269,7 +3318,7 @@ impl Drop for Renderer {
 }
 
 impl Pipeline {
-    fn create(device: &Device, color_format: vk::Format, capture_statistics: bool) -> RendererResult<Self> {
+    fn create(device: &Device, color_format: vk::Format, capture_statistics: bool, night_log: bool) -> RendererResult<Self> {
         let vertex_code = read_spv(&mut Cursor::new(include_bytes!(concat!(
             env!("OUT_DIR"),
             "/earth.vert.spv"
@@ -3686,9 +3735,10 @@ impl Pipeline {
             Blend::Transmittance,
             if capture_statistics { vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR } else { vk::PipelineCreateFlags::empty() },
             0,
+            night_log,
         );
         // The exposure meter's two draws of each Earth material.
-        let meter = MeterPipelines::create(device, vertex_module, earth_textured_module, earth_module, layout);
+        let meter = MeterPipelines::create(device, vertex_module, earth_textured_module, earth_module, layout, night_log);
         unsafe {
             device.destroy_shader_module(vertex_module, None);
             device.destroy_shader_module(stars_procedural_module, None);
@@ -3861,12 +3911,15 @@ fn create_graphics_pipeline(
     color_format: vk::Format,
     blend: Blend,
 ) -> RendererResult<vk::Pipeline> {
-    create_graphics_pipeline_with_flags(device, vertex_module, fragment_module, layout, color_format, blend, vk::PipelineCreateFlags::empty(), 0)
+    create_graphics_pipeline_with_flags(device, vertex_module, fragment_module, layout, color_format, blend, vk::PipelineCreateFlags::empty(), 0, false)
 }
 
 /// `meter_mode` 1 or 2 specialises an Earth shader (constant 0,
 /// `METER_MODE`) into one of the exposure meter's draws, writing only its
-/// channel (red or green) and the coverage (alpha, draw 1).
+/// channel (red or green; draw 1 also the city light in blue) and the
+/// coverage (alpha, draw 1). `night_log` (constant 1, `NIGHT_ENCODING`)
+/// selects the VIIRS-like log-radiance decode of the night lights, so only
+/// one decode is compiled (both at run time cost 8 registers).
 #[allow(clippy::too_many_arguments)]
 fn create_graphics_pipeline_with_flags(
     device: &Device,
@@ -3877,16 +3930,22 @@ fn create_graphics_pipeline_with_flags(
     blend: Blend,
     flags: vk::PipelineCreateFlags,
     meter_mode: i32,
+    night_log: bool,
 ) -> RendererResult<vk::Pipeline> {
     let entry_name = CString::new("main")?;
-    let meter_entries = [vk::SpecializationMapEntry::default().constant_id(0).offset(0).size(4)];
-    let meter_data = meter_mode.to_ne_bytes();
+    let meter_entries = [
+        vk::SpecializationMapEntry::default().constant_id(0).offset(0).size(4),
+        vk::SpecializationMapEntry::default().constant_id(1).offset(4).size(4),
+    ];
+    let mut meter_data = [0u8; 8];
+    meter_data[..4].copy_from_slice(&meter_mode.to_ne_bytes());
+    meter_data[4..].copy_from_slice(&i32::from(night_log).to_ne_bytes());
     let meter_specialization = vk::SpecializationInfo::default().map_entries(&meter_entries).data(&meter_data);
     let mut fragment_stage = vk::PipelineShaderStageCreateInfo::default()
         .stage(vk::ShaderStageFlags::FRAGMENT)
         .module(fragment_module)
         .name(&entry_name);
-    if meter_mode != 0 {
+    if meter_mode != 0 || night_log {
         fragment_stage = fragment_stage.specialization_info(&meter_specialization);
     }
     let stages = [
@@ -3924,7 +3983,7 @@ fn create_graphics_pipeline_with_flags(
         .alpha_blend_op(vk::BlendOp::ADD)
         .color_write_mask(match meter_mode {
             0 => vk::ColorComponentFlags::RGBA,
-            1 => vk::ColorComponentFlags::R | vk::ColorComponentFlags::A,
+            1 => vk::ColorComponentFlags::R | vk::ColorComponentFlags::B | vk::ColorComponentFlags::A,
             _ => vk::ColorComponentFlags::G,
         })];
     let color_blend =
@@ -6544,6 +6603,7 @@ impl OutputTarget {
             scale_scene_coordinates(&mut shader_frame, self.extent, self.scene_extent);
             // The otherwise unused .w lane carries the camera pre-exposure.
             shader_frame.camera_position_distance[3] = camera.preexposure;
+            shader_frame.material_state[1] = night_lane(shader_frame.material_state[1], camera.night_ev, camera.preexposure);
             let bytes = std::slice::from_raw_parts(
                 (&shader_frame as *const ShaderFrame).cast::<u8>(),
                 size_of::<ShaderFrame>(),
@@ -6686,6 +6746,7 @@ impl OutputTarget {
                 let mut meter_frame = ShaderFrame::from_uniforms(uniforms, self.viewport, body_selector);
                 scale_scene_coordinates(&mut meter_frame, self.extent, meter_extent);
                 meter_frame.camera_position_distance[3] = camera.preexposure;
+                meter_frame.material_state[1] = night_lane(meter_frame.material_state[1], camera.night_ev, camera.preexposure);
                 let meter_bytes = std::slice::from_raw_parts(
                     (&meter_frame as *const ShaderFrame).cast::<u8>(),
                     size_of::<ShaderFrame>(),
@@ -7022,8 +7083,8 @@ mod tests {
     #[test]
     fn twilight_to_night_key_cannot_jump_the_continuous_exposure() {
         let start = Instant::now();
-        let dusk = post::MeterReading { log2_luminance: -10.0, coverage: 1.0, sunlit: 1.0, band_log2: None };
-        let night = post::MeterReading { log2_luminance: -23.0, coverage: 1.0, sunlit: 0.0, band_log2: None };
+        let dusk = post::MeterReading { log2_luminance: -10.0, coverage: 1.0, sunlit: 1.0, band_log2: None, ..Default::default() };
+        let night = post::MeterReading { log2_luminance: -23.0, coverage: 1.0, sunlit: 0.0, band_log2: None, ..Default::default() };
         let mut exposure = ExposureController::new();
         for frame in 0..10 {
             exposure.update(Some(dusk), None, false, start + Duration::from_millis(frame * 50));
@@ -7039,15 +7100,15 @@ mod tests {
         for frame in 50..62 {
             exposure.update(Some(night), None, false, start + Duration::from_millis(frame * 50));
         }
-        assert!((exposure.ev - ExposureController::target_for(night.log2_luminance, 0.0)).abs() < 0.01,
+        assert!((exposure.ev - ExposureController::target_for(night.log2_luminance, 0.0, 0.0)).abs() < 0.01,
             "explicit cuts should still settle immediately");
     }
 
     #[test]
     fn alternating_twilight_meter_classes_cannot_close_exposure_in_a_step() {
         let start = Instant::now();
-        let dusk = post::MeterReading { log2_luminance: -10.0, coverage: 1.0, sunlit: 1.0, band_log2: None };
-        let night = post::MeterReading { log2_luminance: -23.0, coverage: 1.0, sunlit: 0.0, band_log2: None };
+        let dusk = post::MeterReading { log2_luminance: -10.0, coverage: 1.0, sunlit: 1.0, band_log2: None, ..Default::default() };
+        let night = post::MeterReading { log2_luminance: -23.0, coverage: 1.0, sunlit: 0.0, band_log2: None, ..Default::default() };
         let mut exposure = ExposureController::new();
         exposure.ev = 9.0;
         exposure.snap_frames = 0;
@@ -7061,16 +7122,40 @@ mod tests {
         }
         // A genuinely daylit subject must retain the fast protection.
         let day = post::MeterReading { log2_luminance: ExposureController::DAY_LUMINANCE_LOG2,
-            coverage: 1.0, sunlit: 1.0, band_log2: None };
+            coverage: 1.0, sunlit: 1.0, band_log2: None, ..Default::default() };
         exposure.update(Some(day), None, false, start + Duration::from_millis(5000));
         assert!(exposure.ev <= 1.5, "daylight protection: {}", exposure.ev);
+    }
+
+    #[test]
+    fn a_city_filled_night_frame_is_exposed_for_its_lights() {
+        // The night offset darkens moonlit land, not a frame of city light.
+        let key = -19.0;
+        let moonlit = ExposureController::target_for(key, 0.0, 0.0);
+        let city = ExposureController::target_for(key, 0.0, 1.0);
+        assert!((city - moonlit - 1.6).abs() < 0.01, "{moonlit} {city}");
+        // The night series follows a bright night key below EV 16, never above.
+        let mut exposure = ExposureController::new();
+        let bright = post::MeterReading { log2_luminance: -16.0, coverage: 1.0, night_log2: Some(-16.0), night_city: 1.0, city: 1.0, ..Default::default() };
+        exposure.update(Some(bright), None, false, Instant::now());
+        assert!(exposure.night_ev < ExposureController::NIGHT_SERIES_EV - 1.0, "{}", exposure.night_ev);
+        let dark = post::MeterReading { log2_luminance: -24.0, coverage: 1.0, night_log2: Some(-24.0), ..Default::default() };
+        let mut exposure = ExposureController::new();
+        exposure.update(Some(dark), None, false, Instant::now());
+        assert_eq!(exposure.night_ev, ExposureController::NIGHT_SERIES_EV);
+        // The lane carries the night series over the camera, signed by the weather flag.
+        for (flag, ev, pre) in [(0.0, 16.0, 1.0), (1.0, 16.0, 65536.0), (1.0, 12.5, 4096.0), (0.0, 1.0, 1.0e5)] {
+            let lane = night_lane(flag, ev, pre);
+            assert_eq!(lane > 0.0, flag > 0.5);
+            assert!((lane.abs() / (2f32.powf(ev) / pre) - 1.0).abs() < 1.0e-5);
+        }
     }
 
     #[test]
     fn sunrise_band_keeps_fast_protection_even_above_the_twilight_threshold() {
         let start = Instant::now();
         let sunrise = post::MeterReading { log2_luminance: -23.0, coverage: 1.0,
-            sunlit: 0.0, band_log2: Some(-6.0) };
+            sunlit: 0.0, band_log2: Some(-6.0), ..Default::default() };
         let mut exposure = ExposureController::new();
         exposure.ev = 12.0;
         exposure.snap_frames = 0;
@@ -7085,9 +7170,9 @@ mod tests {
     fn steering_the_camera_adapts_at_full_speed() {
         let start = Instant::now();
         let day = post::MeterReading { log2_luminance: ExposureController::DAY_LUMINANCE_LOG2,
-            coverage: 1.0, sunlit: 1.0, band_log2: None };
-        let dusk = post::MeterReading { log2_luminance: -10.0, coverage: 1.0, sunlit: 1.0, band_log2: None };
-        let night = post::MeterReading { log2_luminance: -23.0, coverage: 1.0, sunlit: 0.0, band_log2: None };
+            coverage: 1.0, sunlit: 1.0, band_log2: None, ..Default::default() };
+        let dusk = post::MeterReading { log2_luminance: -10.0, coverage: 1.0, sunlit: 1.0, band_log2: None, ..Default::default() };
+        let night = post::MeterReading { log2_luminance: -23.0, coverage: 1.0, sunlit: 0.0, band_log2: None, ..Default::default() };
         let settle = |reading, ms: &mut u64, exposure: &mut ExposureController| {
             for _ in 0..300 {
                 exposure.update(Some(reading), None, false, start + Duration::from_millis(*ms));
@@ -7105,14 +7190,14 @@ mod tests {
             exposure.update(Some(night), None, false, start + Duration::from_millis(ms));
             ms += 33;
         }
-        let night_ev = ExposureController::target_for(night.log2_luminance, night.sunlit);
+        let night_ev = ExposureController::target_for(night.log2_luminance, night.sunlit, 0.0);
         assert!(night_ev - exposure.ev < 1.0, "pan to night stuck at {}", exposure.ev);
         // Drag from the night side onto dusk-lit ground: highlight
         // protection holds, never more than its 1.5 stops over.
         settle(night, &mut ms, &mut exposure);
         exposure.steer();
         exposure.update(Some(dusk), None, false, start + Duration::from_millis(ms));
-        let dusk_ev = ExposureController::target_for(dusk.log2_luminance, dusk.sunlit);
+        let dusk_ev = ExposureController::target_for(dusk.log2_luminance, dusk.sunlit, 0.0);
         assert!(exposure.ev <= dusk_ev + ExposureController::MAX_OVEREXPOSURE_STOPS + 1.0e-4,
             "pan to dusk left {} over {dusk_ev}", exposure.ev);
     }
@@ -7120,8 +7205,8 @@ mod tests {
     #[test]
     fn delayed_twilight_meter_can_close_quickly_after_a_camera_cut() {
         let start = Instant::now();
-        let dusk = post::MeterReading { log2_luminance: -10.0, coverage: 1.0, sunlit: 1.0, band_log2: None };
-        let night = post::MeterReading { log2_luminance: -23.0, coverage: 1.0, sunlit: 0.0, band_log2: None };
+        let dusk = post::MeterReading { log2_luminance: -10.0, coverage: 1.0, sunlit: 1.0, band_log2: None, ..Default::default() };
+        let night = post::MeterReading { log2_luminance: -23.0, coverage: 1.0, sunlit: 0.0, band_log2: None, ..Default::default() };
         let mut exposure = ExposureController::new();
         exposure.cut();
         // The last snap reading belongs to the night class; the next
@@ -7141,10 +7226,10 @@ mod tests {
         // small step for a small change in how sunlit the key is, never by
         // the whole difference between half and full compensation.
         let dusk = ExposureController::DAY_LUMINANCE_LOG2 - 10.0;
-        let half = ExposureController::target_for(dusk, 1.0);
-        let full = ExposureController::target_for(dusk, 0.0);
+        let half = ExposureController::target_for(dusk, 1.0, 0.0);
+        let full = ExposureController::target_for(dusk, 0.0, 0.0);
         assert!(full - half > 3.0, "half {half:.2} full {full:.2}");
-        let nearly = ExposureController::target_for(dusk, 0.95);
+        let nearly = ExposureController::target_for(dusk, 0.95, 0.0);
         assert!((nearly - half).abs() < 0.3, "sunlit 0.95: {nearly:.2} against {half:.2}");
     }
 
@@ -7156,14 +7241,14 @@ mod tests {
         exposure.ev = 17.0;
         // Panning from the night sky back to the daylit Earth (no cut):
         // at most 1.5 stops over on the first frame, within 0.1 stop by 0.4 s.
-        let day = post::MeterReading { log2_luminance: ExposureController::DAY_LUMINANCE_LOG2, coverage: 1.0, sunlit: 1.0, band_log2: None };
+        let day = post::MeterReading { log2_luminance: ExposureController::DAY_LUMINANCE_LOG2, coverage: 1.0, sunlit: 1.0, band_log2: None, ..Default::default() };
         exposure.update(Some(day), None, false, start);
         exposure.update(Some(day), None, false, start + Duration::from_millis(33));
         assert!(exposure.ev <= 1.5, "first frames {:.2} EV over", exposure.ev);
         exposure.update(Some(day), None, false, start + Duration::from_millis(400));
         assert!(exposure.ev < 0.1, "{:.2}", exposure.ev);
         // Back to the night: still the slow ~0.9 s easing.
-        let night = post::MeterReading { log2_luminance: -21.4, coverage: 1.0, sunlit: 0.0, band_log2: None };
+        let night = post::MeterReading { log2_luminance: -21.4, coverage: 1.0, sunlit: 0.0, band_log2: None, ..Default::default() };
         exposure.update(Some(night), None, false, start + Duration::from_millis(433));
         exposure.update(Some(night), None, false, start + Duration::from_millis(533));
         assert!(exposure.ev < 3.0, "{:.2}", exposure.ev);
@@ -7455,13 +7540,13 @@ mod tests {
         // Draw 1 keeps the night side at its own brightness, draw 2 drops it;
         // the camera's image keeps the night series' gain.
         assert!(shader.contains("return METER_MODE == 1 ? 1.0 : 0.0;"));
-        assert!(shader.contains("max(1.0, NIGHT_SERIES_PREEXPOSURE / preexposure())"));
+        assert!(shader.contains("max(1.0, night_series_ratio())"));
         // Flashes are held 1.5 stops back from the camera at EV 19 (flash_gain).
-        assert!(shader.contains("min(1.0, 2.8 * NIGHT_SERIES_PREEXPOSURE / preexposure())"));
+        assert!(shader.contains("min(1.0, 2.8 * night_series_ratio())"));
         assert!(!shader.contains("65536.0 /"), "the night series' exposure must not be written out again");
         // No exposure in the meter's output, and no lit/night flag anywhere:
         // a flag that moves with the exposure fed back into it.
-        assert!(shader.contains("out_color = vec4(luminance, luminance, 0.0, coverage);"));
+        assert!(shader.contains("out_color = vec4(luminance, luminance, METER_MODE == 1 ? min(meter_city, luminance) : 0.0, coverage);"));
         assert!(!shader.contains("metered_lit"));
         // Kept only for the driver's register allocation (64, not 72).
         assert!(shader.contains("lit_ground ? coverage : -coverage"));

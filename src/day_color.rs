@@ -82,11 +82,19 @@ impl SurfaceNormalHemispheres {
 /// hemisphere pair makes that contract explicit at the renderer boundary.
 pub struct NightEmissionPreview {
     texture: PreviewTexture,
+    log_radiance: bool,
 }
 
 impl NightEmissionPreview {
     pub fn texture(&self) -> &PreviewTexture {
         &self.texture
+    }
+
+    /// The map holds log2 radiance (tools/night-viirs-bake, sidecar
+    /// colour space "linear"), not the sRGB-coded Black Marble display
+    /// product; the static virtual texture's night layer must match.
+    pub fn log_radiance(&self) -> bool {
+        self.log_radiance
     }
 }
 
@@ -436,8 +444,16 @@ pub fn load_optional_night_emission(
     if !day_colours_present {
         return Err(DayColorError::NightEmissionWithoutDayColour);
     }
+    // Black Marble 2016 is sRGB-coded; the VIIRS-like bake declares its log
+    // radiance "linear". Anything else is rejected by the loader below.
+    let declared_linear = fs::read(default_sidecar_path(Path::new(&payload)))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|meta| meta.get("color_space").and_then(|value| value.as_str()) == Some("linear"));
+    let color_space = if declared_linear { PreviewColorSpace::Linear } else { PreviewColorSpace::Srgb };
     Ok(Some(NightEmissionPreview {
-        texture: load_preview_texture(NIGHT_EMISSION_ENV, payload, PreviewColorSpace::Srgb)?,
+        texture: load_preview_texture(NIGHT_EMISSION_ENV, payload, color_space)?,
+        log_radiance: declared_linear,
     }))
 }
 

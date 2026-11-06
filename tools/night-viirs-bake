@@ -1,0 +1,420 @@
+#!/usr/bin/env python3
+"""Bake the night lights from VIIRS-like radiance into the static virtual texture.
+
+Black Marble 2016 (the old night layer) is an 8-bit display product: it
+saturates at ~20-30 nW cm^-2 sr^-1, so every city's urban area is one flat
+plateau (Chicago: 85th and 97th percentile equal), and through a long lens a
+city was a flat blob. The global NPP-VIIRS-like nighttime light data
+(Chen et al., version 2, Harvard Dataverse doi:10.7910/DVN/YGIVCD, annual,
+15 arc-second, radiance in nW cm^-2 sr^-1, background and water masked) keeps
+the full range (suburbs 10-40, cores and airports 100-400).
+
+Output, in --out:
+  earth-static.earthvt  three layers at 65536x32768 (was 32768x16384):
+                        night = log2 radiance (0.5-1024 nW, 11 stops, 0 =
+                        dark), BC4; the NASA cloud map and GEBCO relief are
+                        carried over (their finest level upsampled 2x, every
+                        coarser level copied block for block).
+  night-tail.bc4(.json) the night levels from 4096 wide down, resident.
+The sidecar declares color_space "linear": the renderer reads that as the
+log-radiance encoding (earth_textured.frag nasa_lights).
+
+Usage: night-viirs-bake --viirs nppviirs_like_V2_2025.tif
+                        --static-vt OLD/earth-static.earthvt --out DIR [--work DIR]
+Needs numpy only. Peak disk ~20 GB in --work, a few GB of RAM, ~1 h.
+"""
+import argparse, json, mmap, os, struct, sys, time, zlib
+from pathlib import Path
+import numpy as np
+
+# ---------------------------------------------------------------- encoding
+LOG_FLOOR_NW = 0.5      # radiance encoded as 1/255.. ; below: dark (0)
+LOG_STOPS = 11.0        # 0.5 .. 1024 nW
+WIDTH, HEIGHT = 65536, 32768
+TAIL_WIDTH = 4096
+TILE, GUTTER = 256, 4
+PADDED = TILE + 2 * GUTTER
+
+def encode_log(rad):
+    rad = np.nan_to_num(rad, nan=0.0, posinf=0.0, neginf=0.0)
+    e = np.log2(np.maximum(rad, LOG_FLOOR_NW) / LOG_FLOOR_NW) / LOG_STOPS
+    # 1/255 marks the floor itself so that a lit texel never reads as dark
+    return np.where(rad >= LOG_FLOOR_NW, np.clip(e, 1.0 / 255.0, 1.0), 0.0)
+
+def bc4_encode_blocks(img):
+    """img (H, W) in 0..1, H and W multiples of 4 -> uint8 (H/4, W/4, 8)."""
+    h, w = img.shape
+    v = np.clip(np.round(img * 255.0), 0, 255).reshape(h // 4, 4, w // 4, 4).transpose(0, 2, 1, 3).reshape(-1, 16)
+    hi = v.max(1); lo = v.min(1)
+    span = np.maximum(hi - lo, 1e-6)
+    level = np.round((v - lo[:, None]) / span[:, None] * 7).astype(np.uint64)   # 0 = lo .. 7 = hi
+    idx = np.where(level == 7, 0, np.where(level == 0, 1, 8 - level)).astype(np.uint64)
+    flat = hi == lo
+    idx[flat] = 0
+    bits = np.zeros(len(v), np.uint64)
+    for j in range(16):
+        bits |= idx[:, j] << np.uint64(3 * j)
+    out = np.empty((len(v), 8), np.uint8)
+    out[:, 0] = hi.astype(np.uint8)
+    out[:, 1] = np.where(flat, hi, lo).astype(np.uint8)
+    for i in range(6):
+        out[:, 2 + i] = ((bits >> np.uint64(8 * i)) & np.uint64(255)).astype(np.uint8)
+    return out.reshape(h // 4, w // 4, 8)
+
+def bc4_decode_blocks(blocks):
+    """uint8 (..., 8) BC4 blocks -> float (..., 16) values in 0..1 (row-major 4x4)."""
+    b = blocks.reshape(-1, 8)
+    e0 = b[:, 0].astype(np.float32); e1 = b[:, 1].astype(np.float32)
+    bits = np.zeros(len(b), np.uint64)
+    for i in range(6):
+        bits |= b[:, 2 + i].astype(np.uint64) << np.uint64(8 * i)
+    idx = np.stack([((bits >> np.uint64(3 * j)) & np.uint64(7)).astype(np.int64) for j in range(16)], -1)
+    pal = np.empty((len(b), 8), np.float32)
+    pal[:, 0] = e0; pal[:, 1] = e1
+    big = e0 > e1
+    for k in range(1, 7):
+        pal[:, k + 1] = ((7 - k) * e0 + k * e1) / 7
+    small = ~big
+    for k in range(1, 5):
+        pal[small, k + 1] = ((5 - k) * e0[small] + k * e1[small]) / 5
+    pal[small, 6] = 0.0; pal[small, 7] = 255.0
+    return (np.take_along_axis(pal, idx, 1) / 255.0).reshape(blocks.shape[:-1] + (16,))
+
+def blocks_to_image(blocks):
+    """(by, bx, 16) -> (4 by, 4 bx)."""
+    by, bx = blocks.shape[:2]
+    return blocks.reshape(by, bx, 4, 4).transpose(0, 2, 1, 3).reshape(by * 4, bx * 4)
+
+# ---------------------------------------------------------------- VIIRS-like source
+class Viirs:
+    def __init__(self, path):
+        self.path = path
+        f = open(path, "rb")
+        head = f.read(16)
+        if head[:4] != b"II+\x00":
+            raise SystemExit("expected a little-endian BigTIFF")
+        f.seek(struct.unpack("<Q", head[8:16])[0]); n = struct.unpack("<Q", f.read(8))[0]
+        tags = {}
+        for _ in range(n):
+            tag, typ, cnt = struct.unpack("<HHQ", f.read(12)); raw = f.read(8)
+            tags[tag] = (typ, cnt, raw)
+        def value(tag):
+            typ, cnt, raw = tags[tag]
+            return struct.unpack("<H", raw[:2])[0] if typ == 3 else struct.unpack("<I", raw[:4])[0]
+        def array(tag, dtype, size):
+            typ, cnt, raw = tags[tag]
+            if cnt * size <= 8:
+                return np.frombuffer(raw[:cnt * size], dtype)
+            pos = f.tell(); f.seek(struct.unpack("<Q", raw)[0]); data = np.frombuffer(f.read(cnt * size), dtype); f.seek(pos)
+            return data
+        self.width, self.height = value(256), value(257)
+        assert value(258) == 32 and value(259) == 1 and value(339) == 3, "float32, uncompressed"
+        self.tile_w, self.tile_h = value(322), value(323)
+        self.offsets = array(324, "<u8", 8)
+        scale = array(33550, "<f8", 8); tie = array(33922, "<f8", 8)
+        self.deg = float(scale[0]); self.lon0 = float(tie[3]); self.lat0 = float(tie[4])
+        assert abs(self.deg - float(scale[1])) < 1e-12 and abs(self.lon0 + 180.0) < 1e-6
+        assert abs(self.width * self.deg - 360.0) < 1e-3, "global in longitude"   # 80150 px span 359.99985 deg
+        self.tiles_x = (self.width + self.tile_w - 1) // self.tile_w
+        self.mm = np.memmap(path, dtype=np.uint8, mode="r")
+        f.close()
+
+    def rows(self, r0, r1):
+        """Full-width rows [r0, r1) as float32 (zeros outside the raster)."""
+        out = np.zeros((r1 - r0, self.width), np.float32)
+        a, b = max(r0, 0), min(r1, self.height)
+        if a >= b:
+            return out
+        tw, th = self.tile_w, self.tile_h
+        for ty in range(a // th, (b - 1) // th + 1):
+            y0 = ty * th; ys, ye = max(a, y0), min(b, y0 + th)
+            for tx in range(self.tiles_x):
+                o = int(self.offsets[ty * self.tiles_x + tx])
+                tile = self.mm[o:o + 4 * tw * th].view("<f4").reshape(th, tw)
+                x0 = tx * tw; xe = min(self.width, x0 + tw)
+                out[ys - r0:ye - r0, x0:xe] = tile[ys - y0:ye - y0, :xe - x0]
+        np.nan_to_num(out, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+        out[out < 0] = 0.0
+        return out
+
+def area_resample_axis(data, edges, axis):
+    """Mean of piecewise-constant `data` between fractional pixel `edges` along `axis`."""
+    data = np.moveaxis(data, axis, -1).astype(np.float64)
+    c = np.concatenate([np.zeros(data.shape[:-1] + (1,)), np.cumsum(data, -1)], -1)
+    edges = np.clip(edges, 0, data.shape[-1])
+    i = np.minimum(np.floor(edges).astype(np.int64), data.shape[-1] - 1); f = edges - i
+    at = c[..., i] + (c[..., i + 1] - c[..., i]) * f
+    mean = (at[..., 1:] - at[..., :-1]) / np.maximum(np.diff(edges), 1e-12)
+    return np.moveaxis(mean.astype(np.float32), -1, axis)
+
+# ---------------------------------------------------------------- earthvt
+class EarthVt:
+    def __init__(self, path):
+        self.f = open(path, "rb"); self.b = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ)
+        b = self.b
+        assert b[:8] == b"EARTHVT\0"
+        self.layer_count = struct.unpack_from("<H", b, 20)[0]
+        index_count = struct.unpack_from("<I", b, 28)[0]
+        lt, it, _ = struct.unpack_from("<QQQ", b, 32)
+        self.layers = []
+        for i in range(self.layer_count):
+            o = lt + 48 * i
+            lid, ch, fmt, mips = struct.unpack_from("<HHHH", b, o); bw, bh, first, cnt, flags = struct.unpack_from("<IIIII", b, o + 8)
+            self.layers.append(dict(id=lid, channel=ch, format=fmt, mips=mips, width=bw, height=bh, flags=flags))
+        self.index = {}
+        for k in range(index_count):
+            o = it + 48 * k
+            layer, mip, x, y = struct.unpack_from("<HHII", b, o); po, pb = struct.unpack_from("<QQ", b, o + 16)
+            self.index[(layer, mip, x, y)] = (po, pb)
+    def layer(self, channel):
+        return next(l for l in self.layers if l["channel"] == channel)
+    def payload(self, layer_id, mip, x, y):
+        po, pb = self.index[(layer_id, mip, x, y)]
+        return self.b[po:po + pb]
+
+CHANNEL_NIGHT, CHANNEL_CLOUDS, CHANNEL_RELIEF = 3, 5, 2
+FORMAT_BC5, FORMAT_BC4 = 3, 4
+FLAGS = 2 | 4   # wrap X, clamp Y
+
+def mip_dims(m):
+    return max(WIDTH >> m, 1), max(HEIGHT >> m, 1)
+
+def full_mips():
+    n = 1
+    while max(WIDTH >> (n - 1), HEIGHT >> (n - 1)) > 1:
+        n += 1
+    return n
+
+def tile_grid(m):
+    w, h = mip_dims(m)
+    return (w + TILE - 1) // TILE, (h + TILE - 1) // TILE
+
+def tile_from_blocks(blocks, x, y):
+    """The old baker's layout: 66x66 blocks from block (64x - 1, 64y - 1), X wrapping, Y clamped."""
+    bh, bw = blocks.shape[:2]
+    n = PADDED // 4
+    rows = np.clip(np.arange(n) + y * 64 - 1, 0, bh - 1)
+    cols = np.minimum(np.mod(np.arange(n) + x * 64 - 1, bw), bw - 1)
+    return np.ascontiguousarray(blocks[rows][:, cols]).tobytes()
+
+def log(msg):
+    print(time.strftime("%H:%M:%S"), msg, flush=True)
+
+def source_key(*paths):
+    """What a cached intermediate was made from: path, size and mtime of each input."""
+    return json.dumps([[str(Path(p).resolve()), os.stat(p).st_size, int(os.stat(p).st_mtime)] for p in paths])
+
+def cached(path, size, key):
+    k = Path(str(path) + ".key")
+    return path.exists() and path.stat().st_size == size and k.exists() and k.read_text() == key
+
+def mark(path, key):
+    Path(str(path) + ".key").write_text(key)
+
+# ---------------------------------------------------------------- stages
+def bake_night_radiance(viirs, work):
+    """Mip 0 radiance at 65536x32768 (float32 memmap) by area averaging."""
+    path = work / "night-mip0.f32"
+    key = source_key(viirs.path) + f" {LOG_FLOOR_NW} {LOG_STOPS} {WIDTH}x{HEIGHT}"
+    if cached(path, WIDTH * HEIGHT * 4, key):
+        log("night mip 0 radiance: reusing"); return np.memmap(path, np.float32, "r", shape=(HEIGHT, WIDTH))
+    out = np.memmap(path.with_suffix(".partial"), np.float32, "w+", shape=(HEIGHT, WIDTH))
+    col_edges = np.arange(WIDTH + 1) * (viirs.width / WIDTH)
+    band = 512
+    for r0 in range(0, HEIGHT, band):
+        lat_edges = 90.0 - np.arange(r0, r0 + band + 1) * (180.0 / HEIGHT)
+        src_edges = (viirs.lat0 - lat_edges) / viirs.deg          # source rows (may be negative: north of 83.66 N)
+        s0 = int(np.floor(src_edges[0])); s1 = int(np.ceil(src_edges[-1])) + 1
+        rows = viirs.rows(s0, s1)
+        cols = area_resample_axis(rows, col_edges, 1)
+        out[r0:r0 + band] = area_resample_axis(cols, src_edges - s0, 0)
+        if (r0 // band) % 8 == 0:
+            log(f"night mip 0 rows {r0}/{HEIGHT}")
+    out.flush(); del out
+    os.replace(path.with_suffix(".partial"), path)
+    mark(path, key)
+    return np.memmap(path, np.float32, "r", shape=(HEIGHT, WIDTH))
+
+def night_mips_blocks(mip0, work):
+    """Radiance mips by 2x2 means; each encoded (log) to BC4 blocks. Returns {mip: blocks}."""
+    mips = full_mips(); blocks = {}
+    current = mip0
+    for m in range(mips):
+        w, h = mip_dims(m)
+        bw, bh = max(w // 4, 1), max(h // 4, 1)
+        bpath = work / f"night-blocks-{m}.u8"
+        if m > 0:
+            pw, ph = mip_dims(m - 1)
+            nxt = np.memmap(work / f"night-mip{m}.f32", np.float32, "w+", shape=(h, w)) if w * h > 1 << 24 else np.zeros((h, w), np.float32)
+            step = 1024
+            for r in range(0, h, step):
+                src = np.asarray(current[2 * r:min(2 * (r + step), ph)], np.float64)
+                if ph == 1:
+                    src = np.repeat(src, 2, 0)
+                if pw == 1:
+                    src = np.repeat(src, 2, 1)
+                sh, sw = src.shape
+                nxt[r:r + sh // 2] = src.reshape(sh // 2, 2, sw // 2, 2).mean((1, 3))
+            current = nxt
+        blk = np.memmap(bpath, np.uint8, "w+", shape=(bh, bw, 8))
+        step = 2048
+        for r in range(0, max(h, 4), step):
+            band = np.asarray(current[r:r + step], np.float32)
+            # tiny mips: pad to a whole block with the edge texel
+            if band.shape[0] < 4: band = band[np.minimum(np.arange(4), band.shape[0] - 1)]
+            if band.shape[1] < 4: band = band[:, np.minimum(np.arange(4), band.shape[1] - 1)]
+            hh = band.shape[0] - band.shape[0] % 4; ww = band.shape[1] - band.shape[1] % 4
+            enc = bc4_encode_blocks(encode_log(band[:hh, :ww]))
+            blk[r // 4:r // 4 + enc.shape[0]] = enc
+        blk.flush()
+        blocks[m] = blk
+        log(f"night mip {m} {w}x{h} encoded")
+        if m == 0:
+            pass
+    return blocks
+
+def upsampled_blocks(vt, channel, fmt, work, vt_path):
+    """New mip 0 of a carried-over layer: the old mip 0 decoded, upsampled 2x (bilinear), re-encoded."""
+    layer = vt.layer(channel)
+    assert layer["width"] * 2 == WIDTH and layer["height"] * 2 == HEIGHT, "old static VT must be 32768x16384"
+    comps = 2 if fmt == FORMAT_BC5 else 1
+    bpath = work / f"carry-{channel}-mip0.u8"
+    bw, bh = WIDTH // 4, HEIGHT // 4
+    key = source_key(vt_path) + f" {channel} {WIDTH}x{HEIGHT}"
+    if cached(bpath, bw * bh * 8 * comps, key):
+        log(f"layer {channel}: reusing upsampled mip 0")
+        return np.memmap(bpath, np.uint8, "r", shape=(bh, bw, 8 * comps))
+    out = np.memmap(bpath.with_suffix(".partial"), np.uint8, "w+", shape=(bh, bw, 8 * comps))
+    ow, oh = layer["width"], layer["height"]
+    otx, oty = (ow + TILE - 1) // TILE, (oh + TILE - 1) // TILE
+    for ty in range(oty):
+        # one old tile row with one gutter pixel above and below: (258, ow) per component
+        strip = np.zeros((comps, TILE + 2, ow), np.float32)
+        for tx in range(otx):
+            raw = np.frombuffer(vt.payload(layer["id"], 0, tx, ty), np.uint8).reshape(PADDED // 4, PADDED // 4, 8 * comps)
+            for c in range(comps):
+                img = blocks_to_image(bc4_decode_blocks(raw[..., 8 * c:8 * c + 8]))
+                strip[c, :, tx * TILE:(tx + 1) * TILE] = img[GUTTER - 1:GUTTER + TILE + 1, GUTTER:GUTTER + TILE]
+        new_rows = []
+        for c in range(comps):
+            s = strip[c]
+            # x: wrap; new[2i] = .75 s[i] + .25 s[i-1], new[2i+1] = .75 s[i] + .25 s[i+1]
+            left, right = np.roll(s, 1, 1), np.roll(s, -1, 1)
+            ux = np.empty((s.shape[0], 2 * ow), np.float32)
+            ux[:, 0::2] = 0.75 * s + 0.25 * left; ux[:, 1::2] = 0.75 * s + 0.25 * right
+            # y: rows 1..256 of the strip are this tile row; 0 and 257 the neighbours (clamped at the poles by the gutter)
+            mid = ux[1:-1]; up = ux[:-2]; down = ux[2:]
+            uy = np.empty((2 * TILE, 2 * ow), np.float32)
+            uy[0::2] = 0.75 * mid + 0.25 * up; uy[1::2] = 0.75 * mid + 0.25 * down
+            new_rows.append(bc4_encode_blocks(np.clip(uy, 0, 1)))
+        out[ty * 128:(ty + 1) * 128] = np.concatenate(new_rows, -1)
+        if ty % 8 == 0:
+            log(f"layer {channel}: upsampled tile row {ty}/{oty}")
+    out.flush(); del out
+    os.replace(bpath.with_suffix(".partial"), bpath)
+    mark(bpath, key)
+    return np.memmap(bpath, np.uint8, "r", shape=(bh, bw, 8 * comps))
+
+def write_vt(out_path, vt, night_blocks, carried):
+    mips = full_mips()
+    layers = []   # (id, channel, format, bytes per tile)
+    layers.append((1, CHANNEL_NIGHT, FORMAT_BC4, (PADDED // 4) ** 2 * 8))
+    layers.append((2, CHANNEL_CLOUDS, FORMAT_BC4, (PADDED // 4) ** 2 * 8))
+    layers.append((3, CHANNEL_RELIEF, FORMAT_BC5, (PADDED // 4) ** 2 * 16))
+    keys = []
+    for lid, ch, fmt, tb in layers:
+        for m in range(mips):
+            tx, ty = tile_grid(m)
+            for y in range(ty):
+                for x in range(tx):
+                    keys.append((lid, ch, fmt, tb, m, x, y))
+    header_bytes, layer_bytes, entry_bytes = 96, 48, 48
+    layer_table = header_bytes
+    index_offset = layer_table + layer_bytes * len(layers)
+    payload_offset = (index_offset + entry_bytes * len(keys) + 15) // 16 * 16
+    offsets = []; cursor = payload_offset
+    for k in keys:
+        offsets.append(cursor); cursor += k[3]
+    tmp = out_path.with_suffix(".earthvt.partial")
+    with open(tmp, "wb") as f:
+        f.truncate(cursor)
+        hashes = []
+        old_ids = {CHANNEL_CLOUDS: vt.layer(CHANNEL_CLOUDS)["id"], CHANNEL_RELIEF: vt.layer(CHANNEL_RELIEF)["id"]}
+        done = 0
+        for (lid, ch, fmt, tb, m, x, y), off in zip(keys, offsets):
+            if ch == CHANNEL_NIGHT:
+                payload = tile_from_blocks(night_blocks[m], x, y)
+            elif m == 0:
+                payload = tile_from_blocks(carried[ch], x, y)
+            else:
+                payload = bytes(vt.payload(old_ids[ch], m - 1, x, y))
+            assert len(payload) == tb, (lid, m, x, y, len(payload), tb)
+            f.seek(off); f.write(payload); hashes.append(zlib.crc32(payload))
+            done += 1
+            if done % 20000 == 0:
+                log(f"tiles {done}/{len(keys)}")
+        head = bytearray(header_bytes)
+        head[:8] = b"EARTHVT\0"
+        struct.pack_into("<HH", head, 8, 1, header_bytes)
+        struct.pack_into("<HHHHH", head, 16, TILE, GUTTER, len(layers), layer_bytes, entry_bytes)
+        struct.pack_into("<I", head, 28, len(keys))
+        struct.pack_into("<QQQQ", head, 32, layer_table, index_offset, payload_offset, cursor)
+        f.seek(0); f.write(head)
+        first = 0
+        for lid, ch, fmt, tb in layers:
+            count = sum(1 for k in keys if k[0] == lid)
+            entry = bytearray(layer_bytes)
+            struct.pack_into("<HHHHIIIII", entry, 0, lid, ch, fmt, mips, WIDTH, HEIGHT, first, count, FLAGS)
+            f.write(entry); first += count
+        f.seek(index_offset)
+        index = bytearray(entry_bytes * len(keys))
+        for i, ((lid, ch, fmt, tb, m, x, y), off, h) in enumerate(zip(keys, offsets, hashes)):
+            struct.pack_into("<HHIIIQQI", index, i * entry_bytes, lid, m, x, y, 0, off, tb, h)
+        f.write(index)
+    os.replace(tmp, out_path)
+    log(f"wrote {out_path} ({cursor / 1e9:.2f} GB, {len(keys)} tiles)")
+
+def write_tail(night_blocks, out_dir):
+    first = next(m for m in range(full_mips()) if mip_dims(m)[0] <= TAIL_WIDTH)
+    data = bytearray(); mips = []
+    for m in range(first, full_mips()):
+        w, h = mip_dims(m)
+        if w < 8 and mips:
+            break
+        mips.append({"byte_offset": len(data), "width": w, "height": h})
+        data += np.ascontiguousarray(night_blocks[m]).tobytes()
+    w, h = mip_dims(first)
+    meta = {"asset": "earth_native_preview_texture", "color_space": "linear", "filter": "area", "height": h,
+            "layout": "equirectangular", "mips": mips, "origin": "top_left", "payload_bytes": len(data),
+            "pixel_format": "bc4", "row_stride_bytes": (w // 4) * 8, "schema_version": 1, "source_blocks": 1,
+            "source_height": HEIGHT, "source_object_path": "VIIRS-like/NPP-VIIRS-like-V2-2025-log2-0.5nW-11stops",
+            "source_width": WIDTH, "width": w}
+    out = out_dir / "night-tail.bc4"
+    out.with_suffix(".bc4.partial").write_bytes(bytes(data))
+    os.replace(out.with_suffix(".bc4.partial"), out)
+    (out_dir / "night-tail.bc4.json").write_text(json.dumps(meta, indent=2))
+    log(f"wrote {out} ({len(data)} bytes, {len(mips)} mips)")
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--viirs", required=True, type=Path)
+    ap.add_argument("--static-vt", required=True, type=Path)
+    ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--work", type=Path)
+    a = ap.parse_args()
+    a.out.mkdir(parents=True, exist_ok=True)
+    work = a.work or a.out / "work"; work.mkdir(parents=True, exist_ok=True)
+    if (a.out / "earth-static.earthvt").resolve() == a.static_vt.resolve():
+        raise SystemExit("--out must not hold the source static VT")
+    viirs = Viirs(a.viirs)
+    log(f"VIIRS-like {viirs.width}x{viirs.height}, {viirs.deg:.8f} deg, top {viirs.lat0:.4f} N")
+    vt = EarthVt(a.static_vt)
+    mip0 = bake_night_radiance(viirs, work)
+    night = night_mips_blocks(mip0, work)
+    carried = {CHANNEL_CLOUDS: upsampled_blocks(vt, CHANNEL_CLOUDS, FORMAT_BC4, work, a.static_vt),
+               CHANNEL_RELIEF: upsampled_blocks(vt, CHANNEL_RELIEF, FORMAT_BC5, work, a.static_vt)}
+    write_vt(a.out / "earth-static.earthvt", vt, night, carried)
+    write_tail(night, a.out)
+
+if __name__ == "__main__":
+    main()

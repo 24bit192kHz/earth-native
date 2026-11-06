@@ -134,6 +134,24 @@ layout(constant_id = 0) const int METER_MODE = 0;
 // the meter, and a test keeps the two equal).
 const float NIGHT_SERIES_PREEXPOSURE = 65536.0;
 
+// The night series' exposure over the camera's: EV 16, or less when the
+// night side's own key needs it (a city filling a long lens: at a fixed
+// EV 16 its lights were driven 3-4 stops over the camera's own exposure
+// into a flat white blob). Its sign is the weather flag (vulkan.rs
+// night_lane).
+float night_series_ratio() {
+    return abs(frame.material_state.y);
+}
+
+bool weather_valid() {
+    return frame.material_state.y > 0.0;
+}
+
+// 1: the night lights are log2 VIIRS-like radiance (tools/night-viirs-bake),
+// 0: the sRGB-coded Black Marble 2016 product. A pipeline constant: both
+// decodes at run time cost 8 registers.
+layout(constant_id = 1) const int NIGHT_ENCODING = 0;
+
 // The night side has an exposure of its own, as the adapted eye (or a
 // composited film) shows it: whatever the camera's exposure, city lights,
 // moonlit cloud, lightning, airglow and aurora are drawn as a night series
@@ -143,7 +161,7 @@ float night_gain() {
     if (METER_MODE != 0) {
         return METER_MODE == 1 ? 1.0 : 0.0;
     }
-    return max(1.0, NIGHT_SERIES_PREEXPOSURE / preexposure());
+    return max(1.0, night_series_ratio());
 }
 
 // The same gain eased in through twilight (in stops, so it has no edge):
@@ -269,6 +287,10 @@ bool live_sea_ice() {
 // Observed cloud properties at binding 6 (top height, thickness, ice).
 bool live_cloud_props() {
     return (uint(frame.material_state.x) & 64u) != 0u;
+}
+
+bool night_log_radiance() {
+    return NIGHT_ENCODING == 1;
 }
 
 // Texture review (EARTH_NATIVE_NO_CLOUDS): no cloud layer, no cloud shadows.
@@ -592,7 +614,12 @@ vec3 relief_normal(vec3 n, vec2 map_uv, vec2 dx, vec2 dy) {
     // Gradients from 1.2 km mean heights are gentle, and mips average them
     // further, but a pixel of real terrain still holds lit and shaded
     // slopes: exaggerate (as shaded-relief maps do), more for coarser mips.
-    float lod = max(static_vt() ? static_lod(dx, dy) : textureQueryLod(relief_normals, map_uv).y, 0.0);
+    // Levels counted from the 32768-wide map the exaggeration was tuned on
+    // (the static texture is 65536 wide with the VIIRS night layer, its
+    // finest relief level upsampled).
+    float lod = max(static_vt()
+        ? static_lod(dx, dy) - log2(float(svt.base_dimensions_mip_count_enabled.x) / 32768.0)
+        : textureQueryLod(relief_normals, map_uv).y, 0.0);
     float exaggeration = 2.5 * pow(1.3, lod);
     vec2 gradient = stored / max(sqrt(max(1.0 - dot(stored, stored), 0.0)), 0.2) * exaggeration;
     return normalize(east * gradient.x + north * gradient.y + n);
@@ -862,23 +889,32 @@ vec4 storm_random4(vec2 cell, uint phase) {
     return value;
 }
 
-// Black Marble 2016 is an 8-bit display product (sRGB-coded BC4). Mapped to
-// radiance so the brightest city cores reach ~25x a full-Moon-lit desert
-// (VIIRS DNB: ~500 vs ~20 nW cm^-2 sr^-1), in sunlight units. The product's
-// stretch is gentler than sRGB at the faint end: decoded with 2.2, the
-// lights of villages and roads fell into the camera's toe and northern
-// India showed a third of the lit ground of 2024-26 ISS footage. Cores
-// (encoded 1) are unchanged.
+// City-light radiance in units of CITY_RADIANCE (sunlight units).
 const float CITY_RADIANCE = 1.5e-5;
+// VIIRS-like (tools/night-viirs-bake): log2 radiance over 11 stops from
+// 0.5 nW cm^-2 sr^-1, 0 dark; mips averaged in radiance before encoding.
+// One unit is 25 nW, where Black Marble saturates: suburbs and towns keep
+// the brightness they were calibrated with on ISS footage, and cores,
+// airports and industry now rise 4-16x above them as VIIRS measures.
+float viirs_lights(float encoded) {
+    return encoded > 0.5 / 255.0 ? exp2(11.0 * encoded) * (0.5 / 25.0) : 0.0;
+}
+// Black Marble 2016 is an 8-bit display product (sRGB-coded BC4) that
+// saturates at ~20-30 nW: every city's urban area was one plateau at 1, and
+// through a long lens a flat blob (Chicago at 12 degrees). Its stretch is
+// gentler than sRGB at the faint end: decoded with 2.2, the lights of
+// villages and roads fell into the camera's toe and northern India showed a
+// third of the lit ground of 2024-26 ISS footage.
 float nasa_lights(float encoded) {
-    return pow(encoded, 1.6);
+    return night_log_radiance() ? viirs_lights(encoded) : pow(encoded, 1.6);
 }
 
 // The glows (halo over a city, light diffused by cloud) sample blurred mips,
-// where the gentler decode would lift wide faint areas 4x into a grey fog:
-// they keep the 2.2 decode they were calibrated with.
+// where Black Marble's gentler decode would lift wide faint areas 4x into a
+// grey fog: they keep the 2.2 decode they were calibrated with. The VIIRS
+// mips are true means already.
 float nasa_glow(float encoded) {
-    return pow(encoded, 2.2);
+    return night_log_radiance() ? viirs_lights(encoded) : pow(encoded, 2.2);
 }
 
 // City-light radiance at a map position (linear, from the sRGB-coded BC4).
@@ -1213,7 +1249,7 @@ const vec4 STROKE_WEIGHT = vec4(1.0, 0.62, 0.48, 0.38);
 // clips. Held at EV 16 (3 stops back) flashes peaked at 0.04-0.13 beside
 // city lights at 1.0; in ISS footage every flash core clips like a city.
 float flash_gain() {
-    return min(1.0, 2.8 * NIGHT_SERIES_PREEXPOSURE / preexposure());
+    return min(1.0, 2.8 * night_series_ratio());
 }
 
 // Mean over the window ending at `time` of a pulse that starts at `onset` and
@@ -1249,7 +1285,7 @@ float flash_lumps(vec3 normal, float pixel_km) {
 // Light the storms add to the cloud tops at map position `uv` (`normal` is the
 // same point as a direction); `pixel_km` is the ground size of a pixel.
 vec3 lightning_light(vec2 uv, vec3 normal, float pixel_km, float time) {
-    if (frame.material_state.y < 0.5) return vec3(0.0);
+    if (!weather_valid()) return vec3(0.0);
     ivec2 size = textureSize(weather_fields, 0) / 4;
     vec2 grid = vec2(size);
     ivec2 home = ivec2(floor(uv * grid));
@@ -1440,6 +1476,10 @@ void main() {
     // keeps its night exposure until sunrise: counted as sunlit all the way,
     // the camera closed ~70 s early at ISS dawn and dimmed the lights.
     float meter_sunlit = 1.0;
+    // The meter's night draw also records how much of the light is cities'
+    // (blue): a frame filled by a city is exposed for its lights.
+    float meter_city = 0.0;
+    float meter_city_cloud = 0.0;
 
     if (earth_distance > 0.0) {
         float t_ground = earth_distance * KM_PER_UNIT;
@@ -1571,7 +1611,9 @@ void main() {
             // type and intensity: sodium suburbs read orange, LED suburbs
             // cool white, and dense cores warm white in both.
             float lights = nasa_lights(sample_static(static_night_atlas, night_emission, map_uv, map_dx, map_dy).r);
-            float bright = smoothstep(0.02, 0.25, lights);
+            // In radiance (VIIRS-like): suburbs 10-50 nW (0.4-2), dense
+            // cores 100-400 (4-16).
+            float bright = night_log_radiance() ? smoothstep(0.8, 6.0, lights) : smoothstep(0.02, 0.25, lights);
             vec3 sodium_lamp = mix(vec3(1.0, 0.42, 0.08), vec3(1.0, 0.64, 0.24), bright);
             vec3 led_lamp = mix(vec3(0.80, 0.90, 1.0), vec3(1.0, 0.97, 0.90), bright);
             vec3 city = mix(led_lamp, sodium_lamp, SODIUM_SHARE) * lights;
@@ -1581,6 +1623,7 @@ void main() {
             float wide = city_glow_at(map_uv, max(log2(texture_width * 0.0120), 0.0));
             city += DIFFUSE_LAMP * (narrow * 0.06 + wide * 0.04);
             ground += city * CITY_RADIANCE * night * night_gain(mu_sun);
+            if (METER_MODE == 1) meter_city = dot(city, vec3(0.2126, 0.7152, 0.0722)) * CITY_RADIANCE * night;
         }
 
         // Air between the cloud tops and the ground, then the ground itself.
@@ -1691,11 +1734,20 @@ void main() {
                 float glow_width = float(textureSize(night_emission, 0).x);
                 float city_diffuse = city_glow_at(cloud_uv, max(log2(glow_width * 0.0012), 0.0))
                     + city_glow_at(cloud_uv, max(log2(glow_width * 0.0044), 0.0));
-                cloud_colour += DIFFUSE_LAMP * (0.35 * pow(city_signal_cloud, 1.4) + 0.35 * city_diffuse)
+                // (Black Marble's plateau is <= 1, where the 1.4 power only
+                // trims faint fog; VIIRS radiance is used as it is.)
+                float under_lights = night_log_radiance() ? city_signal_cloud : pow(city_signal_cloud, 1.4);
+                vec3 city_cloud = DIFFUSE_LAMP * (0.35 * under_lights + 0.35 * city_diffuse)
                     * cloud_night * CITY_RADIANCE * night_gain(cloud_mu);
+                cloud_colour += city_cloud;
+                if (METER_MODE == 1) meter_city_cloud = dot(city_cloud, vec3(0.2126, 0.7152, 0.0722));
             }
+            // Weighted as the image mixes them: ground lights behind the
+            // cloud's opacity, the cloud's own city glow by it.
+            if (METER_MODE == 1) meter_city = mix(meter_city, meter_city_cloud, cloud_opacity);
             under = mix(under, cloud_colour, cloud_opacity);
         }
+        if (METER_MODE == 1) meter_city *= dot(above_transmittance, vec3(0.2126, 0.7152, 0.0722));
         radiance = above_radiance + above_transmittance * under;
         transmittance = vec3(0.0);
         coverage = 1.0;
@@ -1725,7 +1777,7 @@ void main() {
         // green, by write mask) and coverage. Clamped as the image is at a
         // day exposure; the target is cleared, so the blend adds nothing.
         float luminance = dot(min(radiance, vec3(30000.0)), vec3(0.2126, 0.7152, 0.0722)) * meter_sunlit;
-        out_color = vec4(luminance, luminance, 0.0, coverage);
+        out_color = vec4(luminance, luminance, METER_MODE == 1 ? min(meter_city, luminance) : 0.0, coverage);
     } else {
         out_color = vec4(min(radiance * exposure, vec3(30000.0)), lit_ground ? coverage : -coverage);
     }

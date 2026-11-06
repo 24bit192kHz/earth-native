@@ -174,7 +174,7 @@ impl PostPipeline {
 }
 
 /// Scene-referred luminance statistics from one completed frame.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct MeterReading {
     /// log2 of the metering key: the 85th-percentile Earth luminance (exposure
     /// removed), in the renderer's units (white Lambertian under a zenith Sun
@@ -194,6 +194,14 @@ pub(super) struct MeterReading {
     /// sunset arc), which the controller uses while the Sun is near the
     /// limb in front of the camera.
     pub band_log2: Option<f32>,
+    /// Share of the key that is city light (0-1): a frame filled by a city
+    /// is exposed for its lights, as a photographer does through a long lens.
+    pub city: f32,
+    /// log2 key of the night side alone and its city share, when the night
+    /// side is a real part of the frame: the night series' own exposure
+    /// (`night_gain` in earth_textured.frag) is held to it.
+    pub night_log2: Option<f32>,
+    pub night_city: f32,
 }
 
 /// One meter texel of the Earth: its scene luminance, its weight (coverage,
@@ -203,16 +211,19 @@ struct MeterSample {
     luminance: f32,
     weight: f32,
     lit: f32,
+    city: f32,
 }
 
 /// The key's share of the Earth's metering weight: the luminance at the
 /// 85th percentile, averaged in stops over the 80th-90th so that it slides
 /// instead of jumping when that percentile crosses from one kind of light
 /// to another (twilight to night is ~3 stops between neighbouring texels).
-/// Returns the key and how sunlit it is. `samples` are sorted by luminance.
-fn windowed_key(samples: &[MeterSample], total: f32) -> (f32, f32) {
+/// Returns the key, how sunlit it is and its city-light share. `samples`
+/// are sorted by luminance.
+fn windowed_key(samples: &[MeterSample], total: f32) -> (f32, f32, f32) {
     const WINDOW: (f32, f32) = (0.80, 0.90);
     let (mut accumulated, mut log_sum, mut lit_sum, mut window_weight) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+    let mut city_sum = 0.0_f32;
     for sample in samples {
         let start = accumulated.max(WINDOW.0 * total);
         accumulated += sample.weight;
@@ -221,6 +232,7 @@ fn windowed_key(samples: &[MeterSample], total: f32) -> (f32, f32) {
             let share = end - start;
             log_sum += share * sample.luminance.log2();
             lit_sum += share * sample.lit;
+            city_sum += share * sample.city;
             window_weight += share;
         }
         if accumulated >= WINDOW.1 * total {
@@ -228,9 +240,9 @@ fn windowed_key(samples: &[MeterSample], total: f32) -> (f32, f32) {
         }
     }
     if window_weight <= 0.0 {
-        return samples.last().map_or((1.0, 1.0), |s| (s.luminance, s.lit));
+        return samples.last().map_or((1.0, 1.0, 0.0), |s| (s.luminance, s.lit, s.city));
     }
-    ((log_sum / window_weight).exp2(), lit_sum / window_weight)
+    ((log_sum / window_weight).exp2(), lit_sum / window_weight, city_sum / window_weight)
 }
 
 /// Scene luminance above which a meter texel holds sunlit Earth: a tenth
@@ -751,11 +763,11 @@ impl HdrTarget {
             // Overflowed half floats are the brightest texels in frame, not
             // missing data: skipping them once locked the meter at a night
             // exposure while twilight blew the frame out.
-            let [total, sunlit, _, a] = [0, 1, 2, 3].map(|c| {
+            let [total, sunlit, city, a] = [0, 1, 2, 3].map(|c| {
                 let value = crate::sky::f16_to_f32(texel[c]);
                 if value.is_infinite() { 65504.0 } else { value }
             });
-            if total.is_nan() || sunlit.is_nan() || a.is_nan() {
+            if total.is_nan() || sunlit.is_nan() || city.is_nan() || a.is_nan() {
                 continue;
             }
             let a = a.clamp(0.0, 1.0);
@@ -768,7 +780,8 @@ impl HdrTarget {
             let y = ((index / width) as f32 + 0.5) / height as f32 - 0.5;
             let centre = 1.0 - (x * x + y * y);
             let lit = if total > 0.0 { (sunlit / total).clamp(0.0, 1.0) } else { 0.0 };
-            samples.push(MeterSample { luminance: (total / a).clamp(1.0e-12, 4.0), weight: a * centre, lit });
+            let city = if total > 0.0 { (city / total).clamp(0.0, 1.0) } else { 0.0 };
+            samples.push(MeterSample { luminance: (total / a).clamp(1.0e-12, 4.0), weight: a * centre, lit, city });
         }
         let coverage = (coverage / (width * height) as f64) as f32;
         whole_frame.sort_by(|a, b| a.total_cmp(b));
@@ -826,17 +839,21 @@ impl HdrTarget {
         let lit_share = if earth_texels > 0.0 { daylit.len() as f32 / earth_texels } else { 0.0 };
         let crescent = daylit.get(daylit.len() / 2).map_or(0.0, |median| median / 2.8);
         let blend = ((lit_share - 0.015) / 0.025).clamp(0.0, 1.0);
-        let (key, key_lit) = windowed_key(&samples, total);
+        let (key, key_lit, key_city) = windowed_key(&samples, total);
         // The night side's own key, from the texels weighted by how far
         // they are not sunlit: the sunrise band is judged against it while
         // the night side holds most of the frame, so a bright sunlit air
         // band over a night limb stays a band (a thin coloured line beside
         // the Sun) rather than becoming the subject.
         let night_samples: Vec<MeterSample> = samples.iter()
-            .map(|s| MeterSample { luminance: s.luminance, weight: s.weight * (1.0 - s.lit), lit: 0.0 })
+            .map(|s| MeterSample { luminance: s.luminance, weight: s.weight * (1.0 - s.lit), lit: 0.0, city: s.city })
             .collect();
         let night_total: f32 = night_samples.iter().map(|s| s.weight).sum();
-        let band_reference = if night_total > 0.5 * total { windowed_key(&night_samples, night_total).0.min(key) } else { key };
+        let night_key = (night_total > 0.0).then(|| windowed_key(&night_samples, night_total));
+        let band_reference = match night_key {
+            Some((night, ..)) if night_total > 0.5 * total => night.min(key),
+            _ => key,
+        };
         // A thin sunlit band ten stops and more over the key: the twilight
         // arc at sunrise and sunset in a frame metered for the night side.
         // Exposed only once it filled 3 % of the frame, the arc sat 2^5-2^7
@@ -861,6 +878,11 @@ impl HdrTarget {
             coverage,
             sunlit: (key_lit * (1.0 - (key / metered).log2())).clamp(0.0, 1.0),
             band_log2: (band > key).then(|| band.log2()),
+            city: key_city,
+            // The night side's own key once it holds a tenth of the frame's
+            // metering weight; under that it is a sliver beside the day.
+            night_log2: night_key.filter(|_| night_total > 0.1 * total).map(|(night, ..)| night.log2()),
+            night_city: night_key.map_or(0.0, |(.., city)| city),
         })
     }
 }
@@ -980,9 +1002,9 @@ mod meter_tests {
         let lit = (lit_share * 1000.0).round() as usize;
         let mut samples: Vec<MeterSample> = (0..1000)
             .map(|i| if i < lit {
-                MeterSample { luminance: 3.0e-6, weight: 1.0, lit: 1.0 }
+                MeterSample { luminance: 3.0e-6, weight: 1.0, lit: 1.0, city: 0.0 }
             } else {
-                MeterSample { luminance: 4.0e-7, weight: 1.0, lit: 0.0 }
+                MeterSample { luminance: 4.0e-7, weight: 1.0, lit: 0.0, city: 0.0 }
             })
             .collect();
         samples.sort_by(|a, b| a.luminance.total_cmp(&b.luminance));
@@ -994,7 +1016,7 @@ mod meter_tests {
         let mut previous: Option<(f32, f32)> = None;
         for step in 0..=40 {
             let samples = frame(0.40 - step as f32 * 0.01);
-            let (key, lit) = windowed_key(&samples, 1000.0);
+            let (key, lit, _) = windowed_key(&samples, 1000.0);
             if let Some((previous_key, previous_lit)) = previous {
                 assert!((key.log2() - previous_key.log2()).abs() < 0.35, "key jumped at step {step}");
                 assert!((lit - previous_lit).abs() <= 0.101, "sunlit weight jumped at step {step}");
@@ -1002,9 +1024,9 @@ mod meter_tests {
             previous = Some((key, lit));
         }
         // Clear of the window the key is the plain percentile again.
-        let (key, lit) = windowed_key(&frame(0.40), 1000.0);
+        let (key, lit, _) = windowed_key(&frame(0.40), 1000.0);
         assert!((key / 3.0e-6 - 1.0).abs() < 1.0e-3 && lit == 1.0);
-        let (key, lit) = windowed_key(&frame(0.0), 1000.0);
+        let (key, lit, _) = windowed_key(&frame(0.0), 1000.0);
         assert!((key / 4.0e-7 - 1.0).abs() < 1.0e-3 && lit == 0.0);
     }
 }
