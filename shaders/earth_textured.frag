@@ -718,6 +718,21 @@ vec4 cloud_noise4(vec3 n, float tile_km, vec2 offset, float bias) {
     return 0.5 + (s - 0.5) * inversesqrt(dot(w, w));
 }
 
+// The same at an explicit LOD (from the pixel's footprint): `texture` adds a
+// bias to the derivative LOD, which put the fine octave's "3.5 mips down"
+// (~280 m lobes) at ~1.7 km in the usual ISS view, and derivatives are not
+// defined inside the per-pixel branches it is called from.
+vec4 cloud_noise4_lod(vec3 n, float tile_km, vec2 offset, float lod) {
+    vec3 p = n * (R_GROUND / tile_km);
+    p += 0.35 * (sin(p.yzx * 0.61 + vec3(1.7, 4.1, 2.9)) + sin(p.zxy * 0.83 + vec3(5.3, 0.6, 3.8)));
+    vec3 w = pow(abs(n), vec3(8.0));
+    w /= w.x + w.y + w.z;
+    vec4 s = w.x * textureLod(tiling_noise, p.yz + offset, lod)
+           + w.y * textureLod(tiling_noise, p.zx + offset, lod)
+           + w.z * textureLod(tiling_noise, p.xy + offset, lod);
+    return 0.5 + (s - 0.5) * inversesqrt(dot(w, w));
+}
+
 // How much of a channel's spread survives the mip a pixel reads (measured
 // on the texture: the cells keep theirs until texels approach their size;
 // the fractal, with nothing under 16 texels, a little longer). `lod` is
@@ -773,19 +788,23 @@ vec3 cloud_field(vec3 n, float broken, float ice, float footprint_km) {
     // Turned 0.61 rad about the diagonal: the projections no longer share
     // the coarse tile's axes.
     const mat3 turn = mat3(0.8798, 0.3909, -0.2706, -0.2706, 0.8798, 0.3909, 0.3909, -0.2706, 0.8798);
-    // Read 3.5 mips down (texels ~280 m, the lobes of a cumulus top):
-    // finer, the octave frayed edges into specks a pixel wide at nadir,
-    // salt rather than cloud.
-    vec4 fine = cloud_noise4(turn * n, CLOUD_FINE_TILE_KM / noise_scale(), vec2(0.37, 0.71), 3.5);
+    // Texels of at least 3.5 mips (~280 m, the lobes of a cumulus top), and
+    // coarser where the pixel is: finer, the octave frayed edges into specks
+    // a pixel wide at nadir, salt rather than cloud.
+    float fine_lod = max(log2(footprint_km / (CLOUD_FINE_TILE_KM / 1024.0)), 3.5);
+    vec4 fine = cloud_noise4_lod(turn * n, CLOUD_FINE_TILE_KM / noise_scale(), vec2(0.37, 0.71), fine_lod);
     if (legacy) fine.b = 0.5 + 1.19 * (fine.r - 0.247);
     float fibre = legacy ? 0.5 : coarse.a;
     // Weights: cells, fractal, fine fractal, fibres. Water cloud is cells
     // (broken) or the fractal's rifts (deck); ice cloud is fibres.
-    vec4 w = mix(mix(vec4(0.45, 0.84, 0.30, 0.0), vec4(0.88, 0.45, 0.20, 0.0), broken),
+    // Broken cumulus takes more of the fine lobes (0.45, was 0.20): the
+    // cells are round domes and, cut alone, read as bubbles; the lobes fray
+    // their outlines like cauliflower. (Pushing the cells' lookup by the
+    // lobes did the same, but the dependent read cost 8 registers.)
+    vec4 w = mix(mix(vec4(0.45, 0.84, 0.30, 0.0), vec4(0.88, 0.45, 0.45, 0.0), broken),
                  vec4(0.0, 0.45, 0.25, 0.86), ice);
     w *= inversesqrt(dot(w, w));
     float coarse_lod = log2(footprint_km / (CLOUD_TILE_KM / 1024.0));
-    float fine_lod = max(log2(footprint_km / (CLOUD_FINE_TILE_KM / 1024.0)), 3.5);
     float smooth_field = 0.5 + w.x * (coarse.g - 0.5) + w.y * (coarse.b - 0.5) + w.w * (fibre - 0.5);
     float spread = 0.15 * length(w * vec4(cell_spread(coarse_lod), fractal_spread(coarse_lod),
                                           fractal_spread(fine_lod), fractal_spread(coarse_lod)));
@@ -954,7 +973,10 @@ vec3 live_cloud(vec2 map_uv, vec3 n, float slant, vec4 props) {
     float rise = max(field.x - threshold, 0.0) / 0.15;
     // Relief keeps rising through a deck's interior (a saturating height
     // left overcast flat), so its lumps still shade.
-    float relief = max(field.z - threshold, 0.0) / 0.15;
+    // Zoomed in, the fine lobes (in field.x) shape the relief too, once a
+    // ~287 m lobe spans several pixels: the tops were smooth domes, bubbles
+    // rather than turrets. Nearer to a pixel they would shade as salt.
+    float relief = max(mix(field.z, field.x, smoothstep(3.0, 8.0, 0.287 / footprint)) - threshold, 0.0) / 0.15;
     vec3 near = vec3(opacity, mix(0.62, 0.93, smoothstep(0.0, 1.1, rise)), relief / (relief + 2.5));
     // From afar, thin cover greyer and the (low-passed) field as texture.
     float far = smoothstep(4.0, 16.0, max(km_x, km_y));
