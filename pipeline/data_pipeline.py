@@ -1389,16 +1389,20 @@ def steer_storms(packed, convection):
     return np.round(out).astype(np.uint8)
 
 
+RETAIN_CLOUDS_SECONDS = 24 * 3600
+
+
 def retained_cloud_metadata(existing, now):
     """Keep a verified, still-fresh observation across a temporary fetch failure.
 
     Preserve observation times: a new GFS generation must not make old clouds,
-    aerosols or sea ice appear newer. Match the renderer's six-hour cloud limit.
+    aerosols or sea ice appear newer. Match the renderer's one-day cloud limit
+    (LIVE_CLOUDS_MAX_AGE_SECONDS in src/weather.rs).
     """
     try:
         if existing.get("packing_version") != 4 or not existing.get("clouds_unix_utc"):
             return {}
-        if abs(now.timestamp() - existing["clouds_unix_utc"]) >= 6 * 3600:
+        if abs(now.timestamp() - existing["clouds_unix_utc"]) >= RETAIN_CLOUDS_SECONDS:
             return {}
         path = Path(existing["clouds_texture"])
         digest, size = file_sha256(path)
@@ -1604,7 +1608,7 @@ def weather():
                      "clouds-snow.bgra", "clouds-snow.bgra.json"}
             # One previous generation covers a reload in progress. A cloud
             # observation retained after fetch failures may live in an older
-            # generation; protect that one until replaced or six hours old.
+            # generation; protect that one until replaced or a day old.
             retained_generation = Path(clouds_meta["clouds_texture"]).parent if clouds_meta else None
             previews = [path for path in existing_path.parent.iterdir()
                         if path.is_dir() and re.fullmatch(r"preview-kp[\d.]+-\d{10}", path.name)]

@@ -57,7 +57,15 @@ class DataPipelineTests(unittest.TestCase):
                 self.assertEqual(result["aerosol_unix_utc"], observation - 3600)
                 self.assertTrue(Path(result["clouds_texture"]).is_file())
             self.assertEqual(len(list(root.glob("20261005T12-*"))), 3)  # two GFS + retained clouds
-            clock.now.return_value = now + timedelta(hours=5)  # six-hour observation limit
+            # One-day observation limit: age the observation rather than the
+            # clock (a later clock would fetch GFS cycles this mock lacks).
+            current = json.loads((root / "current.json").read_text())
+            current["clouds_unix_utc"] = int((now + timedelta(hours=5)).timestamp()) - pipeline.RETAIN_CLOUDS_SECONDS
+            pipeline.atomic_json(root / "current.json", current)
+            clock.now.return_value = now + timedelta(hours=5)
+            self.assertFalse(pipeline.retained_cloud_metadata(current, clock.now.return_value))
+            current["clouds_unix_utc"] += 60
+            self.assertTrue(pipeline.retained_cloud_metadata(current, clock.now.return_value))
             expired = pipeline.weather()
             self.assertNotIn("clouds_texture", expired)
             self.assertFalse(old.exists())

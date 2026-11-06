@@ -2,6 +2,9 @@ use std::{env, fs, path::PathBuf};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+/// Matches `RETAIN_CLOUDS_SECONDS` in pipeline/data_pipeline.py.
+pub const LIVE_CLOUDS_MAX_AGE_SECONDS: i64 = 24 * 3600;
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct WeatherState {
     pub source: String,
@@ -79,9 +82,12 @@ impl WeatherState {
         Ok(())
     }
 
-    /// Live clouds are shown while no more than six hours old.
+    /// Live clouds are shown while no more than a day old. Through a
+    /// GMGSI outage the last observation (carried by the wind for up to
+    /// two hours, then held) still beats the static NASA composite, and
+    /// the snow, sea ice and aerosol that come with it stay on screen.
     pub fn live_clouds(&self, now: i64) -> Option<&PathBuf> {
-        self.clouds_texture.as_ref().filter(|_| (now - self.clouds_unix_utc).abs() < 6 * 3600)
+        self.clouds_texture.as_ref().filter(|_| (now - self.clouds_unix_utc).abs() < LIVE_CLOUDS_MAX_AGE_SECONDS)
     }
 
     /// The aerosol analysis is used while no more than a day old (it
@@ -252,6 +258,11 @@ mod tests {
         assert_eq!(state.age_label(100000 + 6 * 3600), "current-model");
         assert_eq!(state.age_label(100000 + 19 * 3600), "stale");
         assert_eq!(state.age_label(90000), "future");
+        let mut clouds = state.clone();
+        clouds.clouds_texture = Some(PathBuf::from("clouds.bgra"));
+        clouds.clouds_unix_utc = 100000;
+        assert!(clouds.live_clouds(100000 + 23 * 3600).is_some(), "an outage keeps the last observation");
+        assert!(clouds.live_clouds(100000 + 25 * 3600).is_none());
         let mut invalid = state;
         invalid.width = 16000;
         assert!(invalid.validate().is_err());
