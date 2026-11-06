@@ -233,10 +233,14 @@ lunar shadow falls over Mexico and Texas as in the DSCOVR/EPIC image of that day
   against the footage's 1.63-1.86, 0.29-0.36, 0.49-0.54 (with the daylight
   channel sharing 1.64, 0.59, 0.38), Italy 1.21 / 0.82 / 0.16 against
   1.01-1.16 / 0.64-1.02 / 0.17-0.22, Egypt 1.09 / 0.79 / 0.16 against
-  1.09-1.21 / 0.83-0.87 / 0.11-0.15. Each pixel gets one mixed colour, so
-  East Asia's mean is right (red/green 1.03) but its lights are less varied
-  than the footage's orange and blue districts (saturation 0.08 against
-  0.24). Light diffused by air or cloud (the halo over a city, low cloud
+  1.09-1.21 / 0.83-0.87 / 0.11-0.15. Lamps change by district, not by
+  pixel: each ~4.9 km district is sodium or LED with the country's share as
+  its probability (an invented map; only each country's mean is measured),
+  blended over a district's width and faded to the mean once a pixel spans
+  a district, so mixed countries show the footage's patchwork of orange and
+  white towns (Germany, Italy) and the globe does not shimmer. East Asia's
+  footage also has greenish mercury and fluorescent light a sodium/LED mix
+  cannot make (red/green and blue/green both 0.95). Light diffused by air or cloud (the halo over a city, low cloud
   lit from below) keeps the local lamps' mixed colour. City light
   under a cloud comes through it at the light map's own ~1 km (about the
   cloud's thickness), dimmed by what the cloud reflects back down

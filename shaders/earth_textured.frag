@@ -1025,6 +1025,37 @@ float city_glow_at(vec2 map_uv, float lod) {
 float sodium_share(vec2 map_uv) {
     return textureLod(lamp_mix, map_uv, 0.0).r;
 }
+// Street lighting changes by district, not by pixel: a city is a patchwork
+// of sodium and LED neighbourhoods (cosma.'s East Asia frames: lit pixels
+// individually saturated 0.24-0.25 while their mean is near white). Each
+// ~1.2 km district is sodium with the country's share as its probability, so
+// the country's mean colour stays as measured; neighbouring districts blend
+// over their width. Once a pixel spans a district the mean share is drawn,
+// so the globe does not shimmer. The district map is invented (no lamp
+// survey exists); only its mean is measured.
+// Integer hash of a district (float hashes lose their bits at these indices).
+float district_random(vec2 cell) {
+    uvec2 q = uvec2(ivec2(cell) + ivec2(65536));
+    uint h = q.x * 1973u ^ q.y * 9277u ^ 0x9e3779b9u;
+    h = (h ^ (h >> 16u)) * 0x7feb352du;
+    h = (h ^ (h >> 15u)) * 0x846ca68bu;
+    h ^= h >> 16u;
+    return float(h) * (1.0 / 4294967296.0);
+}
+
+float lamp_district(vec2 uv, vec2 dx, vec2 dy, float share) {
+    const vec2 CELLS = vec2(8192.0, 4096.0);
+    float detail = clamp(1.5 - max(length(dx * CELLS), length(dy * CELLS)), 0.0, 1.0);
+    if (detail <= 0.0) return share;
+    vec2 p = uv * CELLS - 0.5;
+    vec2 c = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float lower = mix(step(district_random(c), share), step(district_random(c + vec2(1.0, 0.0)), share), f.x);
+    float upper = mix(step(district_random(c + vec2(0.0, 1.0)), share), step(district_random(c + vec2(1.0, 1.0)), share), f.x);
+    return mix(share, mix(lower, upper, f.y), detail);
+}
+
 // The same lamps seen diffused through air or cloud: scattering treats every
 // colour alike, so a lit deck keeps the local lamps' mixed colour (the mid-
 // brightness LED and sodium colours below).
@@ -1772,7 +1803,8 @@ void main() {
             vec3 sodium_lamp = mix(vec3(1.0, 0.42, 0.03), vec3(1.0, 0.58, 0.07), bright);
             vec3 led_lamp = mix(vec3(0.80, 0.90, 1.0), vec3(1.0, 0.97, 0.90), bright);
             float sodium = sodium_share(map_uv);
-            vec3 city = mix(led_lamp, sodium_lamp, sodium) * lights;
+            // (Unlit ground, most of the night side, skips the district hash.)
+            vec3 city = mix(led_lamp, sodium_lamp, lights > 0.0 ? lamp_district(map_uv, map_dx, map_dy, sodium) : sodium) * lights;
             // Light scattered by the air over a city: a faint wide halo.
             float texture_width = float(textureSize(night_emission, 0).x);
             float narrow = city_glow_at(map_uv, max(log2(texture_width * 0.0044), 0.0));
