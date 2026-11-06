@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Bake assets/lamp-mix.bgra: the share of street lighting that is
-high-pressure sodium, per country, for the renderer's city-light colour.
+"""Bake assets/lamp-mix.bgra: per country, the share of street lighting
+that is high-pressure sodium (R) and the share that is a cool green-cyan
+lamp (G: mercury vapour, cool-daylight fluorescent and cool LED, which a
+camera draws with little red), for the renderer's city-light colour; the
+rest is white LED.
 
 No global map of lamp types exists. This is the era of the ISS night
 photographs in cosma.'s "Orbit" and "The Blue Pearl III" (2016-2020), which
-the user chose as the look: orange sodium over the Middle East, North
-Africa's coasts, South Asia, southern Europe and Latin America; white LED
-over East Asia; mixed in North America and northern Europe. A few values are
-measured from those frames (mean colour of lit pixels against the
-renderer's two lamp colours); the rest are estimates by subregion. Read the
-table below as an estimate, not as data.
+the user chose as the look. The measured values come from those frames,
+located by the film's own chapter list (2026-11-06; an earlier fit took
+40:40-46:40 for Italy and 23:25 for Korea and Taiwan, which the chapters
+give as Japan, Greece/Turkey, Cyprus/Israel and the Pearl River Delta):
+per chapter, the light-weighted mean colour of lit pixels, background
+subtracted, solved on the renderer's three lamp colours. The rest are
+estimates by country or subregion. Read the table as an estimate, not as data.
 
 Usage: tools/lamp-map-bake --countries ne_50m_admin_0_countries.geojson \
            --out assets/lamp-mix.bgra
@@ -26,38 +30,61 @@ from PIL import Image, ImageDraw
 WIDTH, HEIGHT = 512, 256          # 0.70 degree cells; lamp mixes vary by country
 SCALE = 4                         # rasterise at 4x, then average
 
-# Measured from the footage (lit-pixel R/G and B/G in linear light), fitted
-# on the renderer's mixing line of its bright sodium (1, 0.58, 0.07) and LED
-# (1, 0.97, 0.90) colours; at night post.frag keeps lamp colours as they are,
-# so a frame's lit R/G follows the mix (Gulf 0.9 renders 1.59, China 1.10):
+# Measured from "The Blue Pearl III" (chapter, frames; footage lit-pixel
+# R/G, B/G linear; light share in orange and in green-cyan pixels):
 MEASURED = {
-    # Persian Gulf, "Orbit" 25:40 and 27:10: R/G 1.63-1.86, B/G 0.29-0.36
-    # (renders 1.59 / 0.34 at 0.9)
+    # Persian Gulf, "Orbit" 25:40-27:10: R/G 1.63-1.86, B/G 0.25-0.36, 88 % orange
     "SAU": 0.90, "KWT": 0.90, "QAT": 0.90, "BHR": 0.90, "ARE": 0.90,
-    # Nile valley and delta, "The Blue Pearl III" 19:40-21:10: R/G 1.09-1.21,
-    # B/G 0.83-0.87, saturation 0.11-0.15 (greenish-white mercury and
-    # fluorescent with sodium towns); 0.25 rendered Egypt 1.17 / 0.72 / 0.23
-    "EGY": 0.10,
-    # East Asia, "The Blue Pearl III" 23:25 and 24:55: R/G 0.95-1.21, B/G
-    # 0.94-0.95: nearly all LED by then (0.15 rendered B/G 0.81)
-    "CHN": 0.05, "KOR": 0.0, "TWN": 0.10,
-    # Italy and the Alps, "The Blue Pearl III" 40:40-46:40: R/G 1.01-1.16,
-    # B/G 0.64-1.02, yellow cores (rendered Italy R/G 1.53 at 0.75, 1.26 at
-    # 0.3; the footage's yellow, R near G, is off this mixing line)
-    "ITA": 0.20,
+    # Nile delta and valley, 21:10-21:30 ("Egypt, Israel, Palestine"; the
+    # chapter marks are approximate: 19:00-20:00 already shows the delta,
+    # with Greece and Libya far off, and 22:15 southern China): R/G
+    # 1.09-1.11, B/G 0.86-0.87, orange 12-17 %, green-cyan 18-21 %
+    "EGY": 0.15,
+    # "Hong Kong, Macau, Shenzhen, Guangzhou" 22:15-26:00 and "Shanghai"
+    # 26:25: R/G 0.97-1.36, B/G 0.62-0.93, orange 12-50 %, green-cyan 10-28 %;
+    # Hong Kong itself is the orange patch beside Shenzhen's white
+    "CHN": 0.35, "HKG": 0.80, "MAC": 0.70,
+    # "Pakistan-India border", "Delhi, Jaipur, Jodhpur" 28:00-32:25 (moonless):
+    # R/G 0.81-0.92, B/G 0.95-1.02, orange 1-7 %, green-cyan 18-35 %; the
+    # border fence is the one orange line, Pakistan's side as white as India's
+    "IND": 0.06, "PAK": 0.10,
+    # "Japan" 40:40-42:40: R/G 1.01-1.09, B/G 0.56-0.68: sodium and green-cyan
+    # with little white LED (orange+yellow 33-42 %, green-cyan 16-39 %)
+    "JPN": 0.50,
+    # "Greece, Turkey" 43:10-44:40 (and far off in 18:00): R/G 1.12-1.41,
+    # B/G 0.78-0.93, orange 18-56 %
+    "GRC": 0.35, "TUR": 0.35,
+    # "Cyprus, Israel, Palestine" 45:20-48:00: R/G 1.17-1.33, B/G 0.76-0.84,
+    # orange 21-45 %
+    "CYP": 0.40, "ISR": 0.35, "PSX": 0.40,
+}
+# Share of the cool green-cyan lamp (the rest of the light is white LED).
+# India's whole palette is cool in the footage (its white pixels too, 0.95,
+# 1, 1.0, where other chapters' are 1.05-1.12, 1, 0.77-0.90), so India and
+# Pakistan take more of it than their green-cyan pixel share (18-35 %).
+# Its colour in the footage, relative to each sequence's white, is the same
+# in India, Japan and the Pearl River Delta: white x (0.76, 1, 0.97).
+COOL = {
+    "IND": 0.65, "PAK": 0.55, "JPN": 0.45, "CHN": 0.10, "EGY": 0.10,
+    # estimates: South Asia's lighting market as India's; Korea's lamp
+    # history (mercury, then LED) as Japan's
+    "BGD": 0.30, "NPL": 0.30, "LKA": 0.30, "BTN": 0.30, "KOR": 0.30, "PRK": 0.20, "TWN": 0.20,
 }
 # Estimated by country for the same era:
 ESTIMATED = {
-    "OMN": 0.85, "YEM": 0.85, "IRQ": 0.85, "IRN": 0.85, "SYR": 0.75, "TUR": 0.8, "CYP": 0.8,
+    "OMN": 0.85, "YEM": 0.85, "IRQ": 0.85, "IRN": 0.85, "SYR": 0.75,
     # The Levant reads white-yellow beside the Nile in "The Blue Pearl III" 21:10.
-    "JOR": 0.6, "LBN": 0.6, "ISR": 0.35, "PSX": 0.5,
+    "JOR": 0.5, "LBN": 0.5,
     "LBY": 0.75, "TUN": 0.8, "DZA": 0.8, "MAR": 0.8, "SDN": 0.8,
     "ZAF": 0.75, "NGA": 0.8,
-    "IND": 0.7, "PAK": 0.8, "BGD": 0.8, "NPL": 0.8, "LKA": 0.8, "AFG": 0.8,
-    "JPN": 0.3, "PRK": 0.5, "MNG": 0.6, "HKG": 0.3, "MAC": 0.3,
+    "BGD": 0.3, "NPL": 0.3, "LKA": 0.3, "BTN": 0.3, "AFG": 0.8,
+    # (Korea and Taiwan were "measured" 0.0 and 0.1 from frames of the Pearl River Delta)
+    "KOR": 0.3, "TWN": 0.4,
+    "PRK": 0.5, "MNG": 0.6,
     "THA": 0.6, "VNM": 0.5, "MYS": 0.6, "SGP": 0.4, "IDN": 0.7, "PHL": 0.7,
     "KHM": 0.7, "LAO": 0.7, "MMR": 0.7, "BRN": 0.6,
-    "ESP": 0.8, "PRT": 0.8, "GRC": 0.8, "MLT": 0.8, "FRA": 0.6, "MCO": 0.6,
+    # (Italy was "measured" 0.2 from frames of Japan and Greece; no footage frame shows it)
+    "ITA": 0.5, "ESP": 0.8, "PRT": 0.8, "MLT": 0.8, "FRA": 0.6, "MCO": 0.6,
     "GBR": 0.55, "IRL": 0.7, "DEU": 0.45, "NLD": 0.5, "BEL": 0.8, "LUX": 0.6,
     "CHE": 0.5, "AUT": 0.5, "LIE": 0.5, "DNK": 0.5, "NOR": 0.5, "SWE": 0.5, "FIN": 0.6, "ISL": 0.5,
     "POL": 0.7, "CZE": 0.7, "SVK": 0.7, "HUN": 0.7, "SVN": 0.7, "HRV": 0.8, "BIH": 0.8, "SRB": 0.8,
@@ -72,7 +99,7 @@ ESTIMATED = {
 # Fallback by Natural Earth subregion, then globally.
 SUBREGION = {
     "Northern Africa": 0.8, "Western Africa": 0.8, "Middle Africa": 0.8, "Eastern Africa": 0.8, "Southern Africa": 0.8,
-    "Western Asia": 0.85, "Southern Asia": 0.8, "Central Asia": 0.8, "Eastern Asia": 0.3, "South-Eastern Asia": 0.65,
+    "Western Asia": 0.85, "Southern Asia": 0.4, "Central Asia": 0.8, "Eastern Asia": 0.3, "South-Eastern Asia": 0.65,
     "Southern Europe": 0.8, "Western Europe": 0.55, "Northern Europe": 0.55, "Eastern Europe": 0.75,
     "Northern America": 0.6, "Central America": 0.8, "Caribbean": 0.8, "South America": 0.8,
     "Australia and New Zealand": 0.7, "Melanesia": 0.8, "Micronesia": 0.8, "Polynesia": 0.8,
@@ -81,16 +108,18 @@ DEFAULT = 0.65
 
 
 def share_of(props):
-    for key in ("ADM0_A3", "ISO_A3", "SOV_A3"):
-        code = props.get(key)
-        if code in MEASURED:
-            return MEASURED[code], "measured"
-        if code in ESTIMATED:
-            return ESTIMATED[code], "estimated"
+    """(sodium share, cool share, where the sodium share came from)."""
+    codes = [props.get(key) for key in ("ADM0_A3", "ISO_A3", "SOV_A3")]
     sub = props.get("SUBREGION")
+    cool = next((COOL[c] for c in codes if c in COOL), 0.0)
+    for code in codes:
+        if code in MEASURED:
+            return MEASURED[code], cool, "measured"
+        if code in ESTIMATED:
+            return ESTIMATED[code], cool, "estimated"
     if sub in SUBREGION:
-        return SUBREGION[sub], "subregion"
-    return DEFAULT, "default"
+        return SUBREGION[sub], cool, "subregion"
+    return DEFAULT, cool, "default"
 
 
 def rings(geometry):
@@ -108,27 +137,42 @@ def main():
     args = parser.parse_args()
     data = json.loads(args.countries.read_text())
     w, h = WIDTH * SCALE, HEIGHT * SCALE
-    canvas = Image.new("F", (w, h), DEFAULT)
-    draw = ImageDraw.Draw(canvas)
+    sodium_canvas = Image.new("F", (w, h), DEFAULT)
+    cool_canvas = Image.new("F", (w, h), 0.0)
+    land_canvas = Image.new("F", (w, h), 0.0)
+    draws = ImageDraw.Draw(sodium_canvas), ImageDraw.Draw(cool_canvas), ImageDraw.Draw(land_canvas)
     used = {"measured": 0, "estimated": 0, "subregion": 0, "default": 0}
     for feature in data["features"]:
-        share, source = share_of(feature["properties"])
+        sodium, cool, source = share_of(feature["properties"])
+        assert sodium + cool <= 1.0, feature["properties"].get("ADM0_A3")
         used[source] += 1
         for ring in rings(feature["geometry"]):
             points = [((lon + 180.0) / 360.0 * w, (90.0 - lat) / 180.0 * h) for lon, lat in ring]
-            draw.polygon(points, fill=float(share))
-    # Borders blend over ~one cell (lamp types do not change at a line).
-    full = np.asarray(canvas, np.float32)
+            draws[0].polygon(points, fill=float(sodium))
+            draws[1].polygon(points, fill=float(cool))
+            draws[2].polygon(points, fill=1.0)
+    # Borders blend over ~one cell (lamp types do not change at a line),
+    # weighted by land: a coastal city keeps its country's mix instead of
+    # taking half the open sea's default, and the sea next to a coast (ports,
+    # ships near shore) takes the coast's.
     kernel = np.ones(2 * SCALE + 1, np.float32) / (2 * SCALE + 1)
-    full = np.apply_along_axis(lambda v: np.convolve(np.concatenate([v[-SCALE:], v, v[:SCALE]]), kernel, "valid"), 1, full)
-    full = np.apply_along_axis(lambda v: np.convolve(v, kernel, "same"), 0, full)
-    small = full.reshape(HEIGHT, SCALE, WIDTH, SCALE).mean(axis=(1, 3))
-    value = np.round(np.clip(small, 0.0, 1.0) * 255.0).astype(np.uint8)
-    bgra = np.stack([value, value, value, np.full_like(value, 255)], axis=-1)
+    def blur(full):
+        full = np.apply_along_axis(lambda v: np.convolve(np.concatenate([v[-SCALE:], v, v[:SCALE]]), kernel, "valid"), 1, full)
+        full = np.apply_along_axis(lambda v: np.convolve(v, kernel, "same"), 0, full)
+        return full.reshape(HEIGHT, SCALE, WIDTH, SCALE).mean(axis=(1, 3))
+    land = np.asarray(land_canvas, np.float32)
+    weight = blur(land)
+    def cells(canvas, sea):
+        value = blur(np.asarray(canvas, np.float32) * land)
+        return np.where(weight > 1e-3, value / np.maximum(weight, 1e-3), sea)
+    small, cool_small = cells(sodium_canvas, DEFAULT), cells(cool_canvas, 0.0)
+    byte = lambda x: np.round(np.clip(x, 0.0, 1.0) * 255.0).astype(np.uint8)
+    # B8G8R8A8_UNORM: the shader reads R = sodium, G = cool.
+    bgra = np.stack([np.zeros_like(byte(small)), byte(cool_small), byte(small), np.full_like(byte(small), 255)], axis=-1)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_bytes(bgra.tobytes())
     meta = {"width": WIDTH, "height": HEIGHT, "pixel_format": "bgra8", "layout": "equirectangular",
-            "origin": "top_left", "meaning": "high-pressure sodium share of street lighting, 2016-2020 (estimate)",
+            "origin": "top_left", "meaning": "R: high-pressure sodium share, G: cool green-cyan lamp share of street lighting, 2016-2020 (estimate)",
             "source": "Natural Earth 1:50m admin-0; table in tools/lamp-map-bake", "countries": used}
     args.out.with_suffix(".json").write_text(json.dumps(meta, indent=2) + "\n")
     print(f"{args.out}: {WIDTH}x{HEIGHT}, countries {used}, mean share on land {float(small[small != DEFAULT].mean()):.2f}")

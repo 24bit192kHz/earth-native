@@ -203,13 +203,17 @@ latitude, outside the disks, a satellite that was down), where the renderer
 keeps its noise. `EARTH_NATIVE_NO_CLOUD_DETAIL=1` skips the step.
 
 **Street-lamp mix.** `assets/lamp-mix.bgra` (512×256, 0.7°, compiled into the
-binary) holds the share of street lighting that is high-pressure sodium per
-country for 2016-2020, the era of the ISS night photographs the look follows.
+binary) holds, per country for 2016-2020 (the era of the ISS night
+photographs the look follows), the share of street lighting that is
+high-pressure sodium (R) and the share that is a cool green-cyan lamp
+(mercury, cool fluorescent, cool LED; G); the rest is white LED.
 `tools/lamp-map-bake --countries ne_50m_admin_0_countries.geojson --out
-assets/lamp-mix.bgra` rasterises the table in the tool (a few values fitted
-to cosma. footage by rendering the same regions and measuring lit pixels per
-country, the rest estimated) onto Natural Earth 1:50m borders (public
-domain). No global lamp-type survey exists; treat it as an estimate.
+assets/lamp-mix.bgra` rasterises the tables in the tool (17 countries fitted
+to cosma.'s "The Blue Pearl III" and "Orbit" by chapter, located by the
+film's chapter list, the rest estimated) onto Natural Earth 1:50m borders
+(public domain), blending borders over one cell weighted by land so coastal
+cities keep their country's mix. No global lamp-type survey exists; treat
+it as an estimate.
 
 **Thin cloud veil.** The same hour's GOES-19 and GOES-18 cloud optical depth
 (`ABI-L2-CODF`, 640 nm, 4 km, daytime algorithm; NOAA open data on AWS,

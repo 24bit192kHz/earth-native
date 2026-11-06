@@ -225,27 +225,42 @@ lunar shadow falls over Mexico and Texas as in the DSCOVR/EPIC image of that day
   ~32-36 % in 2024-26 footage), while cores, airports and industry rise
   4-16× above them as VIIRS measures, and Chicago's mile grid of arterials
   shows through a 40° lens. Black Marble is decoded with a gentler curve
-  than sRGB at the faint end (exponent 1.6). Lamp colour follows a per-country
-  sodium share for the era of the ISS night photographs the look follows
-  (2016-2020; assets/lamp-mix.bgra from tools/lamp-map-bake on Natural
-  Earth borders): fitted to cosma. footage for the Gulf (0.9), Egypt
-  (0.10), East Asia (0-0.1) and Italy (0.2), estimated by country and
-  subregion elsewhere, so the Gulf and India read orange, China white and
-  Egypt a white-green mix (one global 15 % share drew every city cream).
-  High-pressure sodium gives a camera little blue (bright cores 1 : 0.58 :
-  0.07), and at night the grade keeps the lamps' colours (below), so lit
-  Saudi Arabia renders red/green 1.59, blue/green 0.33, saturation 0.51
-  against the footage's 1.63-1.86, 0.29-0.36, 0.49-0.54 (with the daylight
-  channel sharing 1.64, 0.59, 0.38), Italy 1.21 / 0.82 / 0.16 against
-  1.01-1.16 / 0.64-1.02 / 0.17-0.22, Egypt 1.09 / 0.79 / 0.16 against
-  1.09-1.21 / 0.83-0.87 / 0.11-0.15. Lamps change by district, not by
-  pixel: each ~4.9 km district is sodium or LED with the country's share as
-  its probability (an invented map; only each country's mean is measured),
-  blended over a district's width and faded to the mean once a pixel spans
-  a district, so mixed countries show the footage's patchwork of orange and
-  white towns (Germany, Italy) and the globe does not shimmer. East Asia's
-  footage also has greenish mercury and fluorescent light a sodium/LED mix
-  cannot make (red/green and blue/green both 0.95). Light diffused by air or cloud (the halo over a city, low cloud
+  than sRGB at the faint end (exponent 1.6). Lamp colour follows per-country
+  shares of three lamp types for the era of the ISS night photographs the
+  look follows (2016-2020; assets/lamp-mix.bgra from tools/lamp-map-bake on
+  Natural Earth borders): high-pressure sodium (orange), a cool green-cyan
+  lamp (mercury vapour, cool-daylight fluorescent and cool LED, which a
+  camera draws with little red) and white LED. They are measured from
+  "The Blue Pearl III" by chapter, located by the film's own chapter list
+  (an earlier fit had taken Japan and Greece frames for Italy and the
+  Pearl River Delta for Korea and Taiwan): the Gulf sodium 0.9; Greece and
+  Turkey 0.35; Cyprus, Israel and Palestine 0.35-0.4; Egypt 0.15 (+0.1
+  cool); China 0.35 (+0.1); Japan 0.5 (+0.45 cool, little white LED); India
+  0.06 and Pakistan 0.1, with 0.65 and 0.55 cool. Elsewhere they are
+  estimated by country and subregion (one global 15 % sodium share drew
+  every city cream). The cool lamp is the footage's own white with red cut
+  to ~0.76, alike in India, Japan and the Pearl River Delta (in India
+  (0.69, 1, 0.97) and (0.72, 1, 1.14), linear R, G, B); about 20 % of its
+  blue is lost on the way up, more through haze. Rendered against the
+  footage (linear red/green and blue/green of lit pixels, background
+  subtracted, same regions at the same obliquity): India 0.90 / 0.74 against
+  0.81-0.92 / 0.95-1.02 (before: 1.71 / 0.38, 66 % of the light orange
+  against the footage's 1-7 %); Greece and Turkey 1.28 / 0.62 against
+  1.12-1.41 / 0.78-0.93 (1.66 / 0.34); Japan 1.11 / 0.70 against
+  1.01-1.09 / 0.56-0.68; the Gulf 1.76 / 0.21 against 1.63-1.86 /
+  0.25-0.36. India's blue stays short because the renderer draws the
+  day's aerosol (smoke over the Ganges plain in November, optical depth
+  ~0.3, Angstrom 1.7) and the footage's India sequence is also graded
+  cooler than its other chapters. High-pressure sodium gives a camera little
+  blue (bright cores 1 : 0.58 : 0.07), and at night the grade keeps the
+  lamps' colours (below). Lamps change by district, not by pixel: each
+  ~4.9 km district draws one lamp type with the country's shares as its
+  odds (an invented map; only each country's mean is measured), blended
+  over a district's width and faded to the mean once a pixel spans a
+  district, so mixed countries show the footage's patchwork of orange,
+  white and cyan towns and the globe does not shimmer. One value per
+  country cannot hold China's range (the Pearl River Delta reads 1.14 /
+  0.84 in the footage, Shanghai 1.36 / 0.62). Light diffused by air or cloud (the halo over a city, low cloud
   lit from below) keeps the local lamps' mixed colour. City light
   under a cloud comes through it at the light map's own ~1 km (about the
   cloud's thickness), dimmed by what the cloud reflects back down

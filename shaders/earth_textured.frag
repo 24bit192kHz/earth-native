@@ -1016,24 +1016,25 @@ float city_glow_at(vec2 map_uv, float lod) {
     return nasa_glow(textureLod(night_emission, map_uv, lod).r);
 }
 
-// Share of city light that is high-pressure sodium, per country, for the
-// era of the ISS night photographs the look follows (2016-2020): orange over
-// the Middle East, North Africa's coasts, South Asia, southern Europe and
-// Latin America, white LED over East Asia, mixed in North America and
-// northern Europe. Measured from that footage for the Gulf (0.9), Egypt
-// (0.25), East Asia (0.1-0.2) and Italy (0.75), estimated elsewhere
+// Lamp mix per country, for the era of the ISS night photographs the look
+// follows (cosma.'s "The Blue Pearl III" and "Orbit", 2016-2020): x is the
+// share of city light from high-pressure sodium (orange: the Gulf 0.9,
+// Greece and Turkey 0.35), y from cool green-cyan lamps (mercury vapour,
+// cool-daylight fluorescent and cool LED: India 0.65 with sodium 0.06, Japan
+// 0.45 with sodium 0.5), the rest white LED. Measured from that footage by
+// chapter where it shows the country, estimated elsewhere
 // (tools/lamp-map-bake); one global share (0.15) drew every city cream.
-float sodium_share(vec2 map_uv) {
-    return textureLod(lamp_mix, map_uv, 0.0).r;
+vec2 lamp_shares(vec2 map_uv) {
+    return textureLod(lamp_mix, map_uv, 0.0).rg;
 }
 // Street lighting changes by district, not by pixel: a city is a patchwork
-// of sodium and LED neighbourhoods (cosma.'s East Asia frames: lit pixels
+// of sodium, cool and LED neighbourhoods (the footage's lit pixels are
 // individually saturated 0.24-0.25 while their mean is near white). Each
-// ~1.2 km district is sodium with the country's share as its probability, so
-// the country's mean colour stays as measured; neighbouring districts blend
-// over their width. Once a pixel spans a district the mean share is drawn,
-// so the globe does not shimmer. The district map is invented (no lamp
-// survey exists); only its mean is measured.
+// ~4.9 km district draws one lamp type with the country's shares as its
+// odds, so the country's mean colour stays as measured; neighbouring
+// districts blend over their width. Once a pixel spans a district the mean
+// shares are drawn, so the globe does not shimmer. The district map is
+// invented (no lamp survey exists); only its mean is measured.
 // Integer hash of a district (float hashes lose their bits at these indices).
 float district_random(vec2 cell) {
     uvec2 q = uvec2(ivec2(cell) + ivec2(65536));
@@ -1044,7 +1045,14 @@ float district_random(vec2 cell) {
     return float(h) * (1.0 / 4294967296.0);
 }
 
-float lamp_district(vec2 uv, vec2 dx, vec2 dy, float share) {
+// (sodium, cool) weights of one district: 1 for its lamp type, else 0.
+vec2 district_lamp(vec2 cell, vec2 share) {
+    float u = district_random(cell);
+    float sodium = step(u, share.x);
+    return vec2(sodium, step(u, share.x + share.y) - sodium);
+}
+
+vec2 lamp_district(vec2 uv, vec2 dx, vec2 dy, vec2 share) {
     const vec2 CELLS = vec2(8192.0, 4096.0);
     float detail = clamp(1.5 - max(length(dx * CELLS), length(dy * CELLS)), 0.0, 1.0);
     if (detail <= 0.0) return share;
@@ -1052,16 +1060,23 @@ float lamp_district(vec2 uv, vec2 dx, vec2 dy, float share) {
     vec2 c = floor(p);
     vec2 f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
-    float lower = mix(step(district_random(c), share), step(district_random(c + vec2(1.0, 0.0)), share), f.x);
-    float upper = mix(step(district_random(c + vec2(0.0, 1.0)), share), step(district_random(c + vec2(1.0, 1.0)), share), f.x);
+    vec2 lower = mix(district_lamp(c, share), district_lamp(c + vec2(1.0, 0.0), share), f.x);
+    vec2 upper = mix(district_lamp(c + vec2(0.0, 1.0), share), district_lamp(c + vec2(1.0, 1.0), share), f.x);
     return mix(share, mix(lower, upper, f.y), detail);
 }
+
+// Cool green-cyan lamps as the footage draws them: its own white with red
+// cut to ~0.76 (India, Japan and the Pearl River Delta alike), seen through
+// the air (which takes ~20 % of the blue at these slant paths): India's
+// read (0.69, 1, 0.97) and (0.72, 1, 1.14) in linear R, G, B.
+const vec3 COOL_LAMP = vec3(0.62, 1.0, 1.15);
 
 // The same lamps seen diffused through air or cloud: scattering treats every
 // colour alike, so a lit deck keeps the local lamps' mixed colour (the mid-
 // brightness LED and sodium colours below).
-vec3 diffuse_lamp(float sodium) {
-    return mix(vec3(0.90, 0.935, 0.95), vec3(1.0, 0.53, 0.06), sodium);
+vec3 diffuse_lamp(vec2 share) {
+    vec3 led = vec3(0.90, 0.935, 0.95);
+    return led + (vec3(1.0, 0.53, 0.06) - led) * share.x + (COOL_LAMP - led) * share.y;
 }
 
 // Aurora shell: emission lives between 90 and 400 km.
@@ -1803,14 +1818,15 @@ void main() {
             // lights read blue/green 0.54 against the footage's 0.29-0.36.)
             vec3 sodium_lamp = mix(vec3(1.0, 0.42, 0.03), vec3(1.0, 0.58, 0.07), bright);
             vec3 led_lamp = mix(vec3(0.80, 0.90, 1.0), vec3(1.0, 0.97, 0.90), bright);
-            float sodium = sodium_share(map_uv);
+            vec2 lamps = lamp_shares(map_uv);
             // (Unlit ground, most of the night side, skips the district hash.)
-            vec3 city = mix(led_lamp, sodium_lamp, lights > 0.0 ? lamp_district(map_uv, map_dx, map_dy, sodium) : sodium) * lights;
+            vec2 kind = lights > 0.0 ? lamp_district(map_uv, map_dx, map_dy, lamps) : lamps;
+            vec3 city = (led_lamp + (sodium_lamp - led_lamp) * kind.x + (COOL_LAMP - led_lamp) * kind.y) * lights;
             // Light scattered by the air over a city: a faint wide halo.
             float texture_width = float(textureSize(night_emission, 0).x);
             float narrow = city_glow_at(map_uv, max(log2(texture_width * 0.0044), 0.0));
             float wide = city_glow_at(map_uv, max(log2(texture_width * 0.0120), 0.0));
-            city += diffuse_lamp(sodium) * (narrow * 0.06 + wide * 0.04);
+            city += diffuse_lamp(lamps) * (narrow * 0.06 + wide * 0.04);
             ground += city * CITY_RADIANCE * night * night_gain(mu_sun);
             if (METER_MODE == 1) meter_city = dot(city, vec3(0.2126, 0.7152, 0.0722)) * CITY_RADIANCE * night;
         }
@@ -1928,7 +1944,7 @@ void main() {
                 // (Black Marble's plateau is <= 1, where the 1.4 power only
                 // trims faint fog; VIIRS radiance is used as it is.)
                 float under_lights = night_log_radiance() ? city_signal_cloud : pow(city_signal_cloud, 1.4);
-                vec3 city_cloud = diffuse_lamp(sodium_share(cloud_uv)) * ((1.0 - 0.8 * cloud_albedo) * under_lights)
+                vec3 city_cloud = diffuse_lamp(lamp_shares(cloud_uv)) * ((1.0 - 0.8 * cloud_albedo) * under_lights)
                     * cloud_night * CITY_RADIANCE * night_gain(cloud_mu);
                 cloud_colour += city_cloud;
                 if (METER_MODE == 1) meter_city_cloud = dot(city_cloud, vec3(0.2126, 0.7152, 0.0722));
