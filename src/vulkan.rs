@@ -1787,6 +1787,35 @@ struct CameraSettings {
     post: PostFrame,
 }
 
+/// The aurora's display gain (material_state.z; earth_textured.frag
+/// aurora_display_gain). It stands for the long exposures of moonless aurora
+/// photography, which the camera's EV 19 cap cannot reach: with no Moon a
+/// storm fills the frame green (ISS075-E-236701, Kp 7, new Moon). Under a
+/// high Moon the camera is exposed for moonlit cloud and the aurora takes
+/// about its physical share: ISS075-E-35551 (Kp 5.7, gibbous Moon 32 degrees
+/// up) shows bright cloud under a green tint ~1/10 of the limb band, where
+/// the full gain buried the cloud under a uniform green glow. It falls with
+/// the moonlight at the camera's nadir (sunlight units) to x3 there.
+const AURORA_GAIN: f32 = 150.0;
+const AURORA_MOONLIT_REFERENCE: f32 = 8.4e-9;
+
+fn aurora_display_gain(nadir_moonlight: f32) -> f32 {
+    (AURORA_GAIN / (1.0 + nadir_moonlight.max(0.0) / AURORA_MOONLIT_REFERENCE)).max(2.0)
+}
+
+/// Moonlight at the camera's nadir from a shader frame, as the shader sees
+/// it (moonlight_scale x the Moon's elevation there).
+fn nadir_moonlight(frame: &ShaderFrame) -> f32 {
+    let camera = [frame.camera_position_distance[0], frame.camera_position_distance[1], frame.camera_position_distance[2]];
+    let moon = [frame.camera_forward[3], frame.camera_right[3], frame.camera_up[3]];
+    let length = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1.0e-9);
+    let mu = (camera[0] * moon[0] + camera[1] * moon[1] + camera[2] * moon[2]) / (length(camera) * length(moon));
+    let a = frame.celestial_state[2].to_degrees();
+    let phase_law = 10f32.powf(-0.4 * (0.026 * a + 4.0e-9 * a.powi(4)));
+    let distance_ratio = 60.27 / frame.celestial_distances[1].max(1.0);
+    2.5e-6 * phase_law * distance_ratio * distance_ratio * mu.max(0.0)
+}
+
 /// material_state.y: the night series' exposure over the camera's
 /// (earth_textured.frag night_series_ratio), its sign the weather-valid flag.
 fn night_lane(weather_flag: f32, night_ev: f32, preexposure: f32) -> f32 {
@@ -6604,6 +6633,7 @@ impl OutputTarget {
             // The otherwise unused .w lane carries the camera pre-exposure.
             shader_frame.camera_position_distance[3] = camera.preexposure;
             shader_frame.material_state[1] = night_lane(shader_frame.material_state[1], camera.night_ev, camera.preexposure);
+            shader_frame.material_state[2] *= aurora_display_gain(nadir_moonlight(&shader_frame));
             let bytes = std::slice::from_raw_parts(
                 (&shader_frame as *const ShaderFrame).cast::<u8>(),
                 size_of::<ShaderFrame>(),
@@ -6747,6 +6777,7 @@ impl OutputTarget {
                 scale_scene_coordinates(&mut meter_frame, self.extent, meter_extent);
                 meter_frame.camera_position_distance[3] = camera.preexposure;
                 meter_frame.material_state[1] = night_lane(meter_frame.material_state[1], camera.night_ev, camera.preexposure);
+                meter_frame.material_state[2] *= aurora_display_gain(nadir_moonlight(&meter_frame));
                 let meter_bytes = std::slice::from_raw_parts(
                     (&meter_frame as *const ShaderFrame).cast::<u8>(),
                     size_of::<ShaderFrame>(),

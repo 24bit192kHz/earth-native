@@ -951,6 +951,13 @@ float aurora_noise(vec2 uv, vec2 tiling, float footprint_uv) {
     return textureLod(tiling_noise, uv * tiling, max(log2(max(texels, 1.0e-6)), 0.0)).r;
 }
 
+// The noise texture's cells (G: domes of mixed sizes, normal-distributed,
+// mean 0.5, sd 0.15), for discrete structure the smooth fractal lacks.
+float aurora_cells(vec2 uv, vec2 tiling, float footprint_uv) {
+    float texels = footprint_uv * max(tiling.x, tiling.y) * float(textureSize(tiling_noise, 0).x);
+    return textureLod(tiling_noise, uv * tiling, max(log2(max(texels, 1.0e-6)), 0.0)).g;
+}
+
 // Smooth value noise on the sphere map, periodic in longitude; two octaves.
 // The tiling detail texture is too grainy to steer whole arcs.
 float aurora_value_noise(vec2 uv, vec2 cells) {
@@ -979,10 +986,14 @@ float aurora_value_noise(vec2 uv, vec2 cells) {
 // 4.7e-9 in sunlight units (see the airglow note). Bright discrete arcs are
 // 10-100 kR overhead and several times that edge-on at the limb.
 const float KILORAYLEIGH = 4.7e-9;
-// Display gain: quiet ovals (OVATION 10-20 %) are ~1-5 kR, under the
-// night key; this brings them to the brightness of the curtains in
-// orbital time-lapses and in the Incredible Earth reference renders.
-const float AURORA_GAIN = 150.0;
+// Display gain (vulkan.rs aurora_display_gain, in material_state.z; 0
+// when there is no OVATION field): x150 with no Moon, bringing quiet ovals
+// (~1-5 kR, under the night key) to the brightness of the curtains in
+// orbital time-lapses and the Incredible Earth reference renders, and
+// falling under moonlight to x3 (ISS075-E-35551).
+float aurora_display_gain() {
+    return frame.material_state.z;
+}
 
 // Volumetric march through the 90-400 km auroral shell. NOAA OVATION gives
 // where the oval is and how active it is; the structure follows DMSP/VIIRS
@@ -1055,10 +1066,16 @@ vec3 aurora_emission(vec3 camera, vec3 ray, vec3 sun, float surface_hit) {
         float poleward = smoothstep(0.0, -0.3, (p_pole - p_equator) / (probability + 0.02));
         float activity = smoothstep(0.0, 0.12, max(probability, p_equator));
         // What one sample stands for horizontally: the pixel footprint or
-        // the march step along the ground track, whichever is larger.
+        // the march step along the ground track, whichever is larger (for
+        // the smooth fields); the step's span across the oval (poleward)
+        // and along it, for the thin sheets and their rays.
         vec3 horizontal = ray - n * dot(ray, n);
-        float footprint_km = max(ts * pixel_angle * KM_PER_UNIT, step_km * length(horizontal));
+        float pixel_km = ts * pixel_angle * KM_PER_UNIT;
+        float footprint_km = max(pixel_km, step_km * length(horizontal));
         float footprint_uv = footprint_km / (6.2831853 * R_GROUND * max(length(n.xy), 0.2));
+        vec3 north = vec3(0.0, 0.0, 1.0) - n * n.z;
+        float across = abs(dot(horizontal, north)) / max(length(north), 1.0e-3);
+        float along_arc = sqrt(max(dot(horizontal, horizontal) - across * across, 0.0));
 
         // Discrete arcs: contours of the OVATION field at fixed levels, so
         // quiet ovals carry one or two and storms several; folds displace
@@ -1067,12 +1084,21 @@ vec3 aurora_emission(vec3 camera, vec3 ray, vec3 sun, float surface_hit) {
             + 0.35 * aurora_noise(uv - vec2(time * 9.0e-4, 0.0), vec2(11.0, 4.0), footprint_uv);
         float fold_km = (fold - 0.675) * 320.0;
         float spacing = max(abs(slope), 4.0e-5);
-        // A bright arc is a bundle of 1-10 km sheets; seen from orbit it
-        // reads as a soft band ~30 km wide. Under a footprint it widens with
-        // its energy conserved rather than aliasing.
-        const float arc_km = 14.0;
-        float arc_sigma = sqrt(arc_km * arc_km + footprint_km * footprint_km);
+        // A bright arc is a bundle of 1-10 km sheets: from orbit a thin
+        // ribbon (ISS075-E-35551/38251: a few km where it crosses the view).
+        // Each sample integrates the sheet exactly over its step: the
+        // Gaussian box-averaged across the step's poleward span (erf, as a
+        // tanh), so a ~25 km step neither misses a 5 km sheet nor smears
+        // it; widened only by the pixel, with its energy conserved. (Widened
+        // by the step, every arc was a 20-30 km haze.)
+        const float arc_km = 5.0;
+        float arc_sigma = sqrt(arc_km * arc_km + pixel_km * pixel_km);
         float arc_gain = arc_km / arc_sigma;
+        // (The folds move a contour ~0.3 km per km along the arc: seen
+        // edge-on a sheet is crossed that way, or it sparkled.)
+        float half_span = max(0.5 * step_km * (across + 0.3 * along_arc), 0.05 * arc_sigma);
+        float box = arc_sigma * 1.2533 / (2.0 * half_span);
+        float erf_scale = 0.85 / arc_sigma;
         float arcs = 0.0;
         // Contours up to 60 %: quiet ovals carry the first two or three, a
         // storm all six. An arc's brightness follows its level (the local
@@ -1087,43 +1113,72 @@ vec3 aurora_emission(vec3 camera, vec3 ray, vec3 sun, float surface_hit) {
                 vec2(18.0, 30.0));
             float along = (probability - levels[k]) / spacing + fold_km + (own - 0.5) * 180.0;
             float segment = smoothstep(0.35, 0.70, own);
-            arcs += weights[k] * segment * exp(-0.5 * along * along / (arc_sigma * arc_sigma));
+            arcs += weights[k] * segment * box
+                * (tanh(erf_scale * (along + half_span)) - tanh(erf_scale * (along - half_span)));
         }
         arcs *= arc_gain * poleward * activity;
-        // Field-aligned rays: horizontal noise only (constant along the
-        // field), 15-40 km cells drifting eastward along the arcs; filtered
-        // by the footprint so distant or coarsely sampled rays average out.
-        float ray_noise = aurora_noise(vec2(uv.x + time * 2.5e-4, uv.y), vec2(160.0, 90.0), footprint_uv);
-        float rays = mix(1.0, 0.15 + 2.2 * ray_noise * ray_noise, 0.9 * (1.0 - smoothstep(80.0, 250.0, footprint_km)));
-        float pulse = 0.88 + 0.12 * sin(time * 1.1 + ray_noise * 9.0);
+        // Field-aligned rays: horizontal structure only (constant along the
+        // near-vertical field), so edge-on at the limb they stand as
+        // vertical striations and seen from above they bead the ribbon.
+        // They vary along the arc at ~3-10 km and little across it: the
+        // noise texture's cells stretched 4:1 across the (zonal) oval,
+        // lognormal in brightness, drifting eastward. The smooth fractal
+        // at 15-40 km read as a uniform band. Filtered by the footprint so
+        // coarse samples average out.
+        // Filtered over the pixel and the step's span along the arc: a
+        // sheet crossed side-on keeps its rays sharp, one seen edge-on
+        // averages them along the line of sight.
+        float ray_km = max(pixel_km, step_km * along_arc);
+        float ray_cells = aurora_cells(vec2(uv.x + time * 2.5e-4, uv.y), vec2(90.0, 22.0),
+            ray_km / (6.2831853 * R_GROUND * max(length(n.xy), 0.2)));
+        float ray_z = (ray_cells - 0.5) * (1.0 / 0.15);
+        float rays = mix(1.0, exp(0.9 * ray_z - 0.405), 1.0 - smoothstep(25.0, 140.0, ray_km));
+        // Phase from the cells at a gentle rate: steeper, neighbouring
+        // samples flickered against each other as sparkle.
+        float pulse = 0.88 + 0.12 * sin(time * 1.1 + ray_cells * 6.0);
         // Diffuse aurora: large patches over the whole oval, patchy and
         // contrasted as ISS footage shows it from above (p95/p5 ~4).
         float patches = aurora_noise(uv + vec2(time * 1.0e-4, 0.0), vec2(26.0, 13.0), footprint_uv);
-        // ~1 kR at 25 % probability, rising with the energy flux in storms.
-        float diffuse = smoothstep(0.05, 0.25, probability) * max(1.0, probability / 0.25)
+        // ~1 kR from 25 % probability. (Rising further with probability it
+        // tripled in storms and, with the display gain, outshone moonlit
+        // cumulus everywhere under the oval; ISS075-E-35551, Kp 5.7, shows
+        // a green tint ~1/10 of the limb band over bright moonlit cloud.)
+        float diffuse = smoothstep(0.05, 0.25, probability)
             * (1.0 - 0.5 * poleward) * (0.15 + 2.0 * patches * patches * patches);
 
-        float green = smoothstep(94.0, 104.0, h) * exp(-max(h - 108.0, 0.0) / 30.0);
+        // The sharp lower border, averaged over the step's height span so
+        // a sheet's edge does not fall between samples as grain.
+        float rise = 0.5 * abs(dot(ray, n)) * step_km;
+        float green = smoothstep(94.0 - rise, 104.0 + rise, h) * exp(-max(h - 108.0, 0.0) / 30.0);
         float red_x = (h - 235.0) / 65.0;
         float red = (h < 235.0 ? exp(-red_x * red_x) : exp(-(h - 235.0) / 110.0)) * smoothstep(150.0, 190.0, h);
         // Outside the Earth's shadow N2+ ions resonantly scatter sunlight.
         float shadow_cos = -sqrt(max(1.0 - surface_radius * surface_radius / (r * r), 0.0));
         float sunlit = smoothstep(shadow_cos - 0.02, shadow_cos + 0.03, dot(n, sun));
-        float fringe_x = (h - 97.0) / 4.0;
-        float fringe = exp(-fringe_x * fringe_x);
+        // The thin N2 layer at the arcs' lower edge, widened (energy kept)
+        // by the step's height span: at 4 km it fell between samples as
+        // pink-white grain along every bright border.
+        float fringe_width = sqrt(16.0 + rise * rise);
+        float fringe_x = (h - 97.0) / fringe_width;
+        float fringe = exp(-fringe_x * fringe_x) * (4.0 / fringe_width);
         // kR per km: diffuse ~1 kR overhead over ~50 km of column, arcs
         // ~20 kR over ~40 km.
         float discrete = arcs * rays * pulse;
+        // O(1D) lives ~110 s and the atoms drift in it: 630 nm follows the
+        // arcs but not their rays (as rays it stood as tall red pillars).
+        float discrete_red = arcs * mix(1.0, rays, 0.25) * pulse;
         // Arcs carry the display along the limb; seen from above, the
         // diffuse glow lights the ground under the oval green (footage:
-        // 0.2-0.4 of the limb band, 6-14x what 0.02 gave). The 630 nm red
-        // is ~1/15 of the green, desaturated toward maroon: footage shows a
-        // dim tall haze (red/green 0.02-0.08) with crimson ray tops, where
-        // 1/5 drew a saturated ribbon.
+        // 0.2-0.4 of the limb band, 6-14x what 0.02 gave). The 630 nm red,
+        // desaturated toward maroon, comes partly from the whole oval: a
+        // smooth tall layer over the limb band (ISS075-E-35551, -236701),
+        // with crimson toward the ray tops. Drawn from the arcs it stood as
+        // saturated red pillars; much more of it from the oval and its tall
+        // column turned the green ground under a storm brown from above.
         vec3 local = vec3(0.15, 1.0, 0.25) * green * (0.08 * diffuse + 0.9 * discrete)
-            + vec3(1.0, 0.15, 0.13) * red * (0.002 * diffuse + 0.07 * discrete)
+            + vec3(1.0, 0.15, 0.13) * red * (0.006 * diffuse + 0.05 * discrete_red)
             + vec3(0.9, 0.25, 0.8) * fringe * 0.25 * discrete * smoothstep(0.3, 1.0, discrete)
-            + vec3(0.45, 0.30, 1.0) * red * 0.06 * discrete * sunlit;
+            + vec3(0.45, 0.30, 1.0) * red * 0.06 * discrete_red * sunlit;
         emission += local * (visible * step_km);
     }
     return emission * KILORAYLEIGH;
@@ -1157,7 +1212,7 @@ float airglow_column(float tangent_km, float h0, float w, float slant) {
     return slant > 0.0 ? min(0.5 * chord, slant) : chord;
 }
 
-// Display gain, as AURORA_GAIN: ISS night footage is shot at high gain,
+// Display gain, as the aurora's: ISS night footage is shot at high gain,
 // where the limb airglow reads as a distinct green-yellow band; at the
 // physical scale under the night key it was all but invisible.
 const float AIRGLOW_GAIN = 15.0;
@@ -1768,7 +1823,7 @@ void main() {
         }
     }
     float far_half = 0.5 + 0.5 * dot(transmittance, vec3(0.2126, 0.7152, 0.0722));
-    vec3 night_sky = AURORA_GAIN * aurora_emission(camera, ray, sun, earth_distance) * night_gain()
+    vec3 night_sky = aurora_display_gain() * aurora_emission(camera, ray, sun, earth_distance) * night_gain()
         + night_airglow(camera, ray, sun, earth_distance, far_half)
         * (night_sky_gate(camera, sun) * airglow_display_gain(exposure));
     radiance += night_sky;

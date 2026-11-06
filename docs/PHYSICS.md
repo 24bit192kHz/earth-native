@@ -185,17 +185,29 @@ lunar shadow falls over Mexico and Texas as in the DSCOVR/EPIC image of that day
   DMSP/VIIRS and ISS imagery, a patchy diffuse glow fills the equatorward
   half, and discrete arcs sit on the poleward flank at fixed probability
   contours (4.5-60 %), so quiet ovals show one or two and storms up to six.
-  Arcs are 14 km wide sheets with folds of up to ~100 km and field-aligned
-  rays kept to footprints of 80-250 km; a display gain of 150 brings a
-  quiet oval to the brightness of orbital time-lapses.
+  Arcs are 5 km sheets with folds of up to ~100 km, each integrated
+  exactly over its march step (the Gaussian box-averaged across the step's
+  span, erf as a tanh), so a 25 km step neither misses nor smears them:
+  widened by the step, as before, every arc was a 20-30 km haze and the
+  curtains of ISS075-E-35551/38251 a soft green blob. Field-aligned rays
+  vary along the arc at ~3-10 km (the noise texture's cells, lognormal),
+  constant with height, so a sheet crossed side-on shows vertical
+  striations and one seen from above beads. The display gain stands for the
+  long exposures of moonless aurora photography, which the camera's EV 19
+  cap cannot reach: ×150 with no Moon (a storm fills the frame green, as in
+  ISS075-E-236701, Kp 7, new Moon), falling with the moonlight at the
+  camera's nadir to ×3 under a gibbous Moon 32° up, where ISS075-E-35551
+  (Kp 5.7) shows bright moonlit cloud under a green tint ~1/10 of the limb
+  band; the full gain buried that cloud under a uniform glow.
   Brightness follows the local activity: diffuse ~1 kR, arcs from ~20 kR
   (IBC II) to ~130 kR (IBC III-IV) in storms, which seen along the limb
   outshine moonlit cloud, as in storm-time ISS footage. Each
   arc folds, breaks into segments and fades on its own, so they are not
   closed rings. Green 557.7 nm (peak ~110 km); red 630 nm peaking near
-  235 km and fading slowly above, at ~1/15 of the green and desaturated
-  toward maroon (footage shows a dim, tall haze, red/green 0.02-0.08, crimson
-  only in the ray tops); N₂⁺ violet along the lower edge of bright arcs and
+  235 km and fading slowly above, desaturated toward maroon: a smooth tall
+  layer from the whole oval over the limb band (O(¹D) lives ~110 s and
+  drifts, so it follows the arcs but hardly their rays; drawn from the rays
+  it stood as red pillars), crimson toward the ray tops; N₂⁺ violet along the lower edge of bright arcs and
   in ray tops that stand in sunlight above the Earth's shadow; field-aligned
   rays make curtains at the limb. Seen from above, the diffuse glow lights
   the ground under the oval in contrasted green patches. Emission fades only
