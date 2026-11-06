@@ -207,7 +207,15 @@ class DataPipelineTests(unittest.TestCase):
             meta = json.loads((textures / "tiling-noise.bgra.json").read_text())
             self.assertEqual((meta["width"], meta["height"], meta["color_space"]), (1024, 1024, "srgb"))
             bgra = np.fromfile(textures / "tiling-noise.bgra", np.uint8).reshape(1024, 1024, 4)
-            self.assertTrue(np.array_equal(bgra[:, :, 2], np.tile(old, (4, 4))))
+            # R is the old fractal stretched 4x: its 4x4 means are the old texels.
+            means = bgra[:, :, 2].astype(float).reshape(256, 4, 256, 4).mean(axis=(1, 3))
+            self.assertGreater(float(np.corrcoef(means.ravel(), old.ravel().astype(float))[0, 1]), 0.99)
+            self.assertLess(float(np.abs(means - old).mean()), 4.0)
+            # A first-generation texture (R tiled 4x4) is replaced too.
+            tiled = bgra.copy(); tiled[:, :, 2] = np.tile(old, (4, 4))
+            pipeline.atomic_bytes(textures / "tiling-noise.bgra", tiled.tobytes())
+            self.assertTrue(pipeline.ensure_cloud_noise())
+            self.assertFalse(pipeline.ensure_cloud_noise())
 
     def test_brightness_temperatures_map_to_gmgsi_counts(self):
         self.assertEqual(list(pipeline.brightness_temperature_counts([330.0, 297.5, 242.0, 203.0])),

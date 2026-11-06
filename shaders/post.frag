@@ -138,18 +138,22 @@ void main() {
     float cos_axis = ray.z;
     colour *= mix(1.0, cos_axis * cos_axis * cos_axis * cos_axis, 0.4);
 
-    // Camera colour rendering. The sensor's green channel reaches well into
-    // the blue (and its blue into the green), and the raw conversion only
-    // partly undoes it: Rayleigh blue comes out azure, open water teal.
-    // Rows sum to one, so greys stay grey. Calibrated on the footage: open
-    // ocean blue/green 2.3 -> 1.7 (footage 1.4-2.0), red/green 0.51 -> 0.40
-    // (0.26-0.36); land is left within 0.05.
+    // Camera colour rendering. The sensor's green channel reaches into the
+    // blue (and its blue into the green), and the raw conversion only partly
+    // undoes it: Rayleigh blue comes out azure, open water a little teal.
+    // Rows sum to one, so greys stay grey. Half the crosstalk calibrated on
+    // the (remastered) cosma footage: with it and a 1.3 saturation, open
+    // ocean read red/green 0.35-0.38 in linear light where the camera's own
+    // JPEG (ISS075-E-198901) and DSCOVR EPIC natural colour read 0.50-0.58
+    // at the same blue/green (1.75-1.95), and land turned pink. Now 0.48-0.51
+    // and 1.85-1.98, land red/green 1.35 (EPIC 1.37).
     float grade = post.tone.y;
-    colour = vec3(colour.r, mix(colour.g, colour.b, 0.2 * grade), mix(colour.b, colour.g, 0.1 * grade));
+    colour = vec3(colour.r, mix(colour.g, colour.b, 0.1 * grade), mix(colour.b, colour.g, 0.05 * grade));
 
-    // Photographic grade, as in the processed Earth Observation frames:
-    // contrast in log space around mid-grey and a saturation boost (a raw
-    // file developed with a "vivid" picture style), then the film curve.
+    // Photographic grade: contrast in log space around mid-grey and a mild
+    // saturation boost (1.1, a camera's standard picture style; the "vivid"
+    // 1.3 of the processed Earth Observation frames over-saturated sea and
+    // land against raw camera JPEGs and EPIC), then the film curve.
     float scene_luma = max(dot(colour, vec3(0.2126, 0.7152, 0.0722)), 1.0e-6);
     float contrast = mix(1.0, post.tone.x, grade);
     colour *= pow(min(scene_luma, 1.0e3) / 0.18, contrast - 1.0);
@@ -157,7 +161,7 @@ void main() {
     // Past clipping a sensor's channels saturate together: highlights run
     // to white. Without this an overexposed twilight arc kept its hue and
     // printed hard yellow and cyan lines where one channel was absent.
-    float saturation = mix(1.0, 1.3, grade) * (1.0 - smoothstep(1.0, 6.0, scene_luma));
+    float saturation = mix(1.0, 1.1, grade) * (1.0 - smoothstep(1.0, 6.0, scene_luma));
     colour = max(mix(vec3(scene_luma), colour, saturation), vec3(0.0));
     colour = camera_curve(colour);
     float luma = dot(colour, vec3(0.2126, 0.7152, 0.0722));

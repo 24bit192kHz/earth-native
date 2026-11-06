@@ -786,31 +786,39 @@ vec3 live_cloud(vec2 map_uv, vec3 n, float slant, vec3 props) {
     // more than 8 times longer than wide.
     float footprint = max(min(km_x, km_y), max(km_x, km_y) * 0.125);
     vec3 field = cloud_field(n, 1.0 - smoothstep(0.15, 0.6, cover), props.z, footprint);
-    // Cut at the (1 - cover) quantile of the field as this pixel reads it:
-    // the share of cloudy area stays the observed one near and far (a fixed
-    // cut drifted toward 50 % as the mips flattened the field).
-    float threshold = 0.5 + field.y * normal_quantile(1.0 - cover);
-    // A pixel or two wide: the minimum of +-0.027 in field units spread
-    // edges over several pixels where the field is flat (as soft as 0.04
-    // of the contrast per pixel against the footage's 0.21-0.29); +-0.018
-    // keeps them crisp without the hard cut-out look of a one-pixel step.
-    // Ice cloud frays out over a few hundred metres.
-    float band = max(0.009 + 0.04 * props.z, 0.5 * fwidth(field.x));
-    float opacity = smoothstep(threshold - band - 0.009, threshold + band + 0.009, field.x);
+    // Once both axes of the pixel span several km (the globe, 5-20 km a
+    // pixel) the 104 km noise tile is a handful of pixels and what is left
+    // of it after the mips repeats as a visible grid inside every deck.
+    // There the observed ~8 km cover is all the structure there is: the
+    // noise fades out and the cut below becomes the observed fraction.
+    float texture_weight = 1.0 - smoothstep(3.0, 9.0, min(km_x, km_y));
+    field = vec3(0.5 + (field.xz - 0.5) * texture_weight, field.y * texture_weight).xzy;
+    // Cut at the (1 - cover) quantile of the whole field (sd 0.15). What the
+    // pixel's mip has averaged away (sd `lost`) is the detail inside the
+    // pixel, so the share of the pixel that is cloud is the normal CDF of
+    // (field - cut) / lost: crisp where the pixel is smaller than the cells,
+    // the observed fraction where it spans many, and the cloudy area equal
+    // to the observed cover at every distance. A hard cut of the filtered
+    // field aliased once cells went sub-pixel (1.5-3 km a pixel: stepped,
+    // speckled cut-outs in the zoomed globe).
+    float threshold = 0.5 + 0.15 * normal_quantile(1.0 - cover);
+    float lost = sqrt(max(0.0225 - field.y * field.y, 0.0));
+    // At least a pixel or two wide (+-0.018 kept edges crisp without the
+    // cut-out look of a one-pixel step); ice cloud frays out over a few
+    // hundred metres.
+    float soft = max(max(0.009 + 0.04 * props.z, 0.5 * fwidth(field.x)), lost);
+    float opacity = smoothstep(threshold - 1.7 * soft, threshold + 1.7 * soft, field.x);
     // Thin fringes grey, cores white, reached sooner: decks read as bright
     // lumpy cloud (footage interior L 0.58) rather than a grey mottle (0.48).
-    // Depth is counted in the field's own spread at this pixel.
-    float rise = max(field.x - threshold, 0.0) / max(field.y, 0.02);
+    // Depth is counted in the field's spread.
+    float rise = max(field.x - threshold, 0.0) / 0.15;
     // Relief keeps rising through a deck's interior (a saturating height
     // left overcast flat), so its lumps still shade.
-    float relief = max(field.z - threshold, 0.0) / max(field.y, 0.02);
+    float relief = max(field.z - threshold, 0.0) / 0.15;
     vec3 near = vec3(opacity, mix(0.62, 0.93, smoothstep(0.0, 1.1, rise)), relief / (relief + 2.5));
-    // Once a pixel spans several km the cut is a step of a nearly flat
-    // field: show the observed cover as the fraction it is, with the
-    // (low-passed) field left as texture, and thin cover greyer.
-    float far = smoothstep(2.0, 10.0, max(km_x, km_y));
-    float wide_opacity = clamp(cover + (field.x - 0.5) * 1.2 * (1.0 - abs(2.0 * cover - 1.0)), 0.0, 1.0);
-    vec3 wide = vec3(wide_opacity, mix(0.55, 0.9, smoothstep(0.3, 0.95, cover)), wide_opacity);
+    // From afar, thin cover greyer and the (low-passed) field as texture.
+    float far = smoothstep(4.0, 16.0, max(km_x, km_y));
+    vec3 wide = vec3(opacity, mix(0.55, 0.9, smoothstep(0.3, 0.95, cover)), opacity);
     vec3 cloud = mix(near, wide, far);
     // A thin veil (thin cirrus, haze-thin stratus) lets most of what is
     // below through and reflects less: drawn opaque white, a cirrus shield
@@ -1225,7 +1233,7 @@ float flash_lumps(vec3 normal, float pixel_km) {
     float lumps = 0.0;
     for (int octave = 0; octave < 2; ++octave) {
         float tile_km = octave == 0 ? 160.0 : 45.0;
-        float lod = log2(max(3.0 * pixel_km * 256.0 / tile_km, 1.0));
+        float lod = log2(max(3.0 * pixel_km * float(textureSize(tiling_noise, 0).x) / tile_km, 1.0));
         vec3 p = normal * (R_GROUND / tile_km) + float(octave) * 0.37;
         vec3 s = vec3(textureLod(tiling_noise, p.yz, lod).r,
                       textureLod(tiling_noise, p.zx, lod).r,
@@ -1521,7 +1529,10 @@ void main() {
         // (Varying the Cox-Munk slope variance itself cost 8 more registers.)
         float calm = 1.0;
         if (water > 0.0) {
-            calm = clamp(1.0 + 1.5 * (textureLod(tiling_noise, map_uv * vec2(80.0, 160.0), 2.0).r
+            // Mip 2 of the 256 texel fractal: four levels down in the 1024
+            // texture that stretches it (two in the old one).
+            float calm_lod = log2(float(textureSize(tiling_noise, 0).x) / 64.0);
+            calm = clamp(1.0 + 1.5 * (textureLod(tiling_noise, map_uv * vec2(80.0, 160.0), calm_lod).r
                 - textureLod(tiling_noise, vec2(0.5), 16.0).r), 0.55, 1.45);
         }
         // Light scattered through a cloud makes no glint: the cloud's shadow

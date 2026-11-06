@@ -398,17 +398,23 @@ def cumulus_cells(size, rng, spacing=20.0):
 
 def cloud_noise_texture(size=1024, seed=80):
     """The renderer's tiling noise (BGRA, sRGB-encoded RGB). R is the 256
-    texel 1/f^2 fractal it always was, repeated (sampled at the same
-    coordinates it reads the same values; ocean streaks and the lightning
-    use it). G cumulus cells, B an independent 1/f^2 fractal (no detail
-    under ~16 texels: shaded cloud tops read texel-scale detail as grain)
-    and alpha (linear) fibres stretched 6:1 for cirrus, over the whole texture so
+    texel 1/f^2 fractal it always was, upsampled (sampled at the same
+    coordinates with mip-correct gradients it reads the same values; ocean
+    streaks and the lightning use it). G cumulus cells, B an independent
+    1/f^2 fractal (no detail under ~16 texels: shaded cloud tops read
+    texel-scale detail as grain) and alpha (linear) fibres stretched 6:1
+    for cirrus, over the whole texture so
     their tiles repeat four times less often (a 256 texel tile of cells
     printed a visible grid of dots from orbit). G, B and A are normal with
     mean 0.5 and sd 0.15 after the sampler's decode and independent of each
     other, so the shader's variance-preserving blends stay normal and the
     cloud cover is cut at a normal quantile."""
-    gray = np.tile(periodic_noise(256, seed=seed), (size // 256, size // 256))
+    # The 256 texel fractal stretched over the larger texture (periodically,
+    # bicubic), not tiled: tiled, the same coordinates read a pattern four
+    # times finer. Mip 2 is then the old texture.
+    small = periodic_noise(256, seed=seed)
+    wide = np.asarray(Image.fromarray(np.tile(small, (3, 3))).resize((3 * size, 3 * size), Image.Resampling.BICUBIC))
+    gray = wide[size:2 * size, size:2 * size].copy()
     rng = np.random.default_rng(seed + 1)
     linear = np.stack([_gaussianize(cumulus_cells(size, rng)),
                        _gaussianize(_periodic_spectrum(size, rng, 2.0, high=0.06)),
@@ -428,7 +434,11 @@ def ensure_cloud_noise():
     try:
         directory = DATA / json.loads((DATA / "active.json").read_text())["textures"]
         if json.loads((directory / "tiling-noise.bgra.json").read_text()).get("width") == 1024:
-            return False
+            # The first 1024 texture (2026-11-06) tiled R 4x4 instead of
+            # stretching it: its R repeats every 256 texels.
+            red = np.fromfile(directory / "tiling-noise.bgra", np.uint8, count=1024 * 512 * 4).reshape(512, 1024, 4)[:, :, 2]
+            if not np.array_equal(red[:256], red[256:512]):
+                return False
     except (OSError, ValueError, KeyError, TypeError):
         return False
     rgb, alpha = cloud_noise_texture()
