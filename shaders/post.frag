@@ -149,7 +149,12 @@ void main() {
     // 0.50/1.85); Sahara 1.39/0.86 and 1.26/0.88 (31051, 167851: 1.40/0.85,
     // 1.26/0.88). Without the red's share of blue the sea read 0.44/1.94.
     float grade = post.tone.y;
-    colour = vec3(colour.r + grade * (0.05 * (colour.g - colour.r) + 0.05 * (colour.b - colour.r)), mix(colour.g, colour.b, 0.15 * grade), mix(colour.b, colour.g, 0.2 * grade));
+    // Night frames (contrast 1.35, exposure-driven) keep the lamps' own
+    // colours: with the daylight channel sharing, sodium light read
+    // blue/green 0.61 against 0.29-0.36 in cosma.'s ISS night stills.
+    float night_grade = clamp((post.tone.x - 1.22) / 0.13, 0.0, 1.0);
+    float share = grade * (1.0 - night_grade);
+    colour = vec3(colour.r + share * (0.05 * (colour.g - colour.r) + 0.05 * (colour.b - colour.r)), mix(colour.g, colour.b, 0.15 * share), mix(colour.b, colour.g, 0.2 * share));
 
     // Photographic grade: contrast in log space around mid-grey, no extra
     // saturation (the "vivid" 1.3 of processed Earth Observation frames, then
@@ -162,7 +167,6 @@ void main() {
     // At night the contrast lifted city cores the compression above had
     // held at ~1.2 to ~2.3, where the film curve clips: compress them again
     // (hue kept). Daylight contrast (1.22) leaves this at 0.
-    float night_grade = clamp((post.tone.x - 1.22) / 0.13, 0.0, 1.0);
     if (night_grade > 0.0 && scene_luma > 0.5) {
         float over = scene_luma - 0.5;
         float held = 0.5 + over / (1.0 + over / 0.7);

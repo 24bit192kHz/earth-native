@@ -26,18 +26,25 @@ from PIL import Image, ImageDraw
 WIDTH, HEIGHT = 512, 256          # 0.70 degree cells; lamp mixes vary by country
 SCALE = 4                         # rasterise at 4x, then average
 
-# Measured from the footage (lit-pixel R/G and B/G in linear light, fitted
-# with the renderer's sodium and LED colours at mid brightness):
+# Measured from the footage (lit-pixel R/G and B/G in linear light), fitted
+# on the renderer's mixing line of its bright sodium (1, 0.58, 0.07) and LED
+# (1, 0.97, 0.90) colours; at night post.frag keeps lamp colours as they are,
+# so a frame's lit R/G follows the mix (Gulf 0.9 renders 1.59, China 1.10):
 MEASURED = {
-    # Persian Gulf, "Orbit" 25:40 and 27:10: R/G 1.63-1.86, B/G 0.31-0.36
+    # Persian Gulf, "Orbit" 25:40 and 27:10: R/G 1.63-1.86, B/G 0.29-0.36
+    # (renders 1.59 / 0.34 at 0.9)
     "SAU": 0.90, "KWT": 0.90, "QAT": 0.90, "BHR": 0.90, "ARE": 0.90,
-    # Nile valley and delta, "The Blue Pearl III" 21:10: R/G 1.09, B/G 0.87
-    # (greenish-white mercury and fluorescent with sodium towns)
-    "EGY": 0.25,
-    # East Asia, "The Blue Pearl III" 23:25 and 24:55: R/G 0.95-1.21, B/G 0.94-0.95
-    "CHN": 0.15, "KOR": 0.10, "TWN": 0.20,
-    # Italy, "The Blue Pearl III" 42:10: yellow-orange cores (R/G 1.04, B/G 0.64)
-    "ITA": 0.75,
+    # Nile valley and delta, "The Blue Pearl III" 19:40-21:10: R/G 1.09-1.21,
+    # B/G 0.83-0.87, saturation 0.11-0.15 (greenish-white mercury and
+    # fluorescent with sodium towns); 0.25 rendered Egypt 1.17 / 0.72 / 0.23
+    "EGY": 0.10,
+    # East Asia, "The Blue Pearl III" 23:25 and 24:55: R/G 0.95-1.21, B/G
+    # 0.94-0.95: nearly all LED by then (0.15 rendered B/G 0.81)
+    "CHN": 0.05, "KOR": 0.0, "TWN": 0.10,
+    # Italy and the Alps, "The Blue Pearl III" 40:40-46:40: R/G 1.01-1.16,
+    # B/G 0.64-1.02, yellow cores (rendered Italy R/G 1.53 at 0.75, 1.26 at
+    # 0.3; the footage's yellow, R near G, is off this mixing line)
+    "ITA": 0.20,
 }
 # Estimated by country for the same era:
 ESTIMATED = {

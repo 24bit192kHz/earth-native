@@ -219,15 +219,21 @@ lunar shadow falls over Mexico and Texas as in the DSCOVR/EPIC image of that day
   than sRGB at the faint end (exponent 1.6). Lamp colour follows a per-country
   sodium share for the era of the ISS night photographs the look follows
   (2016-2020; assets/lamp-mix.bgra from tools/lamp-map-bake on Natural
-  Earth borders): measured from cosma. footage for the Gulf (0.9, lit
-  red/green 1.6-1.9), Egypt (0.25), East Asia (0.1-0.2) and Italy (0.75),
-  estimated by country and subregion elsewhere, so the Gulf and India read
-  orange, China white and Egypt a white-green mix (one global 15 % share
-  drew every city cream). Light diffused by air or cloud (the halo over a
-  city, low cloud lit from below) keeps the local lamps' mixed colour.
-  Rendered lights stay less saturated than the footage's (Gulf blue/green
-  0.61 against 0.31-0.36): the film curve compresses each channel, which
-  pulls a bright red channel toward white. City light
+  Earth borders): fitted to cosma. footage for the Gulf (0.9), Egypt
+  (0.10), East Asia (0-0.1) and Italy (0.2), estimated by country and
+  subregion elsewhere, so the Gulf and India read orange, China white and
+  Egypt a white-green mix (one global 15 % share drew every city cream).
+  High-pressure sodium gives a camera little blue (bright cores 1 : 0.58 :
+  0.07), and at night the grade keeps the lamps' colours (below), so lit
+  Saudi Arabia renders red/green 1.59, blue/green 0.33, saturation 0.51
+  against the footage's 1.63-1.86, 0.29-0.36, 0.49-0.54 (with the daylight
+  channel sharing 1.64, 0.59, 0.38), Italy 1.21 / 0.82 / 0.16 against
+  1.01-1.16 / 0.64-1.02 / 0.17-0.22, Egypt 1.09 / 0.79 / 0.16 against
+  1.09-1.21 / 0.83-0.87 / 0.11-0.15. Each pixel gets one mixed colour, so
+  East Asia's mean is right (red/green 1.03) but its lights are less varied
+  than the footage's orange and blue districts (saturation 0.08 against
+  0.24). Light diffused by air or cloud (the halo over a city, low cloud
+  lit from below) keeps the local lamps' mixed colour. City light
   under a cloud comes through it at the light map's own ~1 km (about the
   cloud's thickness), dimmed by what the cloud reflects back down
   (1 − 0.8 × albedo); blurred over 48 and 176 km, as before 2026-11-06, it
@@ -479,7 +485,9 @@ a full-frame camera behind an ISS window (`shaders/post.frag`):
   blue and blue 20 % of green, fitted on rendered frames to raw ISS075
   JPEGs: eastern Pacific sea red/green 0.50, blue/green 1.84 (198901:
   0.50/1.85), Sahara 1.39/0.86 and 1.26/0.88 (31051, 167851: 1.40/0.85
-  and 1.26/0.88).
+  and 1.26/0.88). The sharing fades out with the night contrast (exposure
+  EV 4 to 12): it set a floor under the blue of sodium light (blue gets a
+  fifth of green), and ISS night footage keeps the lamps saturated.
 - **Development:** log-space contrast around mid-grey (1.22 by day, 1.35
   at night: at 1.55 the faint lights, the Milky Way and the 630 nm band fell
   into the toe), no extra saturation (the ×1.3 "vivid" style of processed

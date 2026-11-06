@@ -1017,7 +1017,7 @@ float sodium_share(vec2 map_uv) {
 // colour alike, so a lit deck keeps the local lamps' mixed colour (the mid-
 // brightness LED and sodium colours below).
 vec3 diffuse_lamp(float sodium) {
-    return mix(vec3(0.90, 0.935, 0.95), vec3(1.0, 0.53, 0.16), sodium);
+    return mix(vec3(0.90, 0.935, 0.95), vec3(1.0, 0.53, 0.06), sodium);
 }
 
 // Aurora shell: emission lives between 90 and 400 km.
@@ -1756,8 +1756,10 @@ void main() {
             float bright = night_log_radiance() ? smoothstep(0.8, 6.0, lights) : smoothstep(0.02, 0.25, lights);
             // (Sodium cores stay orange-yellow: brighter, not whiter; a camera
             // turns them yellow-white only by clipping, which the night
-            // highlight compression in post.frag now avoids.)
-            vec3 sodium_lamp = mix(vec3(1.0, 0.42, 0.08), vec3(1.0, 0.58, 0.18), bright);
+            // highlight compression in post.frag now avoids. High-pressure
+            // sodium gives a camera little blue: at 0.18 of red the Gulf's
+            // lights read blue/green 0.54 against the footage's 0.29-0.36.)
+            vec3 sodium_lamp = mix(vec3(1.0, 0.42, 0.03), vec3(1.0, 0.58, 0.07), bright);
             vec3 led_lamp = mix(vec3(0.80, 0.90, 1.0), vec3(1.0, 0.97, 0.90), bright);
             float sodium = sodium_share(map_uv);
             vec3 city = mix(led_lamp, sodium_lamp, sodium) * lights;
