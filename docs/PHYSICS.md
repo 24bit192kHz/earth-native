@@ -207,7 +207,11 @@ lunar shadow falls over Mexico and Texas as in the DSCOVR/EPIC image of that day
   1.5-4 % of the Earth pass, so it is done once a job in the pipeline.
   Without the feed, the NASA composite is shown as it is.
 - **Night:** VIIRS-like 2025 annual radiance (Chen et al., version 2) at
-  ~0.5 km (stored 65536×32768 as log2 radiance), where Black Marble 2016 (an
+  ~0.5 km (stored 65536×32768 as log2 radiance), its light moved onto the
+  buildings of the JRC settlement layer (GHSL 2020, 90 m) within ~0.8 km:
+  the product's blur merges a farmed valley's villages into one lit strip,
+  where ISS night photographs show villages between dark fields (cities,
+  built up everywhere, are unchanged). Black Marble 2016 (an
   8-bit display product, still the fallback) saturates at ~20-30 nW cm⁻²
   sr⁻¹ and drew every city's urban area as one plateau. One unit of
   `CITY_RADIANCE` is 25 nW, Black Marble's saturation level, so suburbs,

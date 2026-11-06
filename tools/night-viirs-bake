@@ -21,6 +21,11 @@ log-radiance encoding (earth_textured.frag nasa_lights).
 
 Usage: night-viirs-bake --viirs nppviirs_like_V2_2025.tif
                         --static-vt OLD/earth-static.earthvt --out DIR [--work DIR]
+       [--settlements built-131072.f16]  light moved onto GHSL buildings
+       [--radiance WORK/night-mip0.f32]  reuse a baked radiance grid
+       night-viirs-bake --self-test
+A 65536-wide --static-vt has its cloud and relief layers copied as they
+are; a 32768-wide one has them upsampled 2x.
 Needs numpy only. Peak disk ~20 GB in --work, a few GB of RAM, ~1 h.
 """
 import argparse, json, mmap, os, struct, sys, time, zlib
@@ -235,6 +240,88 @@ def bake_night_radiance(viirs, work):
     mark(path, key)
     return np.memmap(path, np.float32, "r", shape=(HEIGHT, WIDTH))
 
+SETTLE_SIGMA = 1.5      # texels (~0.8 km at 30 deg): the neighbourhood whose light follows its buildings
+SETTLE_FLOOR = 0.15     # share of the light kept where it was (roads, yards, sky glow)
+SETTLE_BRIGHT = (40.0, 160.0)  # nW: a texel's light above this stays where observed
+SETTLE_EPS = 0.005      # built-up share every texel counts with (unmapped buildings; 0.02 left the Nile fields at 0.6-0.8 of their light)
+
+def gaussian_kernel(sigma):
+    r = int(np.ceil(3 * sigma)); k = np.exp(-0.5 * (np.arange(-r, r + 1) / sigma) ** 2)
+    return (k / k.sum()).astype(np.float32), r
+
+def blur_band(x, sigma):
+    """Separable Gaussian, X wrapping, on a band whose rows already carry the halo."""
+    k, r = gaussian_kernel(sigma)
+    xp = np.pad(x, ((0, 0), (r, r)), mode="wrap")
+    out = np.zeros_like(x)
+    for i, w in enumerate(k):
+        out += w * xp[:, i:i + x.shape[1]]
+    yp = np.concatenate([out[:1].repeat(r, 0), out, out[-1:].repeat(r, 0)], 0)
+    res = np.zeros_like(out)
+    for i, w in enumerate(k):
+        res += w * yp[i:i + out.shape[0]]
+    return res
+
+def settle_band(v, B):
+    """Radiance `v` of a band (rows carrying the blur halo) put on its
+    built-up share `B` (same shape, + SETTLE_EPS). Each texel is scaled by
+    its weight m = f G*B + (1 - f) B over its neighbourhood's (G: Gaussian,
+    SETTLE_SIGMA), then the result is renormalised to the observed light over
+    a 3x wider neighbourhood; light above SETTLE_BRIGHT stays where it is.
+    Uniform weights leave the light exactly as it
+    is: a city built up everywhere keeps its streets and cores, and light with
+    no buildings near (flares, mines, ships) stays where observed. Where the
+    weights vary, a valley's light gathers on its villages and its sum over
+    ~2.5 km stays the observed one."""
+    # Bright texels keep their light where observed: their 0.5 km structure is
+    # real, and refinery, flare and port light is not where the buildings are
+    # (in the Rumaila oil field a 10 %-built texel among flares collected
+    # their light, 309 -> 2279 nW). Only the dim part moves.
+    keep = np.clip((v - SETTLE_BRIGHT[0]) / (SETTLE_BRIGHT[1] - SETTLE_BRIGHT[0]), 0.0, 1.0)
+    keep = keep * keep * (3.0 - 2.0 * keep)
+    moving = v * (1.0 - keep)
+    local = blur_band(B, SETTLE_SIGMA)
+    m = SETTLE_FLOOR * local + (1.0 - SETTLE_FLOOR) * B
+    gathered = moving * m / np.maximum(blur_band(m, SETTLE_SIGMA), 1e-9)
+    wide = 3.0 * SETTLE_SIGMA
+    return v * keep + gathered * blur_band(moving, wide) / np.maximum(blur_band(gathered, wide), 1e-9)
+
+def settle_radiance(mip0, built_path, work, radiance_key):
+    """VIIRS-like radiance put on the buildings it comes from. The product is
+    smooth at 0.5 km (instrument blur and blooming): a farmed valley's
+    villages merge into one lit strip, above 2 nW for 23-37 km across the
+    Nile where ISS night photographs show separate villages between dark
+    fields. The built-up share of GHSL 2020 (tools/settlement-grid-bake)
+    says where the buildings are; settle_band moves each texel's light onto
+    them within ~0.8 km. Cities, built up everywhere, are unchanged."""
+    path = work / "night-mip0-settled.f32"
+    # Keyed on both inputs and on settle_band itself, so a different radiance
+    # or formula never reuses an old result.
+    import hashlib, inspect
+    formula = hashlib.sha256(inspect.getsource(settle_band).encode() + inspect.getsource(blur_band).encode()).hexdigest()[:16]
+    key = (source_key(built_path) + " | " + radiance_key
+           + f" | {formula} {SETTLE_SIGMA} {SETTLE_FLOOR} {SETTLE_EPS} {SETTLE_BRIGHT} {WIDTH}x{HEIGHT}")
+    if cached(path, WIDTH * HEIGHT * 4, key):
+        log("settled radiance: reusing"); return np.memmap(path, np.float32, "r", shape=(HEIGHT, WIDTH))
+    bw, bh = 2 * WIDTH, 2 * HEIGHT
+    built = np.memmap(built_path, np.float16, "r", shape=(bh, bw))
+    out = np.memmap(path.with_suffix(".partial"), np.float32, "w+", shape=(HEIGHT, WIDTH))
+    _, r = gaussian_kernel(3.0 * SETTLE_SIGMA)
+    halo = 2 * r                                                # nested blurs, the widest twice
+    band = 512
+    for r0 in range(0, HEIGHT, band):
+        a, b = max(r0 - halo, 0), min(r0 + band + halo, HEIGHT)
+        v = np.asarray(mip0[a:b], np.float32)
+        hb = np.asarray(built[2 * a:2 * b], np.float32)
+        B = hb.reshape(b - a, 2, WIDTH, 2).mean((1, 3)) + SETTLE_EPS
+        out[r0:r0 + band] = settle_band(v, B)[r0 - a:r0 - a + min(band, HEIGHT - r0)]
+        if (r0 // band) % 8 == 0:
+            log(f"settled radiance rows {r0}/{HEIGHT}")
+    out.flush(); del out
+    os.replace(path.with_suffix(".partial"), path)
+    mark(path, key)
+    return np.memmap(path, np.float32, "r", shape=(HEIGHT, WIDTH))
+
 def night_mips_blocks(mip0, work):
     """Radiance mips by 2x2 means; each encoded (log) to BC4 blocks. Returns {mip: blocks}."""
     mips = full_mips(); blocks = {}
@@ -344,6 +431,8 @@ def write_vt(out_path, vt, night_blocks, carried):
         for (lid, ch, fmt, tb, m, x, y), off in zip(keys, offsets):
             if ch == CHANNEL_NIGHT:
                 payload = tile_from_blocks(night_blocks[m], x, y)
+            elif carried is None:
+                payload = bytes(vt.payload(old_ids[ch], m, x, y))       # same size: every level as it is
             elif m == 0:
                 payload = tile_from_blocks(carried[ch], x, y)
             else:
@@ -395,24 +484,69 @@ def write_tail(night_blocks, out_dir):
     (out_dir / "night-tail.bc4.json").write_text(json.dumps(meta, indent=2))
     log(f"wrote {out} ({len(data)} bytes, {len(mips)} mips)")
 
+def self_test():
+    """settle_band keeps every texel's light, leaves a city and a building-free
+    light as they are, and moves a smooth valley's light onto its villages."""
+    rng = np.random.default_rng(1)
+    h, w = 64, 128
+    v = np.zeros((h, w), np.float32)
+    v[20:44, 30:98] = 8.0 + rng.random((24, 68)).astype(np.float32)      # a smooth lit valley
+    B = np.full((h, w), SETTLE_EPS, np.float32)
+    B[30, 40:90:6] += 0.4                                                  # villages along it
+    out = settle_band(v, B)
+    assert abs(float(out.sum()) / float(v.sum()) - 1.0) < 0.02, out.sum() / v.sum()
+    assert out[30, 40:90:6].mean() > 2.0 * v[30, 40:90:6].mean(), "villages gain the valley's light"
+    assert out[30, 41:46].mean() < 0.85 * v[30, 41:46].mean(), "fields between them darken"
+    city = settle_band(v, np.full((h, w), 0.6 + SETTLE_EPS, np.float32))
+    assert np.allclose(city, v, rtol=1e-4, atol=1e-4), "a city built up everywhere is unchanged"
+    flare = np.zeros((h, w), np.float32); flare[32, 64] = 300.0
+    kept = settle_band(flare, np.full((h, w), SETTLE_EPS, np.float32))
+    assert abs(float(kept[32, 64]) - 300.0) < 1e-3, "light with no buildings near stays as observed"
+    print("settle_band self-test: ok")
+
 def main():
+    if "--self-test" in sys.argv[1:]:
+        self_test(); return
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--viirs", required=True, type=Path)
+    ap.add_argument("--viirs", type=Path)
     ap.add_argument("--static-vt", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--work", type=Path)
+    ap.add_argument("--settlements", type=Path, help="built-up share on the 2x grid (tools/settlement-grid-bake)")
+    ap.add_argument("--radiance", type=Path, help="reuse a baked mip-0 radiance (night-mip0.f32) instead of reading --viirs")
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     work = a.work or a.out / "work"; work.mkdir(parents=True, exist_ok=True)
     if (a.out / "earth-static.earthvt").resolve() == a.static_vt.resolve():
         raise SystemExit("--out must not hold the source static VT")
-    viirs = Viirs(a.viirs)
-    log(f"VIIRS-like {viirs.width}x{viirs.height}, {viirs.deg:.8f} deg, top {viirs.lat0:.4f} N")
+    if not a.radiance and not a.viirs:
+        ap.error("give --viirs, or --radiance with a baked mip-0 radiance")
+    if a.radiance and a.radiance.stat().st_size != WIDTH * HEIGHT * 4:
+        ap.error(f"--radiance must be {WIDTH}x{HEIGHT} float32 ({WIDTH * HEIGHT * 4} bytes)")
     vt = EarthVt(a.static_vt)
-    mip0 = bake_night_radiance(viirs, work)
+    same_size = vt.layer(CHANNEL_CLOUDS)["width"] == WIDTH
+    if same_size:
+        for ch, fmt in ((CHANNEL_CLOUDS, FORMAT_BC4), (CHANNEL_RELIEF, FORMAT_BC5)):
+            l = vt.layer(ch)
+            if (l["width"], l["height"], l["mips"], l["format"]) != (WIDTH, HEIGHT, full_mips(), fmt):
+                raise SystemExit(f"--static-vt layer {ch} is {l['width']}x{l['height']}, {l['mips']} mips, format {l['format']}: "
+                                 f"a same-size copy needs {WIDTH}x{HEIGHT}, {full_mips()} mips, format {fmt}")
+    if a.radiance:
+        mip0 = np.memmap(a.radiance, np.float32, "r", shape=(HEIGHT, WIDTH))
+        radiance_key = source_key(a.radiance)
+    else:
+        viirs = Viirs(a.viirs)
+        log(f"VIIRS-like {viirs.width}x{viirs.height}, {viirs.deg:.8f} deg, top {viirs.lat0:.4f} N")
+        mip0 = bake_night_radiance(viirs, work)
+        radiance_key = source_key(a.viirs)
+    if a.settlements:
+        mip0 = settle_radiance(mip0, a.settlements, work, radiance_key)
     night = night_mips_blocks(mip0, work)
-    carried = {CHANNEL_CLOUDS: upsampled_blocks(vt, CHANNEL_CLOUDS, FORMAT_BC4, work, a.static_vt),
-               CHANNEL_RELIEF: upsampled_blocks(vt, CHANNEL_RELIEF, FORMAT_BC5, work, a.static_vt)}
+    if same_size:
+        carried = None                                    # a 65536 static VT: clouds and relief copied as they are
+    else:
+        carried = {CHANNEL_CLOUDS: upsampled_blocks(vt, CHANNEL_CLOUDS, FORMAT_BC4, work, a.static_vt),
+                   CHANNEL_RELIEF: upsampled_blocks(vt, CHANNEL_RELIEF, FORMAT_BC5, work, a.static_vt)}
     write_vt(a.out / "earth-static.earthvt", vt, night, carried)
     write_tail(night, a.out)
 

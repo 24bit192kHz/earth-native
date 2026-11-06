@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Built-up fraction on the night layer's 2x grid, from GHSL 2020.
+
+The night lights' source (VIIRS-like, 0.5 km) merges the villages of a
+farmed valley into one lit strip: along the Nile every texel within ~15 km
+of the river is above 2 nW, where ISS night photographs show separate
+villages between dark fields. The JRC Global Human Settlement Layer
+(GHS-BUILT-S R2023A, epoch 2020, 3 arc-second WGS84 tiles, public, built-up
+surface in m^2 per cell) says where the buildings are. This tool sums it
+onto the 131072x65536 grid of the 2x night layer (0.27 km) as the built-up
+share of each cell; tools/night-viirs-bake --settlements then puts each
+neighbourhood's light on its buildings.
+
+Usage: settlement-grid-bake --tiles DIR_OF_ZIPS --out built-131072.f16 [--wait]
+         (resumable: tiles already added are listed in OUT.done; a run
+         stopped while adding a tile refuses to resume, see OUT.begun)
+Output: float16 (65536, 131072) memmap, share 0..1 of each cell built up.
+Needs numpy and Pillow; ~17 GB of disk, ~1 GB of RAM, ~1 h for 348 tiles.
+"""
+import argparse, io, math, os, sys, time, zipfile
+from pathlib import Path
+import numpy as np
+from PIL import Image
+
+Image.MAX_IMAGE_PIXELS = None
+WIDTH, HEIGHT = 131072, 65536
+DEG = 360.0 / WIDTH
+EARTH_RADIUS_M = 6371008.8
+
+
+def sum_resample_axis(data, edges, axis):
+    """Sums of piecewise-constant `data` between fractional pixel `edges`
+    (clipped to the data, so partial overlaps give partial sums)."""
+    data = np.moveaxis(data, axis, -1).astype(np.float64)
+    c = np.concatenate([np.zeros(data.shape[:-1] + (1,)), np.cumsum(data, -1)], -1)
+    n = data.shape[-1]
+    edges = np.clip(edges, 0.0, n)
+    i = np.minimum(np.floor(edges).astype(np.int64), n - 1)
+    f = edges - i
+    at = c[..., i] + (c[..., i + 1] - c[..., i]) * f
+    return np.moveaxis((at[..., 1:] - at[..., :-1]).astype(np.float64), -1, axis)
+
+
+def read_tile(path):
+    """(built-up m^2 uint16 array, lon of left edge, lat of top edge, pixel degrees)."""
+    with zipfile.ZipFile(path) as z:
+        name = next(n for n in z.namelist() if n.endswith(".tif"))
+        im = Image.open(io.BytesIO(z.read(name)))
+        tie = im.tag_v2.get(33922); scale = im.tag_v2.get(33550)
+        a = np.asarray(im)
+    assert a.dtype == np.uint16 and abs(scale[0] - scale[1]) < 1e-12, (a.dtype, scale)
+    return a, float(tie[3]), float(tie[4]), float(scale[0])
+
+
+def add_tile(out, path):
+    a, lon0, lat0, px = read_tile(path)
+    h, w = a.shape
+    if not a.any():
+        return 0.0
+    # Output columns and rows the tile touches (columns may wrap at 180 E/W).
+    c0 = math.floor((lon0 + 180.0) / DEG); c1 = math.ceil((lon0 + w * px + 180.0) / DEG)
+    r0 = max(math.floor((90.0 - lat0) / DEG), 0); r1 = min(math.ceil((90.0 - (lat0 - h * px)) / DEG), HEIGHT)
+    xe = ((np.arange(c0, c1 + 1) * DEG - 180.0) - lon0) / px
+    ye = (lat0 - (90.0 - np.arange(r0, r1 + 1) * DEG)) / px
+    # Sum along x in row bands (keeps memory near 1 GB), then along y.
+    cols = np.empty((h, c1 - c0), np.float64)
+    for s in range(0, h, 2000):
+        cols[s:s + 2000] = sum_resample_axis(a[s:s + 2000], xe, 1)
+    cells = sum_resample_axis(cols, ye, 0)                       # m^2 of buildings per output cell
+    lat_mid = 90.0 - (np.arange(r0, r1) + 0.5) * DEG
+    cell_m2 = (math.radians(DEG) * EARTH_RADIUS_M) ** 2 * np.cos(np.radians(lat_mid))
+    share = (cells / cell_m2[:, None]).astype(np.float32)
+    cc = (np.arange(c0, c1)) % WIDTH
+    # contiguous runs of output columns (one, or two at the antimeridian)
+    breaks = np.nonzero(np.diff(cc) != 1)[0] + 1
+    for seg in np.split(np.arange(c1 - c0), breaks):
+        lo, hi = cc[seg[0]], cc[seg[-1]] + 1
+        cur = np.asarray(out[r0:r1, lo:hi], np.float32)
+        out[r0:r1, lo:hi] = np.minimum(cur + share[:, seg], 1.0).astype(np.float16)
+    return float(share.max())
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--tiles", required=True, type=Path)
+    ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--wait", action="store_true", help="keep polling for tiles still downloading (*.zip.done markers)")
+    a = ap.parse_args()
+    if not a.out.exists():
+        np.memmap(a.out, np.float16, "w+", shape=(HEIGHT, WIDTH)).flush()
+    out = np.memmap(a.out, np.float16, "r+", shape=(HEIGHT, WIDTH))
+    done_path = a.out.with_name(a.out.name + ".done")
+    begun_path = a.out.with_name(a.out.name + ".begun")
+    done = set(done_path.read_text().split()) if done_path.exists() else set()
+    begun = set(begun_path.read_text().split()) if begun_path.exists() else set()
+    if begun - done or (done and not a.out.exists()):
+        # A tile was being added when the run stopped: its share may be in the
+        # grid without its name in OUT.done, and adding it again would count
+        # it twice. Start over instead.
+        raise SystemExit(f"{a.out}: interrupted while adding {sorted(begun - done)}; delete it, "
+                         f"{done_path.name} and {begun_path.name}, and run again")
+    expected = set((a.tiles.parent / "tiles.txt").read_text().split()) if (a.tiles.parent / "tiles.txt").exists() else None
+    while True:
+        ready = sorted(p.name[:-len(".done")] for p in a.tiles.glob("*.zip.done"))
+        todo = [n for n in ready if n not in done]
+        for n in todo:
+            t = time.time()
+            with open(begun_path, "a") as f:
+                f.write(n + "\n"); f.flush(); os.fsync(f.fileno())
+            peak = add_tile(out, a.tiles / n)
+            out.flush()
+            done.add(n)
+            with open(done_path, "a") as f:
+                f.write(n + "\n"); f.flush(); os.fsync(f.fileno())
+            print(f"{len(done)}/{len(expected) if expected else '?'} {n}: peak share {peak:.2f}, {time.time() - t:.1f} s", flush=True)
+        if not a.wait or (expected is not None and expected <= done):
+            break
+        if not todo:
+            time.sleep(30)
+    out.flush()
+    print("built-up grid complete" if expected is None or expected <= done else f"{len(done)} tiles added", flush=True)
+
+
+if __name__ == "__main__":
+    main()

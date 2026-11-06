@@ -92,6 +92,36 @@ sidecar says `color_space: linear`, which selects the decode). ~7 minutes,
 ~20 GB of scratch. The renderer streams four levels instead of three at
 this size (every level finer than the 4096-wide tails).
 
+**Lights on buildings.** The VIIRS-like product is smooth at 0.5 km
+(instrument blur and blooming): a farmed valley's villages merge into one lit
+strip (along the Nile every texel within ~15 km of the river is above 2 nW)
+where ISS night photographs show separate villages between dark fields. The
+JRC Global Human Settlement Layer says where the buildings are
+(GHS-BUILT-S R2023A, epoch 2020, 3″ WGS84, built-up m² per cell; 348 tiles,
+~3 GB, © European Union 2023, CC BY 4.0). `tools/settlement-grid-bake` sums
+it onto a 131072×65536 grid as each cell's built-up share (17 GB float16,
+~20 minutes); `night-viirs-bake --settlements` then scales each texel's light
+by its built-up share over its neighbourhood's (~0.8 km; 15 % of the weight
+uniform for roads and yards, 0.5 % counted everywhere for unmapped
+buildings) and renormalises to the observed light over ~2.5 km. Only light
+below 40-160 nW moves: brighter texels stay as observed, since refinery,
+flare and port light is not where the buildings are (in the Rumaila oil
+field near Basra one 10 %-built texel among flares had collected their
+light, 309 → 2279 nW). Uniform weights change nothing: a city built up
+everywhere keeps its streets and cores, and light with no buildings near
+(flares, mines, ships) stays as observed. Along the Nile the fields between
+villages lose most of their light (texels above 2 nW 21745 → 15393 in
+24.5-27.5° N); totals stay within 1 % (Nile 0.990, Basra 0.998, Chicago
+1.000). `night-viirs-bake --self-test` checks these properties.
+Given a 65536-wide static VT it copies the cloud and relief layers as they
+are:
+
+```sh
+tools/settlement-grid-bake --tiles <dir of GHS_BUILT_S_..._R*_C*.zip> --out built-131072.f16
+tools/night-viirs-bake --radiance <work>/night-mip0.f32 --settlements built-131072.f16 \
+    --static-vt <texture set>/earth-static.earthvt --out <new set> --work <scratch>
+```
+
 Sources: the Blue Marble NG "world" tiles
 (`world.2004MM.3x21600x21600.{A1..D2}.png`, NASA Visible Earth, one record
 per month), the Black Marble 2016 gray tiles
