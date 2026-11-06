@@ -8,7 +8,7 @@ NASA does not endorse this project.
 | Data | Source | License / terms |
 | --- | --- | --- |
 | Earth surface | NASA Earth Observatory, Blue Marble Next Generation (2004 monthly composites, 500 m; 8K pack: Sept., topography + bathymetry), Reto Stöckli | NASA imagery, public domain; credit NASA Earth Observatory |
-| Earth surface (single-season VT) | EOxCloudless https://cloudless.eox.at by EOX IT Services GmbH (Contains modified Copernicus Sentinel data 2016) | CC BY 4.0 |
+| Earth surface (single-season VT, 0.3 km detail from the zoom-8 tiles) | EOxCloudless https://cloudless.eox.at by EOX IT Services GmbH (Contains modified Copernicus Sentinel data 2016) | CC BY 4.0 |
 | Night lights | NASA Earth Observatory / Suomi NPP VIIRS, Black Marble 2016 (grayscale) | Public domain; credit NASA Earth Observatory |
 | Clouds | NASA Blue Marble cloud composite (Visible Earth) | Public domain; credit NASA |
 | Relief | GEBCO Compilation Group (2026) GEBCO 2026 Grid; 8K pack: NASA Visible Earth, GEBCO 2008 | Public domain, free use with attribution to GEBCO |
@@ -19,6 +19,7 @@ NASA does not endorse this project.
 | Weather | NOAA NCEP GFS 0.25° analysis (AWS Open Data) | Public domain (NOAA) |
 | Live clouds | NOAA NESDIS Global Mosaic of Geostationary Satellite Imagery (GMGSI, AWS Open Data) | Public domain (NOAA) |
 | Aerosol | NOAA NCEP GEFS-Aerosols analysis (AWS Open Data) | Public domain (NOAA) |
+| Snow and lake ice | U.S. National Ice Center, IMS Daily Northern Hemisphere Snow and Ice Analysis at 1 km, Version 1.3 (NSIDC G02156, https://doi.org/10.7265/N52R3PMC) | Public domain (U.S. Government); cite USNIC and NSIDC |
 | Sea ice | EUMETSAT OSI SAF sea-ice concentration (OSI-401), via MET Norway | Free and open; credit EUMETSAT Ocean and Sea Ice SAF |
 | Ozone cross sections | Serdyuchenko, Gorshelev, Weber et al. (2014), IUP Bremen | Published data; cited, coefficients derived offline |
 | Aurora | NOAA SWPC OVATION Prime forecast | Public domain (NOAA) |
