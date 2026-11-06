@@ -21,6 +21,8 @@ layout(set = 0, binding = 1) uniform sampler2D day_color_east;
 layout(set = 0, binding = 2) uniform sampler2D day_color_west;
 layout(set = 0, binding = 3) uniform sampler2D night_emission;
 layout(set = 0, binding = 4) uniform sampler2D clouds_a;
+// Observed sub-8 km cloud structure (pipeline/cloud_detail.py) when bit 128
+// of material_state.x is set; otherwise an unused authored layer.
 layout(set = 0, binding = 5) uniform sampler2D clouds_ba;
 // What the observed clouds are (pipeline cloud_properties), with them.
 layout(set = 0, binding = 6) uniform sampler2D cloud_props_map;
@@ -287,6 +289,10 @@ bool live_sea_ice() {
 // Observed cloud properties at binding 6 (top height, thickness, ice).
 bool live_cloud_props() {
     return (uint(frame.material_state.x) & 64u) != 0u;
+}
+
+bool live_cloud_detail() {
+    return (uint(frame.material_state.x) & 128u) != 0u;
 }
 
 bool night_log_radiance() {
@@ -822,6 +828,21 @@ vec3 live_cloud(vec2 map_uv, vec3 n, float slant, vec3 props) {
     // noise fades out and the cut below becomes the observed fraction.
     float texture_weight = 1.0 - smoothstep(3.0, 9.0, min(km_x, km_y));
     field = vec3(0.5 + (field.xz - 0.5) * texture_weight, field.y * texture_weight).xzy;
+    // Where the 1 km geostationary imagery saw the same hour, its structure
+    // (standardised over ~7 km: mean 0.5, sd 0.15 like the noise) is where
+    // inside the observed cover the cloud is, down to its 2.4 km texels:
+    // the real cells, streets and edges instead of the noise's. The noise's
+    // fine octave still frays them below that. Its spread falls with the mip
+    // (~1/sqrt(2) a level for this correlated field), so from afar the cut
+    // softens to the observed fraction as for the noise. 0 = no imagery.
+    if (live_cloud_detail()) {
+        float detail = textureGrad(clouds_ba, map_uv, dx, dy).r;
+        if (detail > 0.5 / 255.0) {
+            float detail_lod = max(log2(footprint / 2.44), 0.0);
+            float fine = (field.x - field.z) * 0.6;
+            field = vec3(detail + fine, 0.15 * exp2(-0.5 * detail_lod), detail);
+        }
+    }
     // Cut at the (1 - cover) quantile of the whole field (sd 0.15). What the
     // pixel's mip has averaged away (sd `lost`) is the detail inside the
     // pixel, so the share of the pixel that is cloud is the normal CDF of

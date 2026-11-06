@@ -7,8 +7,13 @@ from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
+import os
 import bcn
+import cloud_detail
 import data_pipeline as pipeline
+
+# The weather job's imagery step reaches GIBS/EUMETView; tests stay offline.
+os.environ["EARTH_NATIVE_NO_CLOUD_DETAIL"] = "1"
 
 
 class DataPipelineTests(unittest.TestCase):
@@ -435,3 +440,55 @@ class DataPipelineTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CloudDetailTests(unittest.TestCase):
+    def test_structure_keeps_the_cover_quantile_and_marks_no_data(self):
+        rng = np.random.default_rng(3)
+        h, w = 64, 128
+        with patch.object(cloud_detail, "HEIGHT", h), patch.object(cloud_detail, "WIDTH", w):
+            # A skewed cumulus field (few bright texels over a dark sea) and a
+            # gap with no imagery.
+            value = np.clip(20 + 200 * (rng.random((h, w)) > 0.9) + rng.normal(0, 4, (h, w)), 0, 255).astype(np.uint8)
+            band = np.ones((h, w), np.uint8)
+            band[:, :16] = 0
+            coded = cloud_detail.standardise(value, band)
+        self.assertTrue((coded[:, :16] == 0).all())
+        valid = coded[:, 16:].astype(np.float32) / 255
+        self.assertTrue((valid > 0).all())
+        # Gaussianised: a cut at the normal quantile for 10 % cover keeps ~10 %.
+        threshold = 0.5 + 0.15 * 1.2816
+        self.assertAlmostEqual(float((valid > threshold).mean()), 0.10, delta=0.04)
+        # ... and the cloudy texels are the bright ones of the imagery.
+        bright = value[:, 16:] > 120
+        self.assertGreater(float((valid > threshold)[bright].mean()), 0.8)
+
+    def test_mips_average_only_imaged_texels(self):
+        level = np.zeros((8, 16), np.uint8)
+        level[:, :8] = 200
+        level[0, 8] = 100       # one imaged texel in an otherwise empty block
+        mips = cloud_detail.mips(level)
+        self.assertEqual(mips[1].shape, (4, 8))
+        self.assertEqual(int(mips[1][0, 0]), 200)
+        self.assertEqual(int(mips[1][0, 4]), 0)      # under two imaged texels: no data
+
+    def test_payload_round_trips_through_bc4(self):
+        rng = np.random.default_rng(5)
+        level = rng.integers(1, 256, (32, 64)).astype(np.uint8)
+        with patch.object(cloud_detail, "HEIGHT", 32), patch.object(cloud_detail, "WIDTH", 64):
+            payload, meta = cloud_detail.write(None, level, pipeline.datetime(2026, 11, 6, 1, tzinfo=pipeline.timezone.utc))
+        self.assertEqual(meta["pixel_format"], "bc4")
+        self.assertEqual(meta["payload_bytes"], len(payload))
+        decoded = bcn.decode_bc4(payload[:meta["mips"][1]["byte_offset"]], 64, 32)
+        self.assertLess(float(np.abs(decoded.astype(int) - level.astype(int)).mean()), 12)
+
+    def test_coloured_infrared_tops_read_as_coldest(self):
+        rgb = np.zeros((2, 2, 3), np.uint8)
+        rgb[0, 0] = (120, 120, 120)
+        rgb[0, 1] = (255, 0, 0)
+        buffer = io.BytesIO(); Image.fromarray(rgb).save(buffer, "PNG")
+        with patch.object(cloud_detail, "_get", return_value=("image/png", buffer.getvalue() + b"0" * 1000)):
+            grey = cloud_detail._getmap("x", "layer", pipeline.datetime(2026, 11, 6, tzinfo=pipeline.timezone.utc), 0, 0, 1, 1, 2, 2)
+        self.assertEqual(int(grey[0, 0]), 120)
+        self.assertEqual(int(grey[0, 1]), 255)
+

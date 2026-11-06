@@ -130,6 +130,9 @@ pub struct FrameUniforms {
     /// The night lights are log2 VIIRS-like radiance (tools/night-viirs-bake),
     /// not the sRGB-coded Black Marble product.
     pub night_log_radiance: bool,
+    /// Binding 5 carries the observed sub-8 km cloud structure
+    /// (`<clouds>-detail.bc4`, pipeline/cloud_detail.py).
+    pub live_cloud_detail: bool,
     pub camera_position: [f32; 3],
     pub camera_distance: f32,
     pub forward: [f32; 3],
@@ -172,6 +175,7 @@ impl Default for FrameUniforms {
             live_sea_ice: false,
             live_cloud_props: false,
             night_log_radiance: false,
+            live_cloud_detail: false,
             camera_position: [-5.5, 0.0, 0.0],
             camera_distance: 5.5,
             forward: [1.0, 0.0, 0.0],
@@ -403,13 +407,15 @@ impl ShaderFrame {
             // +4 when observed live clouds are bound (binding 12), +8 when
             // that texture also carries aerosol optical depth, +16 sea ice,
             // +32 clouds off (EARTH_NATIVE_NO_CLOUDS, texture review), +64
-            // cloud properties at binding 6.
+            // cloud properties at binding 6, +128 observed cloud structure at
+            // binding 5.
             material_state: [(u32::from(uniforms.nasa_materials) + u32::from(uniforms.nasa_clouds)
                 + 4 * u32::from(uniforms.live_clouds)
                 + 8 * u32::from(uniforms.live_clouds && uniforms.live_aerosol)
                 + 16 * u32::from(uniforms.live_clouds && uniforms.live_sea_ice)
                 + 32 * u32::from(std::env::var_os("EARTH_NATIVE_NO_CLOUDS").is_some())
-                + 64 * u32::from(uniforms.live_clouds && uniforms.live_cloud_props)) as f32,
+                + 64 * u32::from(uniforms.live_clouds && uniforms.live_cloud_props)
+                + 128 * u32::from(uniforms.live_clouds && uniforms.live_cloud_detail)) as f32,
                 u32::from(uniforms.weather_valid_unix_utc > 0) as f32,
                 u32::from(uniforms.aurora_valid_unix_utc > 0) as f32, moon_disc_hi],
             camera_forward: [
@@ -586,6 +592,7 @@ pub struct Renderer {
     /// The GMGSI cloud texture occupies binding 12.
     live_clouds_bound: bool,
     cloud_props_bound: bool,
+    cloud_detail_bound: bool,
 }
 
 /// Camera auto-exposure, like an ISS photographer's: sunlit scenes, even
@@ -1025,6 +1032,9 @@ struct PinnedDayColorTextures {
     /// Observed cloud properties (binding 6, in the slot of the authored
     /// desert mask, unused by the NASA material).
     cloud_props: Option<PinnedBgraTexture>,
+    /// Observed sub-8 km cloud structure (binding 5, in the slot of the
+    /// authored cloud map's second layer, unused by the NASA material).
+    cloud_detail: Option<PinnedBgraTexture>,
     /// False while a non-Earth body is selected: bindings 1-9/11/12 carry
     /// 1x1 fallbacks; the procedural path never binds this set off-Earth.
     earth_resident: bool,
@@ -1036,6 +1046,13 @@ struct PinnedDayColorTextures {
 fn cloud_props_path(clouds: &std::path::Path) -> Option<std::path::PathBuf> {
     let stem = clouds.file_stem()?.to_str()?;
     Some(clouds.with_file_name(format!("{stem}-props.bgra")))
+}
+
+/// The observed clouds' structure from 1 km geostationary imagery, beside
+/// the cover: `clouds.bgra` -> `clouds-detail.bc4`.
+fn cloud_detail_path(clouds: &std::path::Path) -> Option<std::path::PathBuf> {
+    let stem = clouds.file_stem()?.to_str()?;
+    Some(clouds.with_file_name(format!("{stem}-detail.bc4")))
 }
 
 fn uses_textured_celestial_pass(has_panorama: bool, has_moon: bool) -> bool {
@@ -2173,6 +2190,7 @@ impl Renderer {
             exposure: ExposureController::new(),
             live_clouds_bound: false,
             cloud_props_bound: false,
+            cloud_detail_bound: false,
         })
     }
 
@@ -2410,6 +2428,7 @@ impl Renderer {
         let clouds = state.clouds_texture.clone();
         self.live_clouds_bound = false;
         self.cloud_props_bound = false;
+        self.cloud_detail_bound = false;
         if let Some(path) = clouds {
             let upload = crate::day_color::load_preview_texture("EARTH_NATIVE_WEATHER_MANIFEST", path.into_os_string(),
                     crate::day_color::PreviewColorSpace::Linear)
@@ -2460,6 +2479,32 @@ impl Renderer {
         self.cloud_props_bound = replacement.is_some();
         let previous = std::mem::replace(&mut textures.cloud_props, replacement);
         textures.write_core_binding(&device.device, 6, textures.binding_six());
+        if let Some(previous) = previous {
+            unsafe { previous.destroy(&device.device) };
+        }
+        // Where inside the cover the cloud is, from the imagery; without it
+        // the shader keeps its noise.
+        let detail = state.clouds_texture.as_ref().filter(|_| self.live_clouds_bound).and_then(|path| cloud_detail_path(path))
+            .filter(|path| path.is_file());
+        let upload = detail.map(|path| crate::day_color::load_preview_texture("EARTH_NATIVE_WEATHER_MANIFEST", path.into_os_string(),
+                crate::day_color::PreviewColorSpace::Linear)
+            .map_err(|error| -> Box<dyn std::error::Error> { error.into() })
+            .and_then(|source| {
+                let mapped = source.map_payload()?;
+                PinnedBgraTexture::create_from_preview(&device.device, &textures.resources, LINEAR_PREVIEW_FORMAT,
+                    vk::SamplerAddressMode::REPEAT, &source, mapped.bytes(), "observed cloud structure")
+            }));
+        let replacement = match upload {
+            Some(Ok(texture)) => Some(texture),
+            Some(Err(error)) => {
+                eprintln!("earth-native: observed cloud structure unavailable: {error}");
+                None
+            }
+            None => None,
+        };
+        self.cloud_detail_bound = replacement.is_some();
+        let previous = std::mem::replace(&mut textures.cloud_detail, replacement);
+        textures.write_core_binding(&device.device, 5, textures.binding_five());
         if let Some(previous) = previous {
             unsafe { previous.destroy(&device.device) };
         }
@@ -2554,6 +2599,10 @@ impl Renderer {
                 .and_then(|device| device.day_color_textures.as_ref())
                 .is_some_and(|textures| textures.cloud_props.is_some());
             uniforms.live_cloud_props = uniforms.live_clouds && self.cloud_props_bound && props_resident;
+            let detail_resident = self.device.as_ref()
+                .and_then(|device| device.day_color_textures.as_ref())
+                .is_some_and(|textures| textures.cloud_detail.is_some());
+            uniforms.live_cloud_detail = uniforms.live_clouds && self.cloud_detail_bound && detail_resident;
         }
         self.process_virtual_texture(uniforms)?;
         // Fast path: outputs almost never need recreation, so skip the
@@ -4733,6 +4782,12 @@ impl PinnedDayColorTextures {
         self.cloud_props.as_ref().unwrap_or(&self.desert_cloud_mask)
     }
 
+    /// Binding 5: the observed cloud structure when bound, else the
+    /// authored cloud map's (unused) second layer.
+    fn binding_five(&self) -> &PinnedBgraTexture {
+        self.cloud_detail.as_ref().unwrap_or(&self.cloud_ba)
+    }
+
     /// Rewrite bindings 0..=9 from the current fields.
     fn write_core_bindings(&self, device: &Device) {
         let fields: [&PinnedBgraTexture; 10] = [
@@ -4741,7 +4796,7 @@ impl PinnedDayColorTextures {
             &self.west,
             &self.night,
             &self.cloud_a,
-            &self.cloud_ba,
+            self.binding_five(),
             self.binding_six(),
             &self.height,
             &self.normal_east,
@@ -4804,6 +4859,9 @@ impl PinnedDayColorTextures {
             unsafe { previous.destroy(device) };
         }
         if let Some(previous) = self.cloud_props.take() {
+            unsafe { previous.destroy(device) };
+        }
+        if let Some(previous) = self.cloud_detail.take() {
             unsafe { previous.destroy(device) };
         }
         unsafe { for old in olds { old.destroy(device) } }
@@ -4957,7 +5015,7 @@ impl PinnedDayColorTextures {
         )?;
         let old = std::mem::replace(&mut self.cloud_ba, replacement);
         unsafe { old.destroy(device) };
-        self.write_core_binding(device, 5, &self.cloud_ba);
+        self.write_core_binding(device, 5, self.binding_five());
         let replacement = Self::upload_or_fallback_cloud(
             device,
             &self.resources,
@@ -5077,6 +5135,7 @@ impl PinnedDayColorTextures {
             weather_fields: None,
             cloud_height: None,
             cloud_props: None,
+            cloud_detail: None,
             descriptor_set,
             earth_resident: true,
         };
@@ -5674,6 +5733,7 @@ impl PinnedDayColorTextures {
             weather_fields: None,
             cloud_height: None,
             cloud_props: None,
+            cloud_detail: None,
             descriptor_set,
             earth_resident: true,
         };
@@ -5706,6 +5766,7 @@ impl PinnedDayColorTextures {
         if let Some(texture) = &self.weather_fields { texture.destroy(device); }
         if let Some(texture) = &self.cloud_height { texture.destroy(device); }
         if let Some(texture) = &self.cloud_props { texture.destroy(device); }
+        if let Some(texture) = &self.cloud_detail { texture.destroy(device); }
     }
 }
 

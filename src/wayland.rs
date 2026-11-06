@@ -727,6 +727,7 @@ impl NativeApp {
             live_sea_ice: false,
             live_cloud_props: false,
             night_log_radiance: false,
+            live_cloud_detail: false,
             camera_position: [pose.position.x, pose.position.y, pose.position.z],
             camera_distance,
             forward: [pose.forward.x, pose.forward.y, pose.forward.z],

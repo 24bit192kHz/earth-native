@@ -1441,6 +1441,20 @@ def weather():
                 clouds_asset = preview(generation, "clouds", clouds[:, :, :3], alpha=clouds[:, :, 3])
                 # Read by the renderer beside the clouds (<clouds>-props.bgra).
                 preview(generation, "clouds-props", props[:, :, :3], alpha=props[:, :, 3])
+                # Where inside the ~8 km cover the cloud is, from the 1 km
+                # geostationary imagery of the same hour (<clouds>-detail.bc4,
+                # cloud_detail.py); without it the renderer keeps its noise.
+                if not os.environ.get("EARTH_NATIVE_NO_CLOUD_DETAIL"):
+                    try:
+                        import cloud_detail
+                        detail, detail_meta, share = cloud_detail.build(
+                            datetime.fromtimestamp(clouds_utc, timezone.utc),
+                            log=lambda message: print(message, file=sys.stderr, flush=True))
+                        if share > 0.05:
+                            atomic_bytes(generation / "clouds-detail.bc4", detail)
+                            atomic_json(generation / "clouds-detail.bc4.json", detail_meta)
+                    except Exception as error:  # imagery is an enhancement, never a failure
+                        print(f"observed cloud structure unavailable, noise stays: {error}", file=sys.stderr, flush=True)
                 clouds_meta = {"clouds_texture": str(generation / clouds_asset["file"]), "clouds_sha256": clouds_asset["sha256"],
                                "clouds_unix_utc": clouds_utc, "clouds_source": "NOAA-NESDIS-GMGSI-VIS-LW+GFS",
                                "clouds_width": CLOUD_SIZE[0], "clouds_height": CLOUD_SIZE[1],
@@ -1465,7 +1479,7 @@ def weather():
             snapshots = sorted(path for path in existing_path.parent.iterdir()
                                if path.is_dir() and re.fullmatch(r"\d{8}T\d{2}-\d{10}", path.name))
             owned = {"fields.bgra", "fields.bgra.json", "clouds.bgra", "clouds.bgra.json",
-                     "clouds-props.bgra", "clouds-props.bgra.json"}
+                     "clouds-props.bgra", "clouds-props.bgra.json", "clouds-detail.bc4", "clouds-detail.bc4.json"}
             # One previous generation covers a reload in progress. A cloud
             # observation retained after fetch failures may live in an older
             # generation; protect that one until replaced or six hours old.

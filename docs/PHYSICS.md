@@ -142,7 +142,21 @@ lunar shadow falls over Mexico and Texas as in the DSCOVR/EPIC image of that day
   fractal's rifts with cells as lumps, ice cloud fibres; a fine octave at
   ~280 m frays every edge. Nothing in it is larger than ~25 km, so structure
   at the data's scales is the data's (the static 2002 NASA cloud map is no
-  longer mixed in). The field is cut at the normal quantile of (1 − cover),
+  longer mixed in). Where geostationary imagery of the same hour exists
+  (`clouds-detail.bc4`, pipeline/cloud_detail.py: the 1 km red visible band
+  by day, the 10.4 µm window by night, from Himawari-9, GOES-19, GOES-18 via
+  NASA GIBS and MTG-I1 and Meteosat-9 via EUMETView, each 2.4 km texel from
+  the satellite that sees it most squarely) the field is that imagery's own
+  structure, standardised over ~7 km and mapped onto the same normal
+  distribution, so the cut keeps the observed cover and puts the cloud where
+  the imagery is brightest or coldest: the real cells, streets and edges
+  down to 2.4 km, frayed below that by the fine octave. Against Himawari-9's
+  1 km image of the Coral Sea at the same minute (2026-11-06 01:00 UTC,
+  nadir views from 420 km) the cloud mask's overlap went from 0.19 to 0.26
+  (40° lens) and from 0.06 to 0.29 (12°), the correlation of the blurred
+  masks from 0.57 to 0.64 and 0.22 to 0.65; skewed cumulus brightness is
+  mapped through its own distribution first (as a plain z-score the cut
+  found 1.9 % cloud for a 5 % cover). The field is cut at the normal quantile of (1 − cover),
   with the sd the pixel's mip leaves (measured per channel), so the cloudy
   area keeps the observed fraction near and far. Edges are a pixel or two
   wide, softer on ice cloud; how far the field rises above the cut is the

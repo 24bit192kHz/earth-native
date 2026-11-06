@@ -148,6 +148,13 @@ def freeze_weather(out):
                 shutil.copy2(props, props_copy)
                 shutil.copy2(Path(str(props) + ".json"), Path(str(props_copy) + ".json"))
                 record["props_sha256"] = sha256(props_copy)
+            # and the observed sub-8 km structure beside it (cloud_detail.py).
+            detail = source.with_name(f"{source.stem}-detail.bc4")
+            if detail.is_file() and Path(str(detail) + ".json").is_file():
+                detail_copy = destination.with_name(f"{destination.stem}-detail.bc4")
+                shutil.copy2(detail, detail_copy)
+                shutil.copy2(Path(str(detail) + ".json"), Path(str(detail_copy) + ".json"))
+                record["detail_sha256"] = sha256(detail_copy)
         manifest[key] = str(destination)
         info["files"].append(record)
     # Validity times are original observation times. Freshness uses wall time

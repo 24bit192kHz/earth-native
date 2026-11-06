@@ -158,6 +158,17 @@ Each source is optional: without
 it the renderer falls back to the NASA cloud map, the climatological haze or
 open oceans, and aurora and lightning stay off.
 
+**Observed cloud structure.** Each hour the weather job also writes
+`clouds-detail.bc4` beside the cover (`pipeline/cloud_detail.py`, ~2 min,
+~20-30 MB of JPEG tiles, ~2 GB of RAM at peak): 16384×8192 BC4 with its
+mips (85 MiB of VRAM), the local structure of the 1 km geostationary imagery
+for the GMGSI hour, from the public WMS of NASA GIBS (Himawari-9 band 3 and
+13, GOES-19 and GOES-18 bands 2 and 13) and EUMETSAT EUMETView (MTG-I1 FCI
+vis06/ir105, Meteosat-9 IODC vis006/ir108), visible where the Sun is 12° up
+or more and infrared below. 0 marks texels without imagery (beyond 72° of
+latitude, outside the disks, a satellite that was down), where the renderer
+keeps its noise. `EARTH_NATIVE_NO_CLOUD_DETAIL=1` skips the step.
+
 `data_pipeline.py aurora-preview --kp 7` swaps tonight's OVATION oval for a
 synthetic storm of that Kp (Feldstein-Starkov-style boundaries in magnetic
 latitude and local time), labelled `SYNTHETIC` in the manifest, to review the
