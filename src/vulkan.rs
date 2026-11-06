@@ -676,15 +676,27 @@ impl ExposureController {
         (ev - 1.6 * night * night * (3.0 - 2.0 * night) * (1.0 - city.clamp(0.0, 1.0))).clamp(Self::MIN_EV, Self::MAX_EV)
     }
 
-    /// Log-space contrast of the photographic grade: the processed night
-    /// frames are harder than the day ones. At 1.55 the faint lights of
-    /// villages and roads fell into the toe (9.8 % of northern India's
-    /// ground lit against ~35 % in 2024-26 ISS footage), and the Milky Way
-    /// and the 630 nm airglow band with them.
+    /// Log-space contrast of the photographic grade, 1.22 by day and night.
+    /// An extra 0.13 at night (until 2026-11-06), pivoting at 0.18, pushed
+    /// city lights into the film shoulder and moonlit ground below the
+    /// pivot darker than cosma.'s ISS night stills (moonlit Arabia 0.110
+    /// against 0.15-0.165 sRGB; 0.133 without it). At 1.55 the faint
+    /// lights of villages and roads fell into the toe (9.8 % of northern
+    /// India's ground lit against ~35 % in 2024-26 ISS footage), and the
+    /// Milky Way and the 630 nm airglow band with them.
     fn contrast(&self) -> f32 {
-        let night = ((self.ev - 4.0) / 8.0).clamp(0.0, 1.0);
-        1.22 + 0.13 * night * night * (3.0 - 2.0 * night)
+        1.22 + Self::NIGHT_EXTRA_CONTRAST * self.night_weight()
     }
+
+    /// How far the exposure is into the night series (EV 4 -> 12, eased):
+    /// post.frag's night-only grading (lamp colours kept, cores held below
+    /// clipping) follows it, sent as the fraction above 1 of the grade lane.
+    fn night_weight(&self) -> f32 {
+        let night = ((self.ev - 4.0) / 8.0).clamp(0.0, 1.0);
+        night * night * (3.0 - 2.0 * night)
+    }
+
+    const NIGHT_EXTRA_CONTRAST: f32 = 0.0;
 
     /// Light adaptation (toward a lower exposure) is fast, as for the eye
     /// and a camera's highlight protection; dark adaptation keeps the slow
@@ -3283,7 +3295,7 @@ fn camera_settings(uniforms: FrameUniforms, body_selector: f32, exposure: &Expos
             // y: strength of the photographic grade. The planet maps are
             // processed photographs already; grading them again turned Mars
             // neon orange and Neptune cyan.
-            tone: [exposure.contrast(), if earth { 1.0 } else { 0.0 }, (exposure.frame % 4096) as f32, noise],
+            tone: [exposure.contrast(), if earth { 1.0 + exposure.night_weight() } else { 0.0 }, (exposure.frame % 4096) as f32, noise],
             sun: to_camera(frame.celestial_sun_view),
             // Like the Moon, the Sun is shown as the adapted eye sees it:
             // the disc saturates (stars_textured.frag) and its glare carries
@@ -7656,7 +7668,7 @@ mod tests {
         // the camera's image keeps the night series' gain.
         assert!(shader.contains("return METER_MODE == 1 ? 1.0 : 0.0;"));
         assert!(shader.contains("max(1.0, night_series_ratio())"));
-        // Flashes are held 1.5 stops back from the camera at EV 19 (flash_gain).
+        // The night side (flashes, lights) is held 1.5 stops back from the camera at EV 19.
         assert!(shader.contains("min(1.0, 2.8 * night_series_ratio())"));
         assert!(!shader.contains("65536.0 /"), "the night series' exposure must not be written out again");
         // No exposure in the meter's output, and no lit/night flag anywhere:
@@ -7704,11 +7716,12 @@ mod tests {
         assert!(!shader.contains("for (int dy = -1; dy <= 1; ++dy)"));
         assert!(!shader.contains("float life = 1.4"));
         assert!(!shader.contains("bloom_center"));
-        // A flash keeps its EV 16 display brightness when the camera opens up
-        // (EV 19 at night from the ISS burned every flash out to a white blob)
-        // and fades smoothly where the cells asked end, so it is never cut.
-        assert!(shader.contains("float flash_gain()"));
-        assert!(shader.contains("FLASH_RADIANCE * night_gain(cloud_mu) * flash_gain()"));
+        // A flash (with the rest of the night side, night_gain) keeps its EV
+        // 17.5 display brightness when the camera opens further (EV 19 at
+        // night from the ISS burned every flash out to a white blob) and fades
+        // smoothly where the cells asked end, so it is never cut.
+        assert!(shader.contains("return max(1.0, night_series_ratio()) * min(1.0, 2.8 * night_series_ratio());"));
+        assert!(shader.contains("FLASH_RADIANCE * night_gain(cloud_mu));"));
         assert!(shader.contains("float inside = 1.0 - smoothstep(1.0, 1.5,"));
         // A flash is on for its whole length or not at all: its chance is read
         // once, at the start of its slot (read at the current time the rate

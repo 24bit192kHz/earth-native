@@ -160,12 +160,18 @@ layout(constant_id = 1) const int NIGHT_ENCODING = 0;
 // composited film) shows it: whatever the camera's exposure, city lights,
 // moonlit cloud, lightning, airglow and aurora are drawn as a night series
 // (EV 16) records them. They stay visible beside the daylit Earth and
-// under a sunrise. At a night exposure the factor is one.
+// under a sunrise. At a night exposure the factor is one, up to 1.5 stops
+// past the series: a moonless frame meters on black ground and opens to
+// EV 19, which drove every light 3 stops over a moonlit frame's into the
+// shoulder (the Nile valley: 4-128 nW all at 0.77-0.82 of white, a solid
+// white band 16-37 km wide, where cosma.'s "The Blue Pearl III" shows a
+// string of villages with its brightest at 0.44). Beyond EV 17.5 the night
+// side keeps the brightness it has there, as lightning always did.
 float night_gain() {
     if (METER_MODE != 0) {
         return METER_MODE == 1 ? 1.0 : 0.0;
     }
-    return max(1.0, night_series_ratio());
+    return max(1.0, night_series_ratio()) * min(1.0, 2.8 * night_series_ratio());
 }
 
 // The same gain eased in through twilight (in stops, so it has no edge):
@@ -1390,13 +1396,11 @@ const vec4 STROKE_WEIGHT = vec4(1.0, 0.62, 0.48, 0.38);
 
 // The night series is EV 16 (night_gain brings a flash there from a shorter
 // exposure). A camera opened further, EV 19 from the ISS at night, would burn
-// every flash out to a flat white blob: a flash keeps the display brightness
-// it has at EV ~17.5 instead, so its structure stays while its core still
-// clips. Held at EV 16 (3 stops back) flashes peaked at 0.04-0.13 beside
-// city lights at 1.0; in ISS footage every flash core clips like a city.
-float flash_gain() {
-    return min(1.0, 2.8 * night_series_ratio());
-}
+// every flash out to a flat white blob: night_gain holds the whole night
+// side at the display brightness it has at EV ~17.5, so a flash's structure
+// stays while its core still clips. Held at EV 16 (3 stops back) flashes
+// peaked at 0.04-0.13 beside city lights at 1.0; in ISS footage every flash
+// core clips like a city.
 
 // Mean over the window ending at `time` of a pulse that starts at `onset` and
 // decays with time constant `tau`.
@@ -1878,7 +1882,7 @@ void main() {
                 float thick = 0.3 + 0.9 * cloud_sample.z;
                 if (scatter > 0.0) {
                     cloud_colour += lightning_light(cloud_uv, cloud_normal, max(length(px), length(py)), frame.celestial_state.w)
-                        * (cloud_night * scatter * thick * FLASH_RADIANCE * night_gain(cloud_mu) * flash_gain());
+                        * (cloud_night * scatter * thick * FLASH_RADIANCE * night_gain(cloud_mu));
                 }
                 // City light under the cloud comes through it, diffused over
                 // about the cloud's thickness (a kilometre or two: the light

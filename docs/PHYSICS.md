@@ -322,7 +322,8 @@ lunar shadow falls over Mexico and Texas as in the DSCOVR/EPIC image of that day
   flash shows in the 8-20 fps frames it falls in; under a pixel the glow
   widens to the pixel and gives up part of its peak. A flash keeps the
   display brightness it has at EV ~17.5 when the camera opens further (EV 19
-  from the ISS at night), where it would burn out to a flat white blob; at
+  from the ISS at night; the whole night side is held there), where it
+  would burn out to a flat white blob; at
   EV 16 (3 stops back) flashes peaked at 0.04-0.13 beside city lights at 1,
   where every flash core in the footage clips. It fades out smoothly at the edge of the cells asked
   about it, so no glow is ever cut by a straight edge. A flash is on for its
@@ -458,7 +459,13 @@ a full-frame camera behind an ISS window (`shaders/post.frag`):
   blob. The meter's night draw also records how much of the light is
   cities' (blue channel): a frame whose key is city light is exposed for
   the lights (no night offset), as a photographer does through a long lens.
-  Chicago at 12° (ISS075-E-106201, 170 mm): EV 16 → 13.2.
+  Chicago at 12° (ISS075-E-106201, 170 mm): EV 16 → 13.2. A moonless wide
+  frame meters on black ground and opens to EV 19; the night side then keeps
+  the brightness it has at EV 17.5 (as lightning always did). At EV 19 every
+  light sat 3 stops over a moonlit frame's (EV 15.5-17), and the Nile valley's
+  4-128 nW all rendered at 0.77-0.82 of white, a solid band 16-37 km wide
+  where cosma.'s "The Blue Pearl III" shows a string of villages (lit median
+  0.118, ours 0.161 → 0.087).
 - **Local adaptation:** above 0.5 the luminance is compressed toward 1.2
   with the hue kept (after metering), so a twilight arc 2^7 over a night
   exposure keeps its orange, white and blue layers and city lights stay
@@ -493,9 +500,12 @@ a full-frame camera behind an ISS window (`shaders/post.frag`):
   and 1.26/0.88). The sharing fades out with the night contrast (exposure
   EV 4 to 12): it set a floor under the blue of sodium light (blue gets a
   fifth of green), and ISS night footage keeps the lamps saturated.
-- **Development:** log-space contrast around mid-grey (1.22 by day, 1.35
-  at night: at 1.55 the faint lights, the Milky Way and the 630 nm band fell
-  into the toe), no extra saturation (the ×1.3 "vivid" style of processed
+- **Development:** log-space contrast around mid-grey, 1.22 by day and by
+  night (1.35 at night until 2026-11-06: pivoting at 0.18 it pushed city
+  lights into the shoulder and moonlit ground, below the pivot, darker than
+  cosma.'s night stills; moonlit Arabia's ground 0.110 → 0.133 sRGB against
+  0.15-0.165; at 1.55 the faint lights, the Milky Way and the 630 nm band
+  fell into the toe), no extra saturation (the ×1.3 "vivid" style of processed
   Earth-observation frames, then ×1.1, over-saturated sea and land against
   raw camera JPEGs once the haze was right); saturation fades to none
   between 1 and 6× white, so clipped highlights run to white as a sensor's

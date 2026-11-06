@@ -148,11 +148,14 @@ void main() {
     // eastern Pacific sea red/green 0.50, blue/green 1.84 (photo 198901:
     // 0.50/1.85); Sahara 1.39/0.86 and 1.26/0.88 (31051, 167851: 1.40/0.85,
     // 1.26/0.88). Without the red's share of blue the sea read 0.44/1.94.
-    float grade = post.tone.y;
-    // Night frames (contrast 1.35, exposure-driven) keep the lamps' own
-    // colours: with the daylight channel sharing, sodium light read
-    // blue/green 0.61 against 0.29-0.36 in cosma.'s ISS night stills.
-    float night_grade = clamp((post.tone.x - 1.22) / 0.13, 0.0, 1.0);
+    // y: grade strength (1 for the Earth, 0 for planet maps) plus, above 1,
+    // how far the exposure is into the night series (vulkan.rs
+    // night_weight: EV 4 -> 12).
+    float grade = min(post.tone.y, 1.0);
+    // Night frames keep the lamps' own colours: with the daylight channel
+    // sharing, sodium light read blue/green 0.61 against 0.29-0.36 in
+    // cosma.'s ISS night stills.
+    float night_grade = clamp(post.tone.y - 1.0, 0.0, 1.0);
     float share = grade * (1.0 - night_grade);
     colour = vec3(colour.r + share * (0.05 * (colour.g - colour.r) + 0.05 * (colour.b - colour.r)), mix(colour.g, colour.b, 0.15 * share), mix(colour.b, colour.g, 0.2 * share));
 
@@ -164,9 +167,8 @@ void main() {
     float contrast = mix(1.0, post.tone.x, grade);
     colour *= pow(min(scene_luma, 1.0e3) / 0.18, contrast - 1.0);
     scene_luma = max(dot(colour, vec3(0.2126, 0.7152, 0.0722)), 1.0e-6);
-    // At night the contrast lifted city cores the compression above had
-    // held at ~1.2 to ~2.3, where the film curve clips: compress them again
-    // (hue kept). Daylight contrast (1.22) leaves this at 0.
+    // At night city cores run over the film curve's clip: compress them
+    // (hue kept). Daylight frames (night_grade 0) are untouched.
     if (night_grade > 0.0 && scene_luma > 0.5) {
         float over = scene_luma - 0.5;
         float held = 0.5 + over / (1.0 + over / 0.7);
