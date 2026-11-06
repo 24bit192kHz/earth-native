@@ -240,7 +240,12 @@ lunar shadow falls over Mexico and Texas as in the DSCOVR/EPIC image of that day
   lit every deck within ~100 km of a town grey, and moonless desert cloud
   near the Nile and over Lake Michigan showed as bright patches where ISS
   night footage (cosma. "The Blue Pearl III", 21:10) is black. Moonlight
-  from Allen's lunar phase law and distance. Airglow is integrated as limb
+  from Allen's lunar phase law and distance, in the Moon's own colour
+  (sunlight off a reddish Moon, 1.10 : 1 : 0.78 in R : G : B), as a
+  daylight-balanced camera records it: moonlit Arabia renders warm brown as
+  in cosma.'s "Orbit" (brightest moonlit surfaces sRGB 0.243, 0.224, 0.188
+  against 0.243, 0.208, 0.188); an eye-like blue tint before 2026-11-06
+  turned it grey. Airglow is integrated as limb
   columns of four layers: O(¹S) 557.7 nm at 97 km (which a camera records
   teal green), Na D at 91 km, the OH Meinel red at 87 km (the thin amber line
   under the green one) and O(¹D) 630 nm at 250 km, ~60 R at middle latitudes
@@ -442,7 +447,7 @@ a full-frame camera behind an ISS window (`shaders/post.frag`):
   meter readings settle, so a reading still describing the old view does
   not strand the new one at a high exposure behind the limit.
 - **The night side's own exposure:** city lights, moonlit cloud and ground
-  (tinted slightly blue, the Purkinje shift), lightning, airglow and aurora
+  (in the Moon's own, slightly warm colour), lightning, airglow and aurora
   are drawn as a night series records them whatever the camera exposure,
   eased in through twilight in stops (none with the Sun up, all of it 14°
   down). They stay visible beside the daylit globe and under a sunrise; at

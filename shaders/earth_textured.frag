@@ -186,9 +186,15 @@ float night_sky_gate(vec3 camera, vec3 sun) {
     return t * t * (3.0 - 2.0 * t);
 }
 
-// Moonlight and starlight as the dark-adapted eye and night footage show
-// them: slightly blue (the Purkinje shift).
-const vec3 NIGHT_TINT = vec3(0.80, 0.92, 1.12);
+// Moonlight is sunlight reflected by a reddish Moon (B-V 0.92 against the
+// Sun's 0.65): 1.10 : 1 : 0.78 of sunlight's R : G : B, here at the
+// luminance of the eye's blue (Purkinje) tint used before, (0.80, 0.92,
+// 1.12). A daylight-balanced camera records it so: in cosma.'s "Orbit"
+// moonlit Arabia is warm brown, and the brightest moonlit surfaces render
+// sRGB (0.243, 0.224, 0.188) against the footage's (0.243, 0.208, 0.188)
+// (blue tint: 0.224, 0.231, 0.231). "The Blue Pearl III" grades its moonlit
+// sequences blue instead; the user chose this colour on 2026-11-06.
+const vec3 NIGHT_TINT = vec3(0.99, 0.90, 0.71);
 
 float sphere_intersection(vec3 origin, vec3 direction, float radius, out float discriminant) {
     float b = dot(origin, direction);
