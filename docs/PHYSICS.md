@@ -425,11 +425,11 @@ a full-frame camera behind an ISS window (`shaders/post.frag`):
   saturated as the scene's colorimetric colour: the open sea that a
   colorimetric camera would see at blue/green ~2.4 reads 1.85 in the Z 9's
   JPEGs and 1.75 in EPIC. The grade mixes the channels (rows sum to one,
-  greys stay grey): red takes 5 % of green, green 10 % of blue and blue
-  20 % of green, fitted to raw ISS075 JPEGs over the Sahara (31051, 167851:
-  red/green 1.40 and 1.27, blue/green 0.86 and 0.87 against 1.40/0.85 and
-  1.26/0.88) and the eastern Pacific (198901: sea 0.44/1.94 against
-  0.50/1.85).
+  greys stay grey): red takes 5 % of green and 5 % of blue, green 15 % of
+  blue and blue 20 % of green, fitted on rendered frames to raw ISS075
+  JPEGs: eastern Pacific sea red/green 0.50, blue/green 1.84 (198901:
+  0.50/1.85), Sahara 1.39/0.86 and 1.26/0.88 (31051, 167851: 1.40/0.85
+  and 1.26/0.88).
 - **Development:** log-space contrast around mid-grey (1.22 by day, 1.35
   at night: at 1.55 the faint lights, the Milky Way and the 630 nm band fell
   into the toe), no extra saturation (the ×1.3 "vivid" style of processed

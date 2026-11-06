@@ -142,12 +142,14 @@ void main() {
     // than the scene's colorimetric colour (the open sea, ~2.4 blue/green in
     // scene light, reads 1.85 in the Z 9's JPEGs and 1.75 in EPIC): the
     // channels share a little light. Rows sum to one, so greys stay grey.
-    // Fitted, with no extra saturation, to raw ISS075 JPEGs once the haze
-    // over the ground was right (earth_textured.frag, forward scatter):
-    // Sahara red/green 1.40 and 1.27, blue/green 0.86 and 0.87 (photos
-    // 1.40/0.85 and 1.26/0.88); eastern Pacific sea 0.44/1.94 (0.50/1.85).
+    // Fitted, with no extra saturation, on rendered frames (the vignetting,
+    // bloom veil and toe shape the darkest sea) to raw ISS075 JPEGs once the
+    // haze over the ground was right (earth_textured.frag, forward scatter):
+    // eastern Pacific sea red/green 0.50, blue/green 1.84 (photo 198901:
+    // 0.50/1.85); Sahara 1.39/0.86 and 1.26/0.88 (31051, 167851: 1.40/0.85,
+    // 1.26/0.88). Without the red's share of blue the sea read 0.44/1.94.
     float grade = post.tone.y;
-    colour = vec3(mix(colour.r, colour.g, 0.05 * grade), mix(colour.g, colour.b, 0.1 * grade), mix(colour.b, colour.g, 0.2 * grade));
+    colour = vec3(colour.r + grade * (0.05 * (colour.g - colour.r) + 0.05 * (colour.b - colour.r)), mix(colour.g, colour.b, 0.15 * grade), mix(colour.b, colour.g, 0.2 * grade));
 
     // Photographic grade: contrast in log space around mid-grey, no extra
     // saturation (the "vivid" 1.3 of processed Earth Observation frames, then
