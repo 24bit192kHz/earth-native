@@ -479,14 +479,16 @@ def ensure_cloud_noise():
     try:
         directory = DATA / json.loads((DATA / "active.json").read_text())["textures"]
         meta = json.loads((directory / "tiling-noise.bgra.json").read_text())
-        if meta.get("width") == 1024 and meta.get("cumulus") == CUMULUS_VERSION:
+        # The renderer's sidecar parser refuses unknown fields: the cell
+        # version rides in source_object_path.
+        if meta.get("width") == 1024 and meta.get("source_object_path", "").endswith(CUMULUS_VERSION):
             return False
     except (OSError, ValueError, KeyError, TypeError):
         return False
     rgb, alpha = cloud_noise_texture()
     preview(directory, "tiling-noise", rgb, "srgb", alpha)
     meta = json.loads((directory / "tiling-noise.bgra.json").read_text())
-    meta["cumulus"] = CUMULUS_VERSION
+    meta["source_object_path"] = f"generated/cloud-noise/{CUMULUS_VERSION}"
     atomic_json(directory / "tiling-noise.bgra.json", meta)
     print(f"Cloud noise texture written: 1024 texels, cells {CUMULUS_VERSION}, fractal and fibre channels", flush=True)
     return True

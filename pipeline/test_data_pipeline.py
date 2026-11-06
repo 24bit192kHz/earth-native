@@ -220,7 +220,13 @@ class DataPipelineTests(unittest.TestCase):
             means = bgra[:, :, 2].astype(float).reshape(256, 4, 256, 4).mean(axis=(1, 3))
             self.assertGreater(float(np.corrcoef(means.ravel(), old.ravel().astype(float))[0, 1]), 0.99)
             self.assertLess(float(np.abs(means - old).mean()), 4.0)
-            self.assertEqual(meta["cumulus"], pipeline.CUMULUS_VERSION)
+            self.assertTrue(meta["source_object_path"].endswith(pipeline.CUMULUS_VERSION))
+            # The renderer refuses a sidecar with any other field (a "cumulus"
+            # key stopped the wallpaper from starting, 2026-11-06).
+            renderer_fields = {"layout", "schema_version", "asset", "width", "height", "row_stride_bytes", "payload_bytes",
+                               "pixel_format", "color_space", "origin", "source_object_path", "source_width", "source_height",
+                               "source_blocks", "filter", "rgb_filter", "mips"}
+            self.assertLessEqual(set(meta), renderer_fields)
             # A texture with older cells (no marker: the lognormal cells and the
             # first-generation texture with R tiled 4x4) is replaced once.
             tiled = bgra.copy(); tiled[:, :, 2] = np.tile(old, (4, 4))
