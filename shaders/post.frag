@@ -168,12 +168,16 @@ void main() {
     colour *= pow(min(scene_luma, 1.0e3) / 0.18, contrast - 1.0);
     scene_luma = max(dot(colour, vec3(0.2126, 0.7152, 0.0722)), 1.0e-6);
     // At night city cores run over the film curve's clip: compress them
-    // (hue kept). Daylight frames (night_grade 0) are untouched.
-    if (night_grade > 0.0 && scene_luma > 0.5) {
-        float over = scene_luma - 0.5;
+    // (hue kept). Daylight frames (night_grade 0) are untouched. Held by
+    // the brightest channel, not luminance: a sodium core carries 1.6x its
+    // luminance in red, which ran past white (8-12 % of the Gulf's lit
+    // pixels clipped where cosma.'s "Orbit" clips 1 %).
+    float peak = max(max(colour.r, colour.g), colour.b);
+    if (night_grade > 0.0 && peak > 0.5) {
+        float over = peak - 0.5;
         float held = 0.5 + over / (1.0 + over / 0.7);
-        colour *= mix(1.0, held / scene_luma, night_grade);
-        scene_luma = mix(scene_luma, held, night_grade);
+        colour *= mix(1.0, held / peak, night_grade);
+        scene_luma = max(dot(colour, vec3(0.2126, 0.7152, 0.0722)), 1.0e-6);
     }
     // Past clipping a sensor's channels saturate together: highlights run
     // to white. Without this an overexposed twilight arc kept its hue and

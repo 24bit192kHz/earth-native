@@ -259,7 +259,10 @@ lunar shadow falls over Mexico and Texas as in the DSCOVR/EPIC image of that day
   odds (an invented map; only each country's mean is measured), blended
   over a district's width and faded to the mean once a pixel spans a
   district, so mixed countries show the footage's patchwork of orange,
-  white and cyan towns and the globe does not shimmer. Guangdong renders
+  white and cyan towns and the globe does not shimmer. Through a long lens
+  each district subdivides into 0.6 km eighths that mostly keep its lamp
+  (Chicago at 12° drew 4.9 km orange and white camouflage where
+  ISS075-E-106201 shows orange arterials through white neighbourhoods). Guangdong renders
   0.98 against 0.98-1.10 and Jiangsu/Zhejiang 1.40-1.42 against 1.35-1.49
   (one national value drew them 1.20 and 1.15-1.19). Light diffused by air or cloud (the halo over a city, low cloud
   lit from below) keeps the local lamps' mixed colour. City light
@@ -494,7 +497,16 @@ a full-frame camera behind an ISS window (`shaders/post.frag`):
   light sat 3 stops over a moonlit frame's (EV 15.5-17), and the Nile valley's
   4-128 nW all rendered at 0.77-0.82 of white, a solid band 16-37 km wide
   where cosma.'s "The Blue Pearl III" shows a string of villages (lit median
-  0.118, ours 0.161 → 0.087).
+  0.118, ours 0.161 → 0.087). The night side is drawn half a stop under the
+  series (×0.7; not when the series follows a city key below night EV 15,
+  as through the 170 mm lens): in a view like the ISS camera's (~38° down,
+  horizon near the top) cosma.'s "Orbit" shows its moonlit desert at
+  0.118-0.125 sRGB green where this drew 0.16-0.17, lit pixels' median
+  0.15-0.23 against 0.25-0.43, the ratio of lights to ground already alike;
+  the earlier match used a more oblique view, where lit pixels mix with dark
+  ground. The aurora is compensated, and airglow and stars keep their own
+  gains, so the sky is unchanged. The gain is one per-frame number from the
+  CPU (`night_lane`; `status` prints `night_ev`).
 - **Local adaptation:** above 0.5 the luminance is compressed toward 1.2
   with the hue kept (after metering), so a twilight arc 2^7 over a night
   exposure keeps its orange, white and blue layers and city lights stay
@@ -540,7 +552,10 @@ a full-frame camera behind an ISS window (`shaders/post.frag`):
   between 1 and 6× white, so clipped highlights run to white as a sensor's
   do. At night the contrast would lift city cores back over the film
   curve's clip (cores held at ~1.2 rose to ~2.3): they are compressed again
-  after it, so in wide night views the 99th percentile of lit pixels sits at
+  after it, by their brightest channel (by luminance a sodium core's red,
+  1.6× its luminance, ran past white: 8-12 % of the Gulf's lit pixels
+  clipped where "Orbit" clips 1 %; now none, and its 90th percentile 0.51
+  against 0.44-0.52), so in wide night views the 99th percentile of lit pixels sits at
   0.92-0.95 of white rather than 0.98-0.99 (ISS night footage: 0.68-0.97),
   and the photo-calibrated Chicago view keeps its 97th/85th percentile
   ratio (1.97, photo 2.01); a filmic curve with a long shoulder, gain-dependent sensor grain and

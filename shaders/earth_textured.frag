@@ -138,14 +138,9 @@ layout(constant_id = 0) const int METER_MODE = 0;
 // the meter, and a test keeps the two equal).
 const float NIGHT_SERIES_PREEXPOSURE = 65536.0;
 
-// The night series' exposure over the camera's: EV 16, or less when the
-// night side's own key needs it (a city filling a long lens: at a fixed
-// EV 16 its lights were driven 3-4 stops over the camera's own exposure
-// into a flat white blob). Its sign is the weather flag (vulkan.rs
-// night_lane).
-float night_series_ratio() {
-    return abs(frame.material_state.y);
-}
+// The night side's display gain over the camera's exposure, computed per
+// frame on the CPU (vulkan.rs night_lane; there as a formula, here one
+// fetch); its sign is the weather flag.
 
 bool weather_valid() {
     return frame.material_state.y > 0.0;
@@ -158,20 +153,16 @@ layout(constant_id = 1) const int NIGHT_ENCODING = 0;
 
 // The night side has an exposure of its own, as the adapted eye (or a
 // composited film) shows it: whatever the camera's exposure, city lights,
-// moonlit cloud, lightning, airglow and aurora are drawn as a night series
-// (EV 16) records them. They stay visible beside the daylit Earth and
-// under a sunrise. At a night exposure the factor is one, up to 1.5 stops
-// past the series: a moonless frame meters on black ground and opens to
-// EV 19, which drove every light 3 stops over a moonlit frame's into the
-// shoulder (the Nile valley: 4-128 nW all at 0.77-0.82 of white, a solid
-// white band 16-37 km wide, where cosma.'s "The Blue Pearl III" shows a
-// string of villages with its brightest at 0.44). Beyond EV 17.5 the night
-// side keeps the brightness it has there, as lightning always did.
+// moonlit ground and cloud, lightning and aurora are drawn as a night
+// series records them (vulkan.rs night_lane), half a stop under the
+// camera's own exposure as cosma.'s "Orbit" shows its night side. They stay
+// visible beside the daylit Earth and under a sunrise. The meter's draws
+// see the night side at its own brightness (1) or not at all (0).
 float night_gain() {
     if (METER_MODE != 0) {
         return METER_MODE == 1 ? 1.0 : 0.0;
     }
-    return max(1.0, night_series_ratio()) * min(1.0, 2.8 * night_series_ratio());
+    return abs(frame.material_state.y);
 }
 
 // The same gain eased in through twilight (in stops, so it has no edge):
@@ -1052,17 +1043,36 @@ vec2 district_lamp(vec2 cell, vec2 share) {
     return vec2(sodium, step(u, share.x + share.y) - sodium);
 }
 
-vec2 lamp_district(vec2 uv, vec2 dx, vec2 dy, vec2 share) {
-    const vec2 CELLS = vec2(8192.0, 4096.0);
-    float detail = clamp(1.5 - max(length(dx * CELLS), length(dy * CELLS)), 0.0, 1.0);
-    if (detail <= 0.0) return share;
-    vec2 p = uv * CELLS - 0.5;
+// One level of districts: `cells` per map unit, each drawing a lamp type
+// with the odds `share`, blended over a district's width.
+vec2 district_level(vec2 uv, vec2 cells, vec2 share) {
+    vec2 p = uv * cells - 0.5;
     vec2 c = floor(p);
     vec2 f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
     vec2 lower = mix(district_lamp(c, share), district_lamp(c + vec2(1.0, 0.0), share), f.x);
     vec2 upper = mix(district_lamp(c + vec2(0.0, 1.0), share), district_lamp(c + vec2(1.0, 1.0), share), f.x);
-    return mix(share, mix(lower, upper, f.y), detail);
+    return mix(lower, upper, f.y);
+}
+
+// Through a long lens a city's lamps change street by street, not in 4.9 km
+// patches (Chicago at 12 degrees drew orange and white camouflage where
+// ISS075-E-106201 shows orange arterials through white neighbourhoods):
+// once a pixel is small against the night map's own 0.6 km texels, the
+// district subdivides into eighths, each usually keeping its district's
+// lamp (its odds pulled 60 % toward it), so the patchwork does not jump as
+// the lens zooms.
+vec2 lamp_district(vec2 uv, vec2 dx, vec2 dy, vec2 share) {
+    const vec2 CELLS = vec2(8192.0, 4096.0);
+    float footprint = max(length(dx * CELLS), length(dy * CELLS));
+    float detail = clamp(1.5 - footprint, 0.0, 1.0);
+    if (detail <= 0.0) return share;
+    vec2 kind = district_level(uv, CELLS, share);
+    float fine = clamp(1.5 - 8.0 * footprint, 0.0, 1.0);
+    if (fine > 0.0) {
+        kind = mix(kind, district_level(uv, CELLS * 8.0, mix(share, kind, 0.6)), fine);
+    }
+    return mix(share, kind, detail);
 }
 
 // Cool green-cyan lamps as the footage draws them: its own white with red

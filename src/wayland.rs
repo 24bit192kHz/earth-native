@@ -1265,12 +1265,13 @@ impl NativeApp {
             }
         };
         format!(
-            "ok running outputs={} configured={} control={} view={} exposure_ev={:.2} iss={} iss_tle_epoch={} iss_tle_age_hours={:.1} fps={} measured_fps={} frame_ms={:.2} {} {}",
+            "ok running outputs={} configured={} control={} view={} exposure_ev={:.2} night_ev={:.2} iss={} iss_tle_epoch={} iss_tle_age_hours={:.1} fps={} measured_fps={} frame_ms={:.2} {} {}",
             self.outputs.len(),
             self.x11.as_ref().map_or(self.layers.len(), x11::X11Parts::window_count),
             control,
             view,
             self.renderer.exposure_ev(),
+            self.renderer.night_ev(),
             iss,
             iss_tle_epoch,
             iss_tle_age_hours,

@@ -1851,11 +1851,35 @@ fn nadir_moonlight(frame: &ShaderFrame) -> f32 {
     2.5e-6 * phase_law * distance_ratio * distance_ratio * mu.max(0.0)
 }
 
-/// material_state.y: the night series' exposure over the camera's
-/// (earth_textured.frag night_series_ratio), its sign the weather-valid flag.
+/// The night side drawn under the night series, as cosma.'s "Orbit" shows
+/// it in a view like the user's ISS camera (~38 degrees down, horizon near
+/// the top; 2026-11-06): its moonlit desert read 0.118-0.125 sRGB (green)
+/// where this drew 0.16-0.17, its lit pixels' median 0.15-0.23 against
+/// 0.25-0.43, with the lights-to-ground ratio already alike (0.075-0.106
+/// against 0.074). Half a stop, on ground, cloud, city light and lightning;
+/// the aurora is compensated (`aurora_display_gain`'s lane) and the airglow
+/// and stars have their own gains, so the sky is unchanged. A night series
+/// keyed by city light (a city filling a long lens: Chicago at 12 degrees,
+/// night EV 13.7, matched to ISS075-E-106201) keeps its full brightness.
+const NIGHT_SIDE_SCALE: f32 = 0.7;
+
+fn night_side_scale(night_ev: f32) -> f32 {
+    let t = (night_ev - 14.0).clamp(0.0, 1.0);
+    1.0 + (NIGHT_SIDE_SCALE - 1.0) * t * t * (3.0 - 2.0 * t)
+}
+
+/// material_state.y: the night side's display gain over the camera's
+/// exposure (earth_textured.frag night_gain), its sign the weather-valid
+/// flag. At a night exposure the gain is one, up to 1.5 stops past the night
+/// series: a moonless frame meters on black ground and opens to EV 19, which
+/// drove every light 3 stops over a moonlit frame's into the shoulder (the
+/// Nile valley a solid white band where "The Blue Pearl III" shows a string
+/// of villages); beyond EV 17.5 the night side keeps the brightness it has
+/// there, as lightning always did. Times `night_side_scale`.
 fn night_lane(weather_flag: f32, night_ev: f32, preexposure: f32) -> f32 {
     let ratio = (night_ev.exp2() / preexposure.max(1.0e-6)).clamp(1.0e-6, 1.0e9);
-    if weather_flag > 0.5 { ratio } else { -ratio }
+    let gain = ratio.max(1.0) * (2.8 * ratio).min(1.0) * night_side_scale(night_ev);
+    if weather_flag > 0.5 { gain } else { -gain }
 }
 
 struct DebugCapture {
@@ -2713,6 +2737,11 @@ impl Renderer {
 
     pub fn exposure_ev(&self) -> f32 {
         self.exposure.ev
+    }
+
+    /// The night series' exposure (EV 16 or below; `ExposureController::night_ev`).
+    pub fn night_ev(&self) -> f32 {
+        self.exposure.night_ev
     }
 
 
@@ -6729,7 +6758,8 @@ impl OutputTarget {
             // The otherwise unused .w lane carries the camera pre-exposure.
             shader_frame.camera_position_distance[3] = camera.preexposure;
             shader_frame.material_state[1] = night_lane(shader_frame.material_state[1], camera.night_ev, camera.preexposure);
-            shader_frame.material_state[2] *= aurora_display_gain(nadir_moonlight(&shader_frame));
+            // The aurora rides on the night gain; it keeps its display brightness.
+            shader_frame.material_state[2] *= aurora_display_gain(nadir_moonlight(&shader_frame)) / night_side_scale(camera.night_ev);
             let bytes = std::slice::from_raw_parts(
                 (&shader_frame as *const ShaderFrame).cast::<u8>(),
                 size_of::<ShaderFrame>(),
@@ -7270,12 +7300,24 @@ mod tests {
         let mut exposure = ExposureController::new();
         exposure.update(Some(dark), None, false, Instant::now());
         assert_eq!(exposure.night_ev, ExposureController::NIGHT_SERIES_EV);
-        // The lane carries the night series over the camera, signed by the weather flag.
-        for (flag, ev, pre) in [(0.0, 16.0, 1.0), (1.0, 16.0, 65536.0), (1.0, 12.5, 4096.0), (0.0, 1.0, 1.0e5)] {
+        // The lane carries the night side's gain over the camera, signed by the
+        // weather flag: the night series over the camera, held 1.5 stops back
+        // past it, times the night-side scale (none for a city-keyed series).
+        for (flag, ev, pre) in [(0.0, 16.0, 1.0), (1.0, 16.0, 65536.0), (1.0, 12.5, 4096.0), (0.0, 1.0, 1.0e5),
+                                (1.0, 16.0, 2f32.powf(16.5)), (1.0, 16.0, 2f32.powf(19.0))] {
             let lane = night_lane(flag, ev, pre);
             assert_eq!(lane > 0.0, flag > 0.5);
-            assert!((lane.abs() / (2f32.powf(ev) / pre) - 1.0).abs() < 1.0e-5);
+            let ratio = 2f32.powf(ev) / pre;
+            let expected = ratio.max(1.0) * (2.8 * ratio).min(1.0) * night_side_scale(ev);
+            assert!((lane.abs() / expected - 1.0).abs() < 1.0e-5);
         }
+        assert_eq!(night_side_scale(16.0), NIGHT_SIDE_SCALE);
+        assert_eq!(night_side_scale(13.7), 1.0);
+        // A moonlit night series at the camera's own exposure: half a stop under it.
+        assert!((night_lane(1.0, 16.0, 2f32.powf(16.0)) - NIGHT_SIDE_SCALE).abs() < 1.0e-6);
+        // A moonless frame at EV 19: held 1.5 stops back, then the scale.
+        let held = night_lane(1.0, 16.0, 2f32.powf(19.0));
+        assert!((held / (2.8 / 8.0 * NIGHT_SIDE_SCALE) - 1.0).abs() < 1.0e-5);
     }
 
     #[test]
@@ -7667,9 +7709,9 @@ mod tests {
         // Draw 1 keeps the night side at its own brightness, draw 2 drops it;
         // the camera's image keeps the night series' gain.
         assert!(shader.contains("return METER_MODE == 1 ? 1.0 : 0.0;"));
-        assert!(shader.contains("max(1.0, night_series_ratio())"));
-        // The night side (flashes, lights) is held 1.5 stops back from the camera at EV 19.
-        assert!(shader.contains("min(1.0, 2.8 * night_series_ratio())"));
+        // The night side's gain (held 1.5 stops back from the camera at EV
+        // 19, night_lane) comes from the CPU, one lane.
+        assert!(shader.contains("return abs(frame.material_state.y);"));
         assert!(!shader.contains("65536.0 /"), "the night series' exposure must not be written out again");
         // No exposure in the meter's output, and no lit/night flag anywhere:
         // a flag that moves with the exposure fed back into it.
@@ -7720,7 +7762,7 @@ mod tests {
         // 17.5 display brightness when the camera opens further (EV 19 at
         // night from the ISS burned every flash out to a white blob) and fades
         // smoothly where the cells asked end, so it is never cut.
-        assert!(shader.contains("return max(1.0, night_series_ratio()) * min(1.0, 2.8 * night_series_ratio());"));
+        assert!(shader.contains("return abs(frame.material_state.y);"));
         assert!(shader.contains("FLASH_RADIANCE * night_gain(cloud_mu));"));
         assert!(shader.contains("float inside = 1.0 - smoothstep(1.0, 1.5,"));
         // A flash is on for its whole length or not at all: its chance is read
