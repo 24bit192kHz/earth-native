@@ -493,7 +493,11 @@ a full-frame camera behind an ISS window (`shaders/post.frag`):
   the lights (no night offset), as a photographer does through a long lens.
   Chicago at 12° (ISS075-E-106201, 170 mm): EV 16 → 13.2. A moonless wide
   frame meters on black ground and opens to EV 19; the night side then keeps
-  the brightness it has at EV 17.5 (as lightning always did). At EV 19 every
+  the brightness it has at EV 16.5 (as lightning always did; EV 17.5 until
+  2026-11-06, a stop over "The Blue Pearl III"'s moonless India and Nile:
+  India's lit median 0.074 against the video's 0.052, was 0.174, and pixels
+  at 3-10 % of the peak 15 % against 9-11 %, was 21 %; the aurora keeps its
+  former gain). At EV 19 every
   light sat 3 stops over a moonlit frame's (EV 15.5-17), and the Nile valley's
   4-128 nW all rendered at 0.77-0.82 of white, a solid band 16-37 km wide
   where cosma.'s "The Blue Pearl III" shows a string of villages (lit median

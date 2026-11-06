@@ -1868,18 +1868,36 @@ fn night_side_scale(night_ev: f32) -> f32 {
     1.0 + (NIGHT_SIDE_SCALE - 1.0) * t * t * (3.0 - 2.0 * t)
 }
 
+/// How far past the night series the camera may open before the night side
+/// is held: a moonless frame meters on black ground and opens to EV 19,
+/// which drove every light 3 stops over a moonlit frame's into the shoulder
+/// (the Nile valley a solid white band where "The Blue Pearl III" shows a
+/// string of villages). Held at 0.5 stop past the series (EV 16.5): the
+/// video's moonless India and Nile sequences are exposed a stop under the
+/// former EV 17.5 hold (lit median 0.044-0.052 and 0.12 against 0.134 and
+/// 0.34 here), their cores below the film shoulder (brightest 0.5 % ~15x the
+/// 95th percentile, here 8x), so villages stand apart (3-10 % of the peak:
+/// 9-11 % of pixels, here 21 %). Moonlit frames (EV 15.4-16.5) are not held.
+const NIGHT_HOLD: f32 = 1.4;
+/// The hold before 2026-11-06 (EV 17.5), which the aurora keeps.
+const AURORA_NIGHT_HOLD: f32 = 2.8;
+
 /// material_state.y: the night side's display gain over the camera's
 /// exposure (earth_textured.frag night_gain), its sign the weather-valid
-/// flag. At a night exposure the gain is one, up to 1.5 stops past the night
-/// series: a moonless frame meters on black ground and opens to EV 19, which
-/// drove every light 3 stops over a moonlit frame's into the shoulder (the
-/// Nile valley a solid white band where "The Blue Pearl III" shows a string
-/// of villages); beyond EV 17.5 the night side keeps the brightness it has
-/// there, as lightning always did. Times `night_side_scale`.
+/// flag: the night series over the camera, held `NIGHT_HOLD` past it (as
+/// lightning always was), times `night_side_scale`.
 fn night_lane(weather_flag: f32, night_ev: f32, preexposure: f32) -> f32 {
     let ratio = (night_ev.exp2() / preexposure.max(1.0e-6)).clamp(1.0e-6, 1.0e9);
-    let gain = ratio.max(1.0) * (2.8 * ratio).min(1.0) * night_side_scale(night_ev);
+    let gain = ratio.max(1.0) * (NIGHT_HOLD * ratio).min(1.0) * night_side_scale(night_ev);
     if weather_flag > 0.5 { gain } else { -gain }
+}
+
+/// The aurora rides on the night gain (earth_textured.frag night_sky) but
+/// keeps the display brightness it was calibrated with: this factor on its
+/// lane undoes the night-side scale and the lower hold.
+fn aurora_night_compensation(night_ev: f32, preexposure: f32) -> f32 {
+    let ratio = (night_ev.exp2() / preexposure.max(1.0e-6)).clamp(1.0e-6, 1.0e9);
+    (AURORA_NIGHT_HOLD * ratio).min(1.0) / ((NIGHT_HOLD * ratio).min(1.0) * night_side_scale(night_ev))
 }
 
 struct DebugCapture {
@@ -6759,7 +6777,8 @@ impl OutputTarget {
             shader_frame.camera_position_distance[3] = camera.preexposure;
             shader_frame.material_state[1] = night_lane(shader_frame.material_state[1], camera.night_ev, camera.preexposure);
             // The aurora rides on the night gain; it keeps its display brightness.
-            shader_frame.material_state[2] *= aurora_display_gain(nadir_moonlight(&shader_frame)) / night_side_scale(camera.night_ev);
+            shader_frame.material_state[2] *= aurora_display_gain(nadir_moonlight(&shader_frame))
+                * aurora_night_compensation(camera.night_ev, camera.preexposure);
             let bytes = std::slice::from_raw_parts(
                 (&shader_frame as *const ShaderFrame).cast::<u8>(),
                 size_of::<ShaderFrame>(),
@@ -7308,16 +7327,27 @@ mod tests {
             let lane = night_lane(flag, ev, pre);
             assert_eq!(lane > 0.0, flag > 0.5);
             let ratio = 2f32.powf(ev) / pre;
-            let expected = ratio.max(1.0) * (2.8 * ratio).min(1.0) * night_side_scale(ev);
+            let expected = ratio.max(1.0) * (NIGHT_HOLD * ratio).min(1.0) * night_side_scale(ev);
             assert!((lane.abs() / expected - 1.0).abs() < 1.0e-5);
         }
         assert_eq!(night_side_scale(16.0), NIGHT_SIDE_SCALE);
         assert_eq!(night_side_scale(13.7), 1.0);
         // A moonlit night series at the camera's own exposure: half a stop under it.
         assert!((night_lane(1.0, 16.0, 2f32.powf(16.0)) - NIGHT_SIDE_SCALE).abs() < 1.0e-6);
-        // A moonless frame at EV 19: held 1.5 stops back, then the scale.
+        // A moonless frame at EV 19: held half a stop past the series, then the scale.
         let held = night_lane(1.0, 16.0, 2f32.powf(19.0));
-        assert!((held / (2.8 / 8.0 * NIGHT_SIDE_SCALE) - 1.0).abs() < 1.0e-5);
+        assert!((held / (NIGHT_HOLD / 8.0 * NIGHT_SIDE_SCALE) - 1.0).abs() < 1.0e-5);
+        // A moonlit frame at EV 16.3 is not held.
+        assert!((night_lane(1.0, 16.0, 2f32.powf(16.3)) - NIGHT_SIDE_SCALE).abs() < 1.0e-6);
+        // The aurora's lane brings it back to the old night gain, moonlit or moonless.
+        for pre in [2f32.powf(16.3), 2f32.powf(18.5), 2f32.powf(19.0), 2f32.powf(13.7)] {
+            for ev in [16.0f32, 13.7] {
+                let ratio = 2f32.powf(ev) / pre;
+                let old = ratio.max(1.0) * (2.8 * ratio).min(1.0);
+                let aurora = night_lane(1.0, ev, pre) * aurora_night_compensation(ev, pre);
+                assert!((aurora / old - 1.0).abs() < 1.0e-5, "{ev} {pre}");
+            }
+        }
     }
 
     #[test]
