@@ -1439,8 +1439,22 @@ def weather():
                     sea_ice, sea_ice_utc = None, 0
                 clouds, clouds_utc, convection, props = live_clouds(now, packed[:, :, 0] / 255.0, low_cloud, aerosol, sea_ice, skin)
                 clouds_asset = preview(generation, "clouds", clouds[:, :, :3], alpha=clouds[:, :, 3])
+                # Thin cloud the opaque cover leaves out: GOES-19/18 optical
+                # depth of the same hour in the properties' alpha
+                # (cloud_veil.py; 255 = no veil, as before it existed).
+                props_alpha = props[:, :, 3]
+                if not os.environ.get("EARTH_NATIVE_NO_CLOUD_VEIL"):
+                    try:
+                        import cloud_veil
+                        veil, veil_share = cloud_veil.build(
+                            datetime.fromtimestamp(clouds_utc, timezone.utc), PROPS_SIZE,
+                            log=lambda message: print(message, file=sys.stderr, flush=True))
+                        if veil_share > 0.0:
+                            props_alpha = cloud_veil.to_alpha(veil)
+                    except Exception as error:  # an enhancement, never a failure
+                        print(f"thin cloud veil unavailable, opaque cover only: {error}", file=sys.stderr, flush=True)
                 # Read by the renderer beside the clouds (<clouds>-props.bgra).
-                preview(generation, "clouds-props", props[:, :, :3], alpha=props[:, :, 3])
+                preview(generation, "clouds-props", props[:, :, :3], alpha=props_alpha)
                 # Where inside the ~8 km cover the cloud is, from the 1 km
                 # geostationary imagery of the same hour (<clouds>-detail.bc4,
                 # cloud_detail.py); without it the renderer keeps its noise.

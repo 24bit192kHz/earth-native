@@ -169,6 +169,20 @@ or more and infrared below. 0 marks texels without imagery (beyond 72° of
 latitude, outside the disks, a satellite that was down), where the renderer
 keeps its noise. `EARTH_NATIVE_NO_CLOUD_DETAIL=1` skips the step.
 
+**Thin cloud veil.** The same hour's GOES-19 and GOES-18 cloud optical depth
+(`ABI-L2-CODF`, 640 nm, 4 km, daytime algorithm; NOAA open data on AWS,
+`noaa-goes19` and `noaa-goes18`, ~7 MB a full disk) is regridded by
+`pipeline/cloud_veil.py` to the properties grid: the mean optical depth of
+the thin pixels (τ < 4) in each 2048×1024 cell, thick pixels counted as 0
+because the opaque cover draws them, each cell from the satellite that sees
+it most squarely. It goes into the alpha of `clouds-props.bgra` as
+255 × (1 − τ/4), so properties written before it read as no veil. Only
+pixels with the Sun at least 6° up at the scan count (CODF also carries a
+night retrieval, on ~58 % of the night disk). Outside the two GOES disks,
+at night and beyond 66° from a sub-satellite point the veil is 0. ~7 s,
+~14 MB of downloads and ~340 MB of RAM at peak an hour (measured);
+`EARTH_NATIVE_NO_CLOUD_VEIL=1` skips it.
+
 `data_pipeline.py aurora-preview --kp 7` swaps tonight's OVATION oval for a
 synthetic storm of that Kp (Feldstein-Starkov-style boundaries in magnetic
 latitude and local time), labelled `SYNTHETIC` in the manifest, to review the

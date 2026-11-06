@@ -7570,7 +7570,7 @@ mod tests {
         assert!(!earth[noise_start..noise_end].contains("map_uv"));
         // No static (2002) cloud map in the live clouds' morphology.
         let field_start = earth.find("vec3 cloud_field(").unwrap();
-        let field_end = earth[field_start..].find("vec3 cloud_props(").unwrap() + field_start;
+        let field_end = earth[field_start..].find("vec4 cloud_props(").unwrap() + field_start;
         assert!(!earth[field_start..field_end].contains("sample_nasa_clouds"));
         assert!(earth.contains("binding = 4) uniform sampler2D clouds_a"));
         assert!(earth.contains("binding = 11) uniform sampler2D weather_fields"));

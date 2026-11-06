@@ -10,10 +10,12 @@ from PIL import Image
 import os
 import bcn
 import cloud_detail
+import cloud_veil
 import data_pipeline as pipeline
 
 # The weather job's imagery step reaches GIBS/EUMETView; tests stay offline.
 os.environ["EARTH_NATIVE_NO_CLOUD_DETAIL"] = "1"
+os.environ["EARTH_NATIVE_NO_CLOUD_VEIL"] = "1"
 
 
 class DataPipelineTests(unittest.TestCase):
@@ -437,6 +439,90 @@ class DataPipelineTests(unittest.TestCase):
         self.assertLess(out[0].max() - out[0].min(), 60)
         self.assertEqual(out.shape, image.shape)
 
+
+
+class CloudVeilTests(unittest.TestCase):
+    @staticmethod
+    def forward(lat, lon, origin, a=6378137.0, b=6356752.31414, height=35786023.0):
+        """GOES-R PUG lat/lon -> fixed-grid scan angles (the inverse of the module's)."""
+        H = height + a
+        e2 = 1 - (b * b) / (a * a)
+        phi, lam = np.radians(lat), np.radians(lon - origin)
+        pc = np.arctan((b * b) / (a * a) * np.tan(phi))
+        rc = b / np.sqrt(1 - e2 * np.cos(pc) ** 2)
+        sx = H - rc * np.cos(pc) * np.cos(lam)
+        sy = -rc * np.cos(pc) * np.sin(lam)
+        sz = rc * np.sin(pc)
+        return np.arcsin(-sy / np.sqrt(sx * sx + sy * sy + sz * sz)), np.arctan(sz / sx)
+
+    def test_fixed_grid_inverts_the_goes_projection(self):
+        for lat, lon in ((0.0, -75.0), (30.9, -71.0), (-2.1, -98.1), (45.0, -120.0), (-55.0, -40.0)):
+            x, y = self.forward(lat, lon, -75.0)
+            la, lo = cloud_veil.fixed_grid_latlon(np.array([x]), np.array([y]), -75.0)
+            self.assertAlmostEqual(float(la[0, 0]), lat, places=4)
+            self.assertAlmostEqual(float(lo[0, 0]), lon, places=4)
+        la, lo = cloud_veil.fixed_grid_latlon(np.array([0.2]), np.array([0.2]), -75.0)
+        self.assertTrue(np.isnan(la[0, 0]) and np.isnan(lo[0, 0]))   # off the disk
+
+    def test_fixed_grid_matches_the_product_user_guide_example(self):
+        # GOES-R PUG volume 4, 4.2.8.1: x -0.024052, y 0.095340 rad from 75 W.
+        la, lo = cloud_veil.fixed_grid_latlon(np.array([-0.024052]), np.array([0.095340]), -75.0)
+        self.assertAlmostEqual(float(la[0, 0]), 33.846162, places=3)
+        self.assertAlmostEqual(float(lo[0, 0]), -84.690932, places=3)
+
+    def test_alpha_keeps_old_properties_veil_free(self):
+        self.assertEqual(cloud_veil.to_alpha(np.array([0.0]))[0], 255)
+        self.assertEqual(cloud_veil.to_alpha(np.array([1.0]))[0], 0)
+        self.assertEqual(cloud_veil.to_alpha(np.array([2.0]))[0], 0)
+
+    def run_patch(self, lats, lons, cod, origin, when, size=(3600, 1800)):
+        from datetime import datetime, timezone
+        x, y = self.forward(lats, lons, origin)
+        fake = (x[0], y[:, 0], cod, origin)
+        with patch.object(cloud_veil, "_scan_key", side_effect=[("k", when), (None, None)]), \
+             patch.object(cloud_veil, "_get", return_value=b""), patch.object(cloud_veil, "_read", return_value=fake), \
+             patch.object(cloud_veil, "SATELLITES", (("GOES-T", "bucket", origin), ("none", "bucket", 0.0))):
+            return cloud_veil.build(when, size, log=lambda m: None)
+
+    def test_thin_pixels_make_the_veil_and_thick_ones_do_not(self):
+        from datetime import datetime, timezone
+        # 0.1 degree cells; pixels kept off the cell edges. Row lat 0.03:
+        # thin at -75.07 (alone), thin at -74.97 with thick at -74.93 (one
+        # cell); row -0.03: thin alone, then a missing pixel with a thick one.
+        lats = np.array([[0.03, 0.03, 0.03], [-0.03, -0.03, -0.03]])
+        lons = np.array([[-75.07, -74.97, -74.93]] * 2)
+        cod = np.array([[1.0, 1.0, 12.0], [1.0, np.nan, 12.0]], np.float32)
+        veil, share = self.run_patch(lats, lons, cod, -75.0, datetime(2026, 9, 28, 16, tzinfo=timezone.utc))
+        tau = veil * cloud_veil.TAU_MAX
+        self.assertAlmostEqual(float(tau[899, 1049]), 1.0, places=5)   # thin alone
+        self.assertAlmostEqual(float(tau[899, 1050]), 0.5, places=5)   # thin + thick (counts 0)
+        self.assertAlmostEqual(float(tau[900, 1049]), 1.0, places=5)
+        self.assertEqual(float(tau[900, 1050]), 0.0)                   # NaN ignored, thick 0
+        self.assertEqual(int((tau > 0).sum()), 3)
+        self.assertAlmostEqual(share, 4 / (3600 * 1800), places=12)
+
+    def test_pixels_west_of_the_antimeridian_wrap_to_their_cell(self):
+        from datetime import datetime, timezone
+        # GOES-18 sees 175 E as longitude -185 in its own frame.
+        veil, _ = self.run_patch(np.array([[0.03]]), np.array([[-184.97]]), np.array([[2.0]], np.float32),
+                                 -137.2, datetime(2026, 9, 28, 0, tzinfo=timezone.utc))
+        cells = np.argwhere(veil > 0)
+        self.assertEqual(cells.tolist(), [[899, 3550]])                # 175.03 E
+
+    def test_night_pixels_make_no_veil(self):
+        from datetime import datetime, timezone
+        # 01 h local time at 75 W: CODF's night retrieval is not a veil.
+        veil, share = self.run_patch(np.array([[0.03]]), np.array([[-75.07]]), np.array([[1.0]], np.float32),
+                                     -75.0, datetime(2026, 9, 28, 6, tzinfo=timezone.utc))
+        self.assertEqual(float(veil.max()), 0.0)
+        self.assertEqual(share, 0.0)
+
+    def test_no_satellite_is_no_veil(self):
+        from datetime import datetime, timezone
+        with patch.object(cloud_veil, "_scan_key", return_value=(None, None)):
+            veil, share = cloud_veil.build(datetime(2026, 9, 28, 16, tzinfo=timezone.utc), (64, 32), log=lambda m: None)
+        self.assertEqual(share, 0.0)
+        self.assertEqual(float(veil.max()), 0.0)
 
 if __name__ == "__main__":
     unittest.main()

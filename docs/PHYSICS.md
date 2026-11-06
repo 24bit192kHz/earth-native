@@ -164,7 +164,13 @@ lunar shadow falls over Mexico and Texas as in the DSCOVR/EPIC image of that day
   the noise. Against Himawari-9's 1 km image of the Coral Sea at the same
   minute (2026-11-06 01:00 UTC, nadir views from 420 km) the cloud mask's
   overlap went from 0.19 to 0.27 (40° lens) and from 0.06 to 0.19 (12°), the
-  correlation of the blurred masks from 0.57 to 0.64 and 0.22 to 0.56;
+  correlation of the blurred masks from 0.57 to 0.64 and 0.22 to 0.56.
+  Against two ISS photographs registered to the map (ISS075-E-198901 and
+  -200251: pitch and roll from the limb, heading and position against
+  GOES-19's 1 km image of the same minute; the catalogued nadir of both was
+  ~600 km off) the observed structure doubled the correlation of the
+  high-passed brightness above a 60 km-shifted baseline on 198901 (0.11 to
+  0.24) and left it unchanged on the scattered cumulus of 200251;
   skewed cumulus brightness is mapped through its own distribution first
   (as a plain z-score the cut found 1.9 % cloud for a 5 % cover). The field is cut at the normal quantile of (1 − cover),
   with the sd the pixel's mip leaves (measured per channel), so the cloudy
@@ -172,7 +178,15 @@ lunar shadow falls over Mexico and Texas as in the DSCOVR/EPIC image of that day
   wide, softer on ice cloud; how far the field rises above the cut is the
   albedo (grey fringes 0.62, white cores 0.93) and, without the fine octave,
   the relief that shades the tops. Thin cloud is drawn translucent
-  (opacity down to 0.3, albedo down to 0.65 of thick cloud). Each cloud sits
+  (opacity down to 0.3, albedo down to 0.65 of thick cloud). Thin cloud the
+  opaque cover leaves out (a cirrus veil brightens the sea by only a few
+  hundredths, under the cover retrieval's floor) comes from GOES-19/18
+  optical depth: reflectance R = (1 − g)τ / (2 + (1 − g)τ) with g ≈ 0.8
+  (two-stream, ice), shaped by the imagery's structure and drawn over what
+  the cut leaves clear. At the registered photos' pixels, where they show
+  thin cloud (18-27 % of the views; GOES-19 flags 75 % of them cloudy at a
+  median τ of 1.0, and the cover read 0 in 38 %), it raised our brightness
+  above clear sea by 18-20 %. Each cloud sits
   at its observed top height (one parallax step from the mean 5.5 km
   shell), and its shadow falls from there: a 1.5 km cumulus casts it ~3 km
   out at 30° of Sun, not 9.5 km. Thick cloud blocks ~90 % of the direct

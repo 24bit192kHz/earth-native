@@ -754,12 +754,13 @@ vec3 cloud_field(vec3 n, float broken, float ice, float footprint_km) {
     return vec3(smooth_field + w.z * (fine.b - 0.5), spread, smooth_field);
 }
 
-// x top height (km), y optical thickness (0 a veil, 1 opaque), z ice share;
+// x top height (km), y optical thickness (0 a veil, 1 opaque), z ice share,
+// w optical depth of thin cloud the cover leaves out (alpha, cloud_veil.py);
 // without observed properties, one opaque mid-level water layer.
-vec3 cloud_props(vec2 map_uv) {
-    if (!live_cloud_props()) return vec3(5.5, 1.0, 0.0);
-    vec3 props = textureLod(cloud_props_map, map_uv, 0.0).rgb;
-    return vec3(16.0 * props.x, props.y, props.z);
+vec4 cloud_props(vec2 map_uv) {
+    if (!live_cloud_props()) return vec4(5.5, 1.0, 0.0, 0.0);
+    vec4 props = textureLod(cloud_props_map, map_uv, 0.0);
+    return vec4(16.0 * props.x, props.y, props.z, 4.0 * (1.0 - props.w));
 }
 
 // The observed structure (binding 5), B-spline upsampled as the cover is:
@@ -835,7 +836,7 @@ float live_cloud_cover(vec2 map_uv, vec2 dx, vec2 dy) {
 // horizon, as in every oblique photograph from orbit. Zero for the Sun's
 // path (shadows are cast by the cover itself).
 const float CLOUD_ASPECT = 0.25;
-vec3 live_cloud(vec2 map_uv, vec3 n, float slant, vec3 props) {
+vec3 live_cloud(vec2 map_uv, vec3 n, float slant, vec4 props) {
     vec2 dx = dFdx(map_uv);
     vec2 dy = dFdy(map_uv);
     dx.x -= round(dx.x);
@@ -866,11 +867,17 @@ vec3 live_cloud(vec2 map_uv, vec3 n, float slant, vec3 props) {
     // field), so from afar the cut softens to the observed fraction as for
     // the noise. 0 = no imagery.
     // Only where the cover is partial (clear sky and full decks cut the same
-    // with or without it), and one tap once a pixel spans the imagery's
-    // texels (the B-spline matters only where they are magnified).
-    if (live_cloud_detail() && cover > 0.01 && cover < 0.99) {
+    // with or without it) or a thin veil takes its streaks from it, and one
+    // tap once a pixel spans the imagery's texels (the B-spline matters only
+    // where they are magnified). The veil: GOES-19/18 optical depth of the
+    // thin pixels (tau < 4) at ~20 km, in the properties' alpha.
+    float thin_tau = props.w;
+    float thin_shape = 1.0;
+    if (live_cloud_detail() && (cover > 0.01 || thin_tau > 0.02) && cover < 0.99) {
         float detail = footprint > 2.0 ? textureGrad(clouds_ba, map_uv, dx, dy).r : live_cloud_detail_at(map_uv, dx, dy);
         if (detail > 0.5 / 255.0) {
+            // The imagery's own streaks shape it below the veil's 20 km.
+            thin_shape = clamp(1.0 + 3.0 * (detail - 0.5), 0.0, 2.5);
             float detail_spread = 0.15 * exp2(-0.5 * max(log2(footprint / 2.44), 0.0));
             const float noise_share = 0.6;
             const float norm = 0.8575;          // 1 / sqrt(1 + 0.6^2)
@@ -910,10 +917,20 @@ vec3 live_cloud(vec2 map_uv, vec3 n, float slant, vec3 props) {
     // below through and reflects less: drawn opaque white, a cirrus shield
     // read as a flat snowfield over the sea.
     float veil = smoothstep(0.0, 0.55, props.y);
-    return vec3(cloud.x * mix(0.3, 1.0, veil), cloud.y * mix(0.65, 1.0, props.y), cloud.z);
+    cloud = vec3(cloud.x * mix(0.3, 1.0, veil), cloud.y * mix(0.65, 1.0, props.y), cloud.z);
+    // A veil reflects R = (1 - g) tau / (2 + (1 - g) tau) (two-stream, ice
+    // g ~0.8) and passes the rest, drawn over what the opaque cut leaves
+    // clear. At the registered pixels of ISS075-E-200251 and -198901 it
+    // lifted our brightness where the photos show thin cloud by 18-20 %
+    // against clear sea (the opaque cover had drawn those mostly clear).
+    float thin_r = 0.2 * thin_tau * thin_shape / (2.0 + 0.2 * thin_tau * thin_shape);
+    float thin_add = thin_r * (1.0 - cloud.x);
+    cloud.y = (cloud.x * cloud.y + thin_add) / max(cloud.x + thin_add, 1.0e-4);
+    cloud.x += thin_add;
+    return cloud;
 }
 
-float sample_cloud_density(vec2 mesh_uv0, vec3 cloud_normal, vec3 props) {
+float sample_cloud_density(vec2 mesh_uv0, vec3 cloud_normal, vec4 props) {
     if (clouds_off()) return 0.0;
     return live_clouds() ? live_cloud(mesh_uv0, cloud_normal, 0.0, props).x : nasa_cloud_opacity(mesh_uv0);
 }
@@ -1621,7 +1638,7 @@ void main() {
             float sun_leg = sphere_intersection(lifted, sun, cloud_radius);
             if (sun_leg > 0.0) {
                 vec3 shadow_normal = normalize(lifted + sun * sun_leg);
-                vec3 shadow_props = cloud_props(sphere_uv(shadow_normal));
+                vec4 shadow_props = cloud_props(sphere_uv(shadow_normal));
                 // The shadow falls from the cloud's own height: a fair-
                 // weather cumulus at 1.5 km casts it ~3 km out at 30
                 // degrees, not the 9.5 km of the mean 5.5 km shell, which
@@ -1761,7 +1778,7 @@ void main() {
         if (through_cloud) {
             vec3 cloud_normal = normalize(camera + ray * (t_cloud / KM_PER_UNIT));
             vec2 cloud_uv = sphere_uv(cloud_normal);
-            vec3 props = cloud_props(cloud_uv);
+            vec4 props = cloud_props(cloud_uv);
             // Clouds sit at their observed top height: met at the mean 5.5 km
             // shell, the ray is carried on to its own layer (one parallax
             // step; heights vary over ~20 km, so one is enough).
