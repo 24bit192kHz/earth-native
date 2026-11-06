@@ -207,13 +207,24 @@ lunar shadow falls over Mexico and Texas as in the DSCOVR/EPIC image of that day
   shows through a 40° lens. Black Marble is decoded with a gentler curve
   than sRGB at the faint end (exponent 1.6). Lamps are mostly white LED with a 15 % sodium share;
   light diffused by air or cloud (the halo over a city, low cloud lit from
-  below) keeps the lamps' cream-white mix, never a sodium orange. Moonlight
+  below) keeps the lamps' cream-white mix, never a sodium orange. City light
+  under a cloud comes through it at the light map's own ~1 km (about the
+  cloud's thickness), dimmed by what the cloud reflects back down
+  (1 − 0.8 × albedo); blurred over 48 and 176 km, as before 2026-11-06, it
+  lit every deck within ~100 km of a town grey, and moonless desert cloud
+  near the Nile and over Lake Michigan showed as bright patches where ISS
+  night footage (cosma. "The Blue Pearl III", 21:10) is black. Moonlight
   from Allen's lunar phase law and distance. Airglow is integrated as limb
   columns of four layers: O(¹S) 557.7 nm at 97 km (which a camera records
   teal green), Na D at 91 km, the OH Meinel red at 87 km (the thin amber line
   under the green one) and O(¹D) 630 nm at 250 km, ~60 R at middle latitudes
   and ~300 R within ~18° of the magnetic equator (the red-orange band ISS
-  footage shows above the line). A limb ray's far crossing is dimmed by the
+  footage shows above the line). The line is shown at 4× its brightness
+  under the night exposure (15× until 2026-11-06, which against the city
+  lights of the cosma. "Orbit" and "The Blue Pearl III" night sequences was
+  ~4.6× brighter than theirs, with a broad olive band under it); seen
+  against the ground the column keeps the ground's own exposure, or the
+  slant column near the horizon painted the moonless ground olive. A limb ray's far crossing is dimmed by the
   air below its tangent point, so the band fades into the ground as in the
   footage instead of ending in a hard step. Like the stars it is gated by
   the daylight at the camera's nadir and shown as a night series at EV 17
@@ -455,7 +466,12 @@ a full-frame camera behind an ISS window (`shaders/post.frag`):
   Earth-observation frames, then ×1.1, over-saturated sea and land against
   raw camera JPEGs once the haze was right); saturation fades to none
   between 1 and 6× white, so clipped highlights run to white as a sensor's
-  do; a filmic curve with a long shoulder, gain-dependent sensor grain and
+  do. At night the contrast would lift city cores back over the film
+  curve's clip (cores held at ~1.2 rose to ~2.3): they are compressed again
+  after it, so in wide night views the 99th percentile of lit pixels sits at
+  0.92-0.95 of white rather than 0.98-0.99 (ISS night footage: 0.68-0.97),
+  and the photo-calibrated Chicago view keeps its 97th/85th percentile
+  ratio (1.97, photo 2.01); a filmic curve with a long shoulder, gain-dependent sensor grain and
   dithered 8-bit output.
 
 Presents are motion-gated, so an idle desktop re-renders only when the scene

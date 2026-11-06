@@ -1289,7 +1289,7 @@ float airglow_column(float tangent_km, float h0, float w, float slant) {
 // Display gain, as the aurora's: ISS night footage is shot at high gain,
 // where the limb airglow reads as a distinct green-yellow band; at the
 // physical scale under the night key it was all but invisible.
-const float AIRGLOW_GAIN = 15.0;
+const float AIRGLOW_GAIN = 4.0;
 // Like the stars and the Milky Way, the airglow is shown as a night series
 // at a fixed exposure (EV 17) records it, whatever the camera's exposure:
 // following the camera it was too bright in moonless views (EV 18) and lost
@@ -1341,7 +1341,11 @@ vec3 night_airglow(vec3 camera, vec3 ray, vec3 sun, float surface_hit, float far
         + vec3(1.0, 0.30, 0.04) * 130.0 * airglow_column(tangent_km, 87.0, w_na, slant) * sqrt(4.0 / w_na)
         + vec3(1.0, 0.10, 0.03) * red_rayleigh * airglow_column(tangent_km, 250.0, w_red, slant) * sqrt(45.0 / w_red);
     if (slant <= 0.0) glow *= far_half;
-    return glow * 4.7e-12 * AIRGLOW_GAIN * dark;
+    // The display gain is for the line on the limb (long exposures record
+    // it); seen against the ground the column keeps the ground's own
+    // exposure, or the slant column near the horizon (up to 50x the
+    // zenith) painted the moonless ground olive under the line.
+    return glow * 4.7e-12 * (slant > 0.0 ? 1.0 : AIRGLOW_GAIN) * dark;
 }
 
 // --- Lightning -----------------------------------------------------------
@@ -1857,16 +1861,18 @@ void main() {
                     cloud_colour += lightning_light(cloud_uv, cloud_normal, max(length(px), length(py)), frame.celestial_state.w)
                         * (cloud_night * scatter * thick * FLASH_RADIANCE * night_gain(cloud_mu) * flash_gain());
                 }
-                // City lights glow upward into low night cloud.
-                // The cloud diffuses them: a wide glow in the lamps' colour.
+                // City light under the cloud comes through it, diffused over
+                // about the cloud's thickness (a kilometre or two: the light
+                // map's own resolution) and dimmed by what the cloud reflects
+                // back down. Blurred over 48 and 176 km, as before, it lit
+                // every deck within ~100 km of a town as a grey glow: moonless
+                // desert cloud near the Nile showed as bright patches, where
+                // ISS night footage shows black.
                 float city_signal_cloud = city_signal_at(cloud_uv, vec2(0.0));
-                float glow_width = float(textureSize(night_emission, 0).x);
-                float city_diffuse = city_glow_at(cloud_uv, max(log2(glow_width * 0.0012), 0.0))
-                    + city_glow_at(cloud_uv, max(log2(glow_width * 0.0044), 0.0));
                 // (Black Marble's plateau is <= 1, where the 1.4 power only
                 // trims faint fog; VIIRS radiance is used as it is.)
                 float under_lights = night_log_radiance() ? city_signal_cloud : pow(city_signal_cloud, 1.4);
-                vec3 city_cloud = DIFFUSE_LAMP * (0.35 * under_lights + 0.35 * city_diffuse)
+                vec3 city_cloud = DIFFUSE_LAMP * ((1.0 - 0.8 * cloud_albedo) * under_lights)
                     * cloud_night * CITY_RADIANCE * night_gain(cloud_mu);
                 cloud_colour += city_cloud;
                 if (METER_MODE == 1) meter_city_cloud = dot(city_cloud, vec3(0.2126, 0.7152, 0.0722));

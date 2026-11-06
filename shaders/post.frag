@@ -159,6 +159,16 @@ void main() {
     float contrast = mix(1.0, post.tone.x, grade);
     colour *= pow(min(scene_luma, 1.0e3) / 0.18, contrast - 1.0);
     scene_luma = max(dot(colour, vec3(0.2126, 0.7152, 0.0722)), 1.0e-6);
+    // At night the contrast lifted city cores the compression above had
+    // held at ~1.2 to ~2.3, where the film curve clips: compress them again
+    // (hue kept). Daylight contrast (1.22) leaves this at 0.
+    float night_grade = clamp((post.tone.x - 1.22) / 0.13, 0.0, 1.0);
+    if (night_grade > 0.0 && scene_luma > 0.5) {
+        float over = scene_luma - 0.5;
+        float held = 0.5 + over / (1.0 + over / 0.7);
+        colour *= mix(1.0, held / scene_luma, night_grade);
+        scene_luma = mix(scene_luma, held, night_grade);
+    }
     // Past clipping a sensor's channels saturate together: highlights run
     // to white. Without this an overexposed twilight arc kept its hue and
     // printed hard yellow and cyan lines where one channel was absent.
