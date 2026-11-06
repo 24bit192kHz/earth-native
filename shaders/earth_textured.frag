@@ -1923,8 +1923,27 @@ void main() {
             float view_mu = max(dot(cloud_normal, -ray), 0.05);
             float slant = min(sqrt(1.0 - view_mu * view_mu) / view_mu, 12.0);
             vec3 cloud_sample;
+            // Low Sun: a cumulus top shades the cloud behind it. Where the
+            // relief one step toward the Sun rises above the sunbeam
+            // (0.4 km over the step), the direct light is cut; some still
+            // diffuses through the tower. The relief is the noise's (the
+            // field's smooth part, ~0.6 km per standard deviation), faded
+            // out as the noise is once a pixel spans kilometres.
+            float self_shadow = 0.0;
             if (live_clouds()) {
                 cloud_sample = live_cloud(cloud_uv, cloud_normal, slant, props);
+                float sun_mu = dot(cloud_normal, sun);
+                float pixel_km = R_GROUND * max(length(dFdx(cloud_normal)), length(dFdy(cloud_normal)));
+                if (sun_mu > 0.02 && sun_mu < 0.5 && cloud_sample.x > 0.02 && pixel_km < 6.0) {
+                    float tan_e = sun_mu * inversesqrt(1.0 - sun_mu * sun_mu);
+                    float step_km = min(0.4 / tan_e, 6.0);
+                    float broken = 1.0 - smoothstep(0.15, 0.6, cloud_sample.x);
+                    float here = cloud_field(cloud_normal, broken, props.z, pixel_km).z;
+                    float ahead = cloud_field(normalize(cloud_normal + normalize(sun - cloud_normal * sun_mu) * (step_km / R_GROUND)),
+                                              broken, props.z, pixel_km).z;
+                    self_shadow = (1.0 - smoothstep(1.5, 6.0, pixel_km))
+                        * smoothstep(0.0, 0.25, (ahead - here) / 0.15 * 0.6 - step_km * tan_e);
+                }
             } else {
                 float nasa = 1.0 - pow(1.0 - nasa_cloud_opacity(cloud_uv), 1.0 + CLOUD_ASPECT * slant);
                 cloud_sample = vec3(nasa, nasa_cloud_albedo(cloud_uv), nasa);
@@ -1962,7 +1981,7 @@ void main() {
             // term keeps sunset tops lit, as ISS photos show.
             float cloud_lambert = 0.12 * smoothstep(-0.02, 0.05, cloud_mu) + 0.88 * max(cloud_mu, 0.0);
             vec3 cloud_sun = light_transmittance(r_cloud, cloud_mu, SUN_ANGULAR_RADIUS) * sun_irradiance
-                * solar_visibility(cloud_normal * (surface_radius * r_cloud / R_GROUND));
+                * solar_visibility(cloud_normal * (surface_radius * r_cloud / R_GROUND)) * (1.0 - 0.7 * self_shadow);
             vec3 cloud_sky = sky_irradiance_at(r_cloud, cloud_mu) * sun_irradiance;
             vec3 cloud_moon = light_transmittance(r_cloud, cloud_moon_mu, MOON_ANGULAR_RADIUS) * moon_irradiance;
             float cloud_night = 1.0 - smoothstep(-0.12, 0.0, cloud_mu);
