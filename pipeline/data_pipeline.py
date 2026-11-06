@@ -435,7 +435,7 @@ def lognormal_cells(size, rng, spacing=20.0):
     return field / field.std() + 0.25 * edge / edge.std()
 
 
-def cloud_noise_texture(size=1024, seed=80):
+def cloud_noise_texture(size=2048, seed=80):
     """The renderer's tiling noise (BGRA, sRGB-encoded RGB). R is the 256
     texel 1/f^2 fractal it always was, upsampled (sampled at the same
     coordinates with mip-correct gradients it reads the same values; ocean
@@ -444,7 +444,12 @@ def cloud_noise_texture(size=1024, seed=80):
     texel-scale detail as grain) and alpha (linear) fibres stretched 6:1
     for cirrus, over the whole texture so
     their tiles repeat four times less often (a 256 texel tile of cells
-    printed a visible grid of dots from orbit). G, B and A are normal with
+    printed a visible grid of dots from orbit). 2048 texels (0.1 km each at
+    the renderer's scale, a 208 km tile): at 1024 the 104 km repeat of the
+    cells stamped a grid of identical marks over polar cloud and dawn
+    cloud seen from the zoomed globe. R is the 1024 field tiled 2x2, which
+    the renderer reads at half its coordinates, so the ocean streaks, the
+    lightning and the aurora are unchanged. G, B and A are normal with
     mean 0.5 and sd 0.15 after the sampler's decode and independent of each
     other, so the shader's variance-preserving blends stay normal and the
     cloud cover is cut at a normal quantile."""
@@ -452,8 +457,8 @@ def cloud_noise_texture(size=1024, seed=80):
     # bicubic), not tiled: tiled, the same coordinates read a pattern four
     # times finer. Mip 2 is then the old texture.
     small = periodic_noise(256, seed=seed)
-    wide = np.asarray(Image.fromarray(np.tile(small, (3, 3))).resize((3 * size, 3 * size), Image.Resampling.BICUBIC))
-    gray = wide[size:2 * size, size:2 * size].copy()
+    wide = np.asarray(Image.fromarray(np.tile(small, (3, 3))).resize((3 * 1024, 3 * 1024), Image.Resampling.BICUBIC))
+    gray = np.tile(wide[1024:2048, 1024:2048], (size // 1024, size // 1024))
     rng = np.random.default_rng(seed + 1)
     # The first cells (lognormal, until 2026-11-06) are still drawn from this
     # stream and dropped, so the fractal and fibres below stay the fields
@@ -481,7 +486,7 @@ def ensure_cloud_noise():
         meta = json.loads((directory / "tiling-noise.bgra.json").read_text())
         # The renderer's sidecar parser refuses unknown fields: the cell
         # version rides in source_object_path.
-        if meta.get("width") == 1024 and meta.get("source_object_path", "").endswith(CUMULUS_VERSION):
+        if meta.get("width") == 2048 and meta.get("source_object_path", "").endswith(CUMULUS_VERSION):
             return False
     except (OSError, ValueError, KeyError, TypeError):
         return False
@@ -490,12 +495,12 @@ def ensure_cloud_noise():
     meta = json.loads((directory / "tiling-noise.bgra.json").read_text())
     meta["source_object_path"] = f"generated/cloud-noise/{CUMULUS_VERSION}"
     atomic_json(directory / "tiling-noise.bgra.json", meta)
-    print(f"Cloud noise texture written: 1024 texels, cells {CUMULUS_VERSION}, fractal and fibre channels", flush=True)
+    print(f"Cloud noise texture written: 2048 texels, cells {CUMULUS_VERSION}, fractal and fibre channels", flush=True)
     return True
 
 
 # Bumped when the cells change, so installed textures are rewritten once.
-CUMULUS_VERSION = "power-law-2026-11-06"
+CUMULUS_VERSION = "power-law-2048-2026-11-07"
 
 
 def preview(directory, name, rgb, color_space="linear", alpha=None):

@@ -241,10 +241,15 @@ class DataPipelineTests(unittest.TestCase):
             self.assertTrue(pipeline.ensure_cloud_noise())
             self.assertFalse(pipeline.ensure_cloud_noise())
             meta = json.loads((textures / "tiling-noise.bgra.json").read_text())
-            self.assertEqual((meta["width"], meta["height"], meta["color_space"]), (1024, 1024, "srgb"))
-            bgra = np.fromfile(textures / "tiling-noise.bgra", np.uint8).reshape(1024, 1024, 4)
-            # R is the old fractal stretched 4x: its 4x4 means are the old texels.
-            means = bgra[:, :, 2].astype(float).reshape(256, 4, 256, 4).mean(axis=(1, 3))
+            self.assertEqual((meta["width"], meta["height"], meta["color_space"]), (2048, 2048, "srgb"))
+            bgra = np.fromfile(textures / "tiling-noise.bgra", np.uint8).reshape(2048, 2048, 4)
+            # R is the 1024 field tiled 2x2 (the renderer reads it at half its
+            # coordinates), and that field the old fractal stretched 4x: its
+            # 4x4 means are the old texels.
+            quarter = bgra[:1024, :1024, 2]
+            for y, x in ((0, 1024), (1024, 0), (1024, 1024)):
+                np.testing.assert_array_equal(bgra[y:y + 1024, x:x + 1024, 2], quarter)
+            means = quarter.astype(float).reshape(256, 4, 256, 4).mean(axis=(1, 3))
             self.assertGreater(float(np.corrcoef(means.ravel(), old.ravel().astype(float))[0, 1]), 0.99)
             self.assertLess(float(np.abs(means - old).mean()), 4.0)
             self.assertTrue(meta["source_object_path"].endswith(pipeline.CUMULUS_VERSION))
@@ -256,11 +261,11 @@ class DataPipelineTests(unittest.TestCase):
             self.assertLessEqual(set(meta), renderer_fields)
             # A texture with older cells (no marker: the lognormal cells and the
             # first-generation texture with R tiled 4x4) is replaced once.
-            tiled = bgra.copy(); tiled[:, :, 2] = np.tile(old, (4, 4))
+            tiled = bgra[:1024, :1024].copy(); tiled[:, :, 2] = np.tile(old, (4, 4))
             pipeline.preview(textures, "tiling-noise", tiled[:, :, 2::-1], "srgb", tiled[:, :, 3])
             self.assertTrue(pipeline.ensure_cloud_noise())
             self.assertFalse(pipeline.ensure_cloud_noise())
-            again = np.fromfile(textures / "tiling-noise.bgra", np.uint8).reshape(1024, 1024, 4)
+            again = np.fromfile(textures / "tiling-noise.bgra", np.uint8).reshape(2048, 2048, 4)
             np.testing.assert_array_equal(again, bgra)
 
     def test_brightness_temperatures_map_to_gmgsi_counts(self):

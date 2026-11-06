@@ -693,8 +693,23 @@ bool live_clouds() {
 // normal with mean 0.5 and sd 0.15 in the texture and independent of the
 // others, so a variance-preserving blend of them stays normal and the
 // observed cover can be cut at a normal quantile.
+// The noise texture is 2048 texels (a 208 km tile of cells at 0.1 km a
+// texel; at 1024 the 104 km repeat stamped a grid on polar and dawn cloud);
+// R is the 1024 field tiled 2x2. Users of R and the old scales multiply
+// their coordinates by this, so a 1024 texture of an older install and the
+// 2048 one read the same R and the same texel sizes.
+float noise_scale() {
+    return 1024.0 / float(textureSize(tiling_noise, 0).x);
+}
+
 vec4 cloud_noise4(vec3 n, float tile_km, vec2 offset, float bias) {
     vec3 p = n * (R_GROUND / tile_km);
+    // The tile repeats every tile_km along each projected axis: at 3-9 km a
+    // pixel the 104 km octave showed as rows of identical blocks along the
+    // parallels. A slow warp moves each repeat against its neighbours: every
+    // axis is shifted by both others (periods ~8-10 tiles, shear up to
+    // ~0.5), so in each projection plane both directions lose the period.
+    p += 0.35 * (sin(p.yzx * 0.61 + vec3(1.7, 4.1, 2.9)) + sin(p.zxy * 0.83 + vec3(5.3, 0.6, 3.8)));
     vec3 w = pow(abs(n), vec3(8.0));
     w /= w.x + w.y + w.z;
     vec4 s = w.x * texture(tiling_noise, p.yz + offset, bias)
@@ -738,14 +753,14 @@ float normal_quantile(float p) {
 // edge. Returns the field (mean 0.5), its sd at this pixel's mip, and the
 // field without the fine octave (the cloud tops' relief: shaded from the
 // fine octave, a pixel-scale grain made every top look like sand).
-const float CLOUD_TILE_KM = 104.0;
+const float CLOUD_TILE_KM = 104.0;      // per 1024 texels (0.1 km a texel)
 const float CLOUD_FINE_TILE_KM = 26.0;
 // Cirrus fibres are the coarse tile's alpha (stretched 6:1). Laid east-west
 // on the map, along the mostly zonal upper winds, they took a fetch with its
 // own gradients and 8 more registers (64 -> 72, the whole Earth pass's
 // occupancy); in the projections they run along the projection axes.
 vec3 cloud_field(vec3 n, float broken, float ice, float footprint_km) {
-    vec4 coarse = cloud_noise4(n, CLOUD_TILE_KM, vec2(0.0), 0.0);
+    vec4 coarse = cloud_noise4(n, CLOUD_TILE_KM / noise_scale(), vec2(0.0), 0.0);
     // Until the weather job has written the 1024 texel noise (a renderer
     // started on an older install's 256 texel gray texture), stand the old
     // fractal in for every channel, rescaled to mean 0.5 and sd 0.15: the
@@ -761,7 +776,7 @@ vec3 cloud_field(vec3 n, float broken, float ice, float footprint_km) {
     // Read 3.5 mips down (texels ~280 m, the lobes of a cumulus top):
     // finer, the octave frayed edges into specks a pixel wide at nadir,
     // salt rather than cloud.
-    vec4 fine = cloud_noise4(turn * n, CLOUD_FINE_TILE_KM, vec2(0.37, 0.71), 3.5);
+    vec4 fine = cloud_noise4(turn * n, CLOUD_FINE_TILE_KM / noise_scale(), vec2(0.37, 0.71), 3.5);
     if (legacy) fine.b = 0.5 + 1.19 * (fine.r - 0.247);
     float fibre = legacy ? 0.5 : coarse.a;
     // Weights: cells, fractal, fine fractal, fibres. Water cloud is cells
@@ -1123,15 +1138,15 @@ const float night_glow_top_radius = surface_radius * (1.0 + 400.0 / 6378.137);
 
 // Noise with an explicit LOD: derivatives are undefined inside the march.
 float aurora_noise(vec2 uv, vec2 tiling, float footprint_uv) {
-    float texels = footprint_uv * max(tiling.x, tiling.y) * float(textureSize(tiling_noise, 0).x);
-    return textureLod(tiling_noise, uv * tiling, max(log2(max(texels, 1.0e-6)), 0.0)).r;
+    float texels = footprint_uv * max(tiling.x, tiling.y) * 1024.0;
+    return textureLod(tiling_noise, uv * tiling * noise_scale(), max(log2(max(texels, 1.0e-6)), 0.0)).r;
 }
 
 // The noise texture's cells (G: domes of mixed sizes, normal-distributed,
 // mean 0.5, sd 0.15), for discrete structure the smooth fractal lacks.
 float aurora_cells(vec2 uv, vec2 tiling, float footprint_uv) {
-    float texels = footprint_uv * max(tiling.x, tiling.y) * float(textureSize(tiling_noise, 0).x);
-    return textureLod(tiling_noise, uv * tiling, max(log2(max(texels, 1.0e-6)), 0.0)).g;
+    float texels = footprint_uv * max(tiling.x, tiling.y) * 1024.0;
+    return textureLod(tiling_noise, uv * tiling * noise_scale(), max(log2(max(texels, 1.0e-6)), 0.0)).g;
 }
 
 // Smooth value noise on the sphere map, periodic in longitude; two octaves.
@@ -1504,8 +1519,8 @@ float flash_lumps(vec3 normal, float pixel_km) {
     float lumps = 0.0;
     for (int octave = 0; octave < 2; ++octave) {
         float tile_km = octave == 0 ? 160.0 : 45.0;
-        float lod = log2(max(3.0 * pixel_km * float(textureSize(tiling_noise, 0).x) / tile_km, 1.0));
-        vec3 p = normal * (R_GROUND / tile_km) + float(octave) * 0.37;
+        float lod = log2(max(3.0 * pixel_km * 1024.0 / tile_km, 1.0));
+        vec3 p = (normal * (R_GROUND / tile_km) + float(octave) * 0.37) * noise_scale();
         vec3 s = vec3(textureLod(tiling_noise, p.yz, lod).r,
                       textureLod(tiling_noise, p.zx, lod).r,
                       textureLod(tiling_noise, p.xy, lod).r);
@@ -1842,8 +1857,8 @@ void main() {
         if (water > 0.0) {
             // Mip 2 of the 256 texel fractal: four levels down in the 1024
             // texture that stretches it (two in the old one).
-            float calm_lod = log2(float(textureSize(tiling_noise, 0).x) / 64.0);
-            calm = clamp(1.0 + 1.5 * (textureLod(tiling_noise, map_uv * vec2(80.0, 160.0), calm_lod).r
+            const float calm_lod = 4.0;                      // log2(1024 / 64)
+            calm = clamp(1.0 + 1.5 * (textureLod(tiling_noise, map_uv * vec2(80.0, 160.0) * noise_scale(), calm_lod).r
                 - textureLod(tiling_noise, vec2(0.5), 16.0).r), 0.55, 1.45);
         }
         // Light scattered through a cloud makes no glint: the cloud's shadow
