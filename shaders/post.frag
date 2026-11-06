@@ -29,6 +29,7 @@ layout(push_constant) uniform PostFrame {
     vec4 sun_light;   // visible irradiance (pre-exposed), w in front
     vec4 moon;
     vec4 moon_light;
+    vec4 earth;       // camera-space direction to the centre, w angular radius
 } post;
 
 const float PI = 3.14159265;
@@ -105,6 +106,25 @@ vec3 source_glare(vec3 ray, vec2 pixel_ndc, vec4 source, vec4 light, float starb
 void main() {
     vec2 uv = in_uv;
     vec3 colour = min(textureLod(scene, uv, 0.0).rgb, vec3(65000.0));
+
+    // The Earth pass ray-traces the sphere one sample a pixel, so its limb
+    // was a hard step: against an aurora or airglow band a staircase, which
+    // crawls as the ISS moves. Within a pixel of the limb the pixel takes the
+    // ground's analytic coverage of it between its neighbours inside and out.
+    vec2 limb_xy = post.viewport.xy + uv * post.viewport.zw;
+    vec2 limb_ndc = vec2(2.0 * (limb_xy.x - post.projection.z) / post.canvas.z,
+                         2.0 * (post.projection.w - limb_xy.y) / post.canvas.w);
+    vec3 limb_ray = normalize(vec3(limb_ndc * post.projection.xy, 1.0));
+    float limb_px = (post.earth.w - acos(clamp(dot(limb_ray, post.earth.xyz), -1.0, 1.0)))
+        * post.canvas.w * 0.5 / post.projection.y;
+    vec2 limb_step = vec2(dFdx(limb_px), dFdy(limb_px));
+    if (post.earth.w > 0.0 && abs(limb_px) < 1.0 && dot(limb_step, limb_step) > 1.0e-6) {
+        // One texel toward the centre (where limb_px grows) and away.
+        vec2 inward = normalize(limb_step) / vec2(textureSize(scene, 0));
+        vec3 inside = limb_px > 0.0 ? colour : min(textureLod(scene, uv + inward, 0.0).rgb, vec3(65000.0));
+        vec3 outside = limb_px > 0.0 ? min(textureLod(scene, uv - inward, 0.0).rgb, vec3(65000.0)) : colour;
+        colour = mix(outside, inside, clamp(0.5 + limb_px, 0.0, 1.0));
+    }
 
     // Local adaptation, as for the Moon's disc: above 0.5 the luminance is
     // compressed toward 1.2 with the hue kept. At a night exposure the

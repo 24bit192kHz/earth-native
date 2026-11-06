@@ -35,6 +35,9 @@ pub(super) struct PostFrame {
     pub sun_light: [f32; 4],
     pub moon: [f32; 4],
     pub moon_light: [f32; 4],
+    /// Camera-space direction to the Earth's centre and its angular radius
+    /// (0: no limb antialiasing, another body or a pass without a scene).
+    pub earth: [f32; 4],
 }
 
 pub(super) struct PostPipeline {

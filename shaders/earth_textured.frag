@@ -1246,10 +1246,12 @@ vec3 aurora_emission(vec3 camera, vec3 ray, vec3 sun, float surface_hit) {
     // hundred km and needs ~10 samples; grazing limb rays keep 40.
     int steps = int(clamp(ceil((t1 - t0) * KM_PER_UNIT / 25.0), 10.0, 40.0));
     float dt = (t1 - t0) / float(steps);
-    // White-noise stratification that changes every frame: step banding
-    // becomes fine grain, like the camera's own noise, never a fixed pattern.
+    // White-noise stratification fixed per pixel: step banding becomes fine
+    // grain. Drawn anew every frame (until 2026-11-07) the grain flickered
+    // at the wallpaper's 8 fps as black pixels in the band: of the change
+    // between two frames 1 s apart, ~2/3 was the jitter, not the aurora.
     float time = frame.celestial_state.w;
-    float jitter = hash21(gl_FragCoord.xy * 0.713 + vec2(fract(time * 7.31) * 97.0, fract(time * 3.17) * 61.0));
+    float jitter = hash21(gl_FragCoord.xy * 0.713);
     float pixel_angle = 2.0 * frame.projection_tangents.y / frame.canvas_rect.w;
     float step_km = dt * KM_PER_UNIT;
     vec3 emission = vec3(0.0);

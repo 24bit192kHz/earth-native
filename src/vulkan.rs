@@ -3436,6 +3436,13 @@ fn camera_settings(uniforms: FrameUniforms, body_selector: f32, exposure: &Expos
             // eye's local adaptation (stars_textured.frag); so is its glare.
             moon_light: source(frame.celestial_moon_view,
                 moon_irradiance * (0.35 / (0.12 * f64::from(preexposure) * sun_irradiance)).min(1.0), false),
+            earth: {
+                let p = uniforms.camera_position;
+                let distance = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+                let centre = [-p[0] / distance.max(1.0e-6), -p[1] / distance.max(1.0e-6), -p[2] / distance.max(1.0e-6)];
+                let radius = if earth && distance > SCENE_EARTH_RADIUS { (SCENE_EARTH_RADIUS / distance).asin() } else { 0.0 };
+                to_camera([centre[0], centre[1], centre[2], radius])
+            },
             ..PostFrame::default()
         },
     }
