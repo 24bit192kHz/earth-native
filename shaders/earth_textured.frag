@@ -32,6 +32,8 @@ layout(set = 0, binding = 9) uniform sampler2D surface_normal_west;
 layout(set = 0, binding = 10) uniform sampler2D atmosphere_column;
 layout(set = 0, binding = 11) uniform sampler2D weather_fields;
 layout(set = 0, binding = 12) uniform sampler2D cloud_terrain_height;
+// Sodium share of street lighting per country (tools/lamp-map-bake).
+layout(set = 0, binding = 13) uniform sampler2D lamp_mix;
 // Atmosphere tables baked by src/sky.rs (keep the constants below in sync).
 layout(set = 0, binding = 17) uniform sampler2D sky_transmittance;
 layout(set = 0, binding = 18) uniform sampler2D sky_multiscatter;
@@ -1001,17 +1003,22 @@ float city_glow_at(vec2 map_uv, float lod) {
     return nasa_glow(textureLod(night_emission, map_uv, lod).r);
 }
 
-// Share of city light that is high-pressure sodium. Street lighting has
-// largely moved to white LEDs (the US, Europe, East Asia, and India's
-// national LED programme), and ISS night footage of the 2020s reads
-// white with a warm cast nearly everywhere. Black Marble cannot tell lamp
-// types apart, so one global share keeps that warm cast.
-const float SODIUM_SHARE = 0.15;
+// Share of city light that is high-pressure sodium, per country, for the
+// era of the ISS night photographs the look follows (2016-2020): orange over
+// the Middle East, North Africa's coasts, South Asia, southern Europe and
+// Latin America, white LED over East Asia, mixed in North America and
+// northern Europe. Measured from that footage for the Gulf (0.9), Egypt
+// (0.25), East Asia (0.1-0.2) and Italy (0.75), estimated elsewhere
+// (tools/lamp-map-bake); one global share (0.15) drew every city cream.
+float sodium_share(vec2 map_uv) {
+    return textureLod(lamp_mix, map_uv, 0.0).r;
+}
 // The same lamps seen diffused through air or cloud: scattering treats every
-// colour alike, so a lit cloud deck keeps the lamps' mixed colour, the
-// cream-white of 2024-26 ISS footage (R/G ~1.1, B/G ~0.8), not a sodium
-// orange.
-const vec3 DIFFUSE_LAMP = vec3(1.0, 0.90, 0.76);
+// colour alike, so a lit deck keeps the local lamps' mixed colour (the mid-
+// brightness LED and sodium colours below).
+vec3 diffuse_lamp(float sodium) {
+    return mix(vec3(0.90, 0.935, 0.95), vec3(1.0, 0.53, 0.16), sodium);
+}
 
 // Aurora shell: emission lives between 90 and 400 km.
 const float aurora_top_radius = surface_radius * (1.0 + 400.0 / 6378.137);
@@ -1747,14 +1754,18 @@ void main() {
             // In radiance (VIIRS-like): suburbs 10-50 nW (0.4-2), dense
             // cores 100-400 (4-16).
             float bright = night_log_radiance() ? smoothstep(0.8, 6.0, lights) : smoothstep(0.02, 0.25, lights);
-            vec3 sodium_lamp = mix(vec3(1.0, 0.42, 0.08), vec3(1.0, 0.64, 0.24), bright);
+            // (Sodium cores stay orange-yellow: brighter, not whiter; a camera
+            // turns them yellow-white only by clipping, which the night
+            // highlight compression in post.frag now avoids.)
+            vec3 sodium_lamp = mix(vec3(1.0, 0.42, 0.08), vec3(1.0, 0.58, 0.18), bright);
             vec3 led_lamp = mix(vec3(0.80, 0.90, 1.0), vec3(1.0, 0.97, 0.90), bright);
-            vec3 city = mix(led_lamp, sodium_lamp, SODIUM_SHARE) * lights;
+            float sodium = sodium_share(map_uv);
+            vec3 city = mix(led_lamp, sodium_lamp, sodium) * lights;
             // Light scattered by the air over a city: a faint wide halo.
             float texture_width = float(textureSize(night_emission, 0).x);
             float narrow = city_glow_at(map_uv, max(log2(texture_width * 0.0044), 0.0));
             float wide = city_glow_at(map_uv, max(log2(texture_width * 0.0120), 0.0));
-            city += DIFFUSE_LAMP * (narrow * 0.06 + wide * 0.04);
+            city += diffuse_lamp(sodium) * (narrow * 0.06 + wide * 0.04);
             ground += city * CITY_RADIANCE * night * night_gain(mu_sun);
             if (METER_MODE == 1) meter_city = dot(city, vec3(0.2126, 0.7152, 0.0722)) * CITY_RADIANCE * night;
         }
@@ -1872,7 +1883,7 @@ void main() {
                 // (Black Marble's plateau is <= 1, where the 1.4 power only
                 // trims faint fog; VIIRS radiance is used as it is.)
                 float under_lights = night_log_radiance() ? city_signal_cloud : pow(city_signal_cloud, 1.4);
-                vec3 city_cloud = DIFFUSE_LAMP * ((1.0 - 0.8 * cloud_albedo) * under_lights)
+                vec3 city_cloud = diffuse_lamp(sodium_share(cloud_uv)) * ((1.0 - 0.8 * cloud_albedo) * under_lights)
                     * cloud_night * CITY_RADIANCE * night_gain(cloud_mu);
                 cloud_colour += city_cloud;
                 if (METER_MODE == 1) meter_city_cloud = dot(city_cloud, vec3(0.2126, 0.7152, 0.0722));

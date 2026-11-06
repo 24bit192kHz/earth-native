@@ -1,0 +1,15 @@
+{
+  "width": 512,
+  "height": 256,
+  "pixel_format": "bgra8",
+  "layout": "equirectangular",
+  "origin": "top_left",
+  "meaning": "high-pressure sodium share of street lighting, 2016-2020 (estimate)",
+  "source": "Natural Earth 1:50m admin-0; table in tools/lamp-map-bake",
+  "countries": {
+    "measured": 10,
+    "estimated": 101,
+    "subregion": 125,
+    "default": 6
+  }
+}

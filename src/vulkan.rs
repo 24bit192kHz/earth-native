@@ -55,6 +55,9 @@ const REFERENCE_RING_RADIUS: f32 = SCENE_EARTH_RADIUS * (136_775.0 / 60_268.0) +
 const STAR_PANORAMA_FORMAT: vk::Format = vk::Format::B8G8R8A8_SRGB;
 const STAR_PANORAMA_BC1_FORMAT: vk::Format = vk::Format::BC1_RGB_SRGB_BLOCK;
 const LINEAR_PREVIEW_FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
+/// tools/lamp-map-bake output (assets/lamp-mix.bgra).
+const LAMP_MIX_WIDTH: u32 = 512;
+const LAMP_MIX_HEIGHT: u32 = 256;
 // Offline block-compressed NASA previews (see NativeRenderer/bcn.py).
 const PREVIEW_BC3_SRGB_FORMAT: vk::Format = vk::Format::BC3_SRGB_BLOCK;
 const PREVIEW_BC3_LINEAR_FORMAT: vk::Format = vk::Format::BC3_UNORM_BLOCK;
@@ -1035,6 +1038,9 @@ struct PinnedDayColorTextures {
     /// Observed sub-8 km cloud structure (binding 5, in the slot of the
     /// authored cloud map's second layer, unused by the NASA material).
     cloud_detail: Option<PinnedBgraTexture>,
+    /// Sodium share of street lighting per country (binding 13, static,
+    /// tools/lamp-map-bake).
+    lamp_mix: PinnedBgraTexture,
     /// False while a non-Earth body is selected: bindings 1-9/11/12 carry
     /// 1x1 fallbacks; the procedural path never binds this set off-Earth.
     earth_resident: bool,
@@ -4735,7 +4741,8 @@ impl PinnedDayColorTextures {
         // Weather uploads own binding 11 and must never replace authored clouds.
         let weather = self.weather_fields.as_ref().unwrap_or(&self.cloud_a);
         let height = self.cloud_height.as_ref().unwrap_or(&self.height);
-        let infos = [weather, height].map(|texture| vk::DescriptorImageInfo::default()
+        // Binding 13 (the lamp mix) is static, written here with the rest.
+        let infos = [weather, height, &self.lamp_mix].map(|texture| vk::DescriptorImageInfo::default()
             .sampler(texture.sampler).image_view(texture.view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL));
         let writes: Vec<_> = infos.iter().enumerate().map(|(index, info)|
@@ -4753,6 +4760,12 @@ impl PinnedDayColorTextures {
         let mapped = source.map_payload()?;
         self.cloud_height = Some(PinnedBgraTexture::create_from_preview(device, &self.resources, LINEAR_PREVIEW_FORMAT, vk::SamplerAddressMode::REPEAT, &source, mapped.bytes(), "authored cloud terrain height")?);
         Ok(())
+    }
+
+    fn lamp_mix_texture(device: &Device, resources: &StarTextureResources) -> RendererResult<PinnedBgraTexture> {
+        PinnedBgraTexture::create(device, resources, LINEAR_PREVIEW_FORMAT,
+            vk::SamplerAddressMode::REPEAT, LAMP_MIX_WIDTH, LAMP_MIX_HEIGHT,
+            include_bytes!("../assets/lamp-mix.bgra"), "street-lamp sodium share")
     }
 
     fn atmosphere_lut(device: &Device, resources: &StarTextureResources) -> RendererResult<PinnedBgraTexture> {
@@ -5099,6 +5112,13 @@ impl PinnedDayColorTextures {
                 return Err(error);
             }
         }
+        let lamp_mix = match Self::lamp_mix_texture(device, resources) {
+            Ok(texture) => texture,
+            Err(error) => {
+                unsafe { for texture in textures { texture.destroy(device); } }
+                return Err(error);
+            }
+        };
         let descriptor_set = match allocate_texture_descriptor_set(device, resources) {
             Ok(set) => set,
             Err(error) => {
@@ -5136,6 +5156,7 @@ impl PinnedDayColorTextures {
             cloud_height: None,
             cloud_props: None,
             cloud_detail: None,
+            lamp_mix,
             descriptor_set,
             earth_resident: true,
         };
@@ -5734,6 +5755,7 @@ impl PinnedDayColorTextures {
             cloud_height: None,
             cloud_props: None,
             cloud_detail: None,
+            lamp_mix: Self::lamp_mix_texture(device, resources)?,
             descriptor_set,
             earth_resident: true,
         };
@@ -5763,6 +5785,7 @@ impl PinnedDayColorTextures {
         self.desert_cloud_mask.destroy(device);
         self.height.destroy(device);
         self.atmosphere.destroy(device);
+        self.lamp_mix.destroy(device);
         if let Some(texture) = &self.weather_fields { texture.destroy(device); }
         if let Some(texture) = &self.cloud_height { texture.destroy(device); }
         if let Some(texture) = &self.cloud_props { texture.destroy(device); }

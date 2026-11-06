@@ -205,9 +205,18 @@ lunar shadow falls over Mexico and Texas as in the DSCOVR/EPIC image of that day
   ~32-36 % in 2024-26 footage), while cores, airports and industry rise
   4-16× above them as VIIRS measures, and Chicago's mile grid of arterials
   shows through a 40° lens. Black Marble is decoded with a gentler curve
-  than sRGB at the faint end (exponent 1.6). Lamps are mostly white LED with a 15 % sodium share;
-  light diffused by air or cloud (the halo over a city, low cloud lit from
-  below) keeps the lamps' cream-white mix, never a sodium orange. City light
+  than sRGB at the faint end (exponent 1.6). Lamp colour follows a per-country
+  sodium share for the era of the ISS night photographs the look follows
+  (2016-2020; assets/lamp-mix.bgra from tools/lamp-map-bake on Natural
+  Earth borders): measured from cosma. footage for the Gulf (0.9, lit
+  red/green 1.6-1.9), Egypt (0.25), East Asia (0.1-0.2) and Italy (0.75),
+  estimated by country and subregion elsewhere, so the Gulf and India read
+  orange, China white and Egypt a white-green mix (one global 15 % share
+  drew every city cream). Light diffused by air or cloud (the halo over a
+  city, low cloud lit from below) keeps the local lamps' mixed colour.
+  Rendered lights stay less saturated than the footage's (Gulf blue/green
+  0.61 against 0.31-0.36): the film curve compresses each channel, which
+  pulls a bright red channel toward white. City light
   under a cloud comes through it at the light map's own ~1 km (about the
   cloud's thickness), dimmed by what the cloud reflects back down
   (1 − 0.8 × albedo); blurred over 48 and 176 km, as before 2026-11-06, it

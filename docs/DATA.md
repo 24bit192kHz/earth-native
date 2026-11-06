@@ -169,6 +169,14 @@ or more and infrared below. 0 marks texels without imagery (beyond 72° of
 latitude, outside the disks, a satellite that was down), where the renderer
 keeps its noise. `EARTH_NATIVE_NO_CLOUD_DETAIL=1` skips the step.
 
+**Street-lamp mix.** `assets/lamp-mix.bgra` (512×256, 0.7°, compiled into the
+binary) holds the share of street lighting that is high-pressure sodium per
+country for 2016-2020, the era of the ISS night photographs the look follows.
+`tools/lamp-map-bake --countries ne_50m_admin_0_countries.geojson --out
+assets/lamp-mix.bgra` rasterises the table in the tool (a few values measured
+from cosma. footage, the rest estimated) onto Natural Earth 1:50m borders
+(public domain). No global lamp-type survey exists; treat it as an estimate.
+
 **Thin cloud veil.** The same hour's GOES-19 and GOES-18 cloud optical depth
 (`ABI-L2-CODF`, 640 nm, 4 km, daytime algorithm; NOAA open data on AWS,
 `noaa-goes19` and `noaa-goes18`, ~7 MB a full disk) is regridded by
