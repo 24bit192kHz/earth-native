@@ -1682,6 +1682,11 @@ void main() {
     vec2 map_uv = sphere_uv(earth_normal);
     vec2 map_dx = dFdx(map_uv);
     vec2 map_dy = dFdy(map_uv);
+    // U wraps at the antimeridian: fold the jump here for every reader. The
+    // sea ice and snow reads took it unfolded, chose the coarsest mip there
+    // and drew a dashed line of open water along 180 degrees (Ross Sea).
+    map_dx.x -= round(map_dx.x);
+    map_dy.x -= round(map_dy.x);
     float atmosphere_t0, atmosphere_t1;
     bool in_air = sphere_span(camera, ray, atmosphere_radius, atmosphere_t0, atmosphere_t1) && atmosphere_t1 > 0.0;
     if (!in_air && sphere_intersection(camera, ray, night_glow_top_radius) < 0.0) {
@@ -1735,8 +1740,18 @@ void main() {
         vec3 normal = earth_normal;
         float r_ground = R_GROUND;
         vec4 day_material = sample_day_material(map_uv, map_dx, map_dy);
+        // The map's rows converge on the poles: column-to-column differences
+        // (1.5-2.5 % in the source) became radial spokes, and the relief's
+        // tangent frame degenerates there (a dark disk at the South Pole).
+        // Within 1.5 degrees the ground fades to the plain sphere normal and
+        // the Antarctic plateau to its own mean (linear 0.88 grey).
+        // (The last rows hold no data and read as water: a dark sea in the
+        // middle of the ice sheet. The South Pole cap is land.)
+        float pole = smoothstep(0.99966, 0.999994, abs(normal.z));
+        float south_cap = pole * step(normal.z, 0.0);
+        day_material = mix(day_material, vec4(0.88, 0.88, 0.88, 0.0), south_cap);
         float water = day_material.a;
-        vec3 shading_normal = relief_normal(normal, map_uv, map_dx, map_dy);
+        vec3 shading_normal = normalize(mix(relief_normal(normal, map_uv, map_dx, map_dy), normal, pole));
         float mu_sun = dot(normal, sun);
         float mu_moon = dot(normal, moon);
         lit_ground = mu_sun > -0.16;
