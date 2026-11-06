@@ -240,10 +240,17 @@ def bake_night_radiance(viirs, work):
     mark(path, key)
     return np.memmap(path, np.float32, "r", shape=(HEIGHT, WIDTH))
 
-SETTLE_SIGMA = 1.5      # texels (~0.8 km at 30 deg): the neighbourhood whose light follows its buildings
-SETTLE_FLOOR = 0.15     # share of the light kept where it was (roads, yards, sky glow)
+# The neighbourhood whose dim light follows its buildings, and the share of
+# it kept where observed (roads, yards, sky glow). 1.5 texels and 0.15 left
+# northern India a carpet against "The Blue Pearl III" (pixels at 3-10 % of
+# the peak 14 % against 9-11 %; 95th percentile 0.083 of the 99.5th against
+# 0.060-0.068); 3 texels (~1.6 km at 30 deg) and 0.02 give 11 % and 0.066,
+# and the Nile valley's lit width at 25.7 N 7 -> 4 km. Cities, built up
+# everywhere, and light above SETTLE_BRIGHT are unchanged.
+SETTLE_SIGMA = 3.0      # texels
+SETTLE_FLOOR = 0.02
 SETTLE_BRIGHT = (40.0, 160.0)  # nW: a texel's light above this stays where observed
-SETTLE_ORPHAN = (0.002, 0.008)  # built-up share: none within 0.8 km below the first, a town within 2.5 km above their sum
+SETTLE_ORPHAN = (0.002, 0.008)  # built-up share: none within SETTLE_SIGMA (~1.6 km) below the first, a town within 3 SETTLE_SIGMA (~5 km) above their sum
 SETTLE_EPS = 0.005      # built-up share every texel counts with (unmapped buildings; 0.02 left the Nile fields at 0.6-0.8 of their light)
 
 def gaussian_kernel(sigma):
@@ -273,7 +280,7 @@ def settle_band(v, B):
     is: a city built up everywhere keeps its streets and cores, and light with
     no buildings near (flares, mines, ships) stays where observed. Where the
     weights vary, a valley's light gathers on its villages and its sum over
-    ~2.5 km stays the observed one."""
+    3 SETTLE_SIGMA (~5 km) stays the observed one."""
     # Bright texels keep their light where observed: their 0.5 km structure is
     # real, and refinery, flare and port light is not where the buildings are
     # (in the Rumaila oil field a 10 %-built texel among flares collected
@@ -288,9 +295,9 @@ def settle_band(v, B):
     settled = gathered * blur_band(moving, wide) / np.maximum(blur_band(gathered, wide), 1e-9)
     # Blooming: the product spreads a settlement's light a few km over empty
     # ground (a grey skirt beside the Nile valley the footage does not show).
-    # Light with nothing built within ~0.8 km but buildings within ~2.5 km is
+    # Light with nothing built within SETTLE_SIGMA but buildings within 3x it is
     # carried onto them (m G*(light / G*m): exact in total); light with
-    # nothing built within ~2.5 km (desert roads, flares) stays.
+    # nothing built within 3 SETTLE_SIGMA (desert roads, flares) stays.
     near = blur_band(B, wide) - SETTLE_EPS
     alone = 1.0 - np.clip((local - SETTLE_EPS) / SETTLE_ORPHAN[0], 0.0, 1.0)
     by_town = np.clip((near - SETTLE_ORPHAN[0]) / SETTLE_ORPHAN[1], 0.0, 1.0)
@@ -304,7 +311,7 @@ def settle_radiance(mip0, built_path, work, radiance_key):
     Nile where ISS night photographs show separate villages between dark
     fields. The built-up share of GHSL 2020 (tools/settlement-grid-bake)
     says where the buildings are; settle_band moves each texel's light onto
-    them within ~0.8 km. Cities, built up everywhere, are unchanged."""
+    them within SETTLE_SIGMA (~1.6 km). Cities, built up everywhere, are unchanged."""
     path = work / "night-mip0-settled.f32"
     # Keyed on both inputs and on settle_band itself, so a different radiance
     # or formula never reuses an old result.

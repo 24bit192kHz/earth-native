@@ -213,7 +213,10 @@ lunar shadow falls over Mexico and Texas as in the DSCOVR/EPIC image of that day
   Without the feed, the NASA composite is shown as it is.
 - **Night:** VIIRS-like 2025 annual radiance (Chen et al., version 2) at
   ~0.5 km (stored 65536×32768 as log2 radiance), its light moved onto the
-  buildings of the JRC settlement layer (GHSL 2020, 90 m) within ~0.8 km:
+  buildings of the JRC settlement layer (GHSL 2020, 90 m) within ~1.6 km
+  (~0.8 km and 15 % left in place until 2026-11-06 left northern India a
+  carpet: pixels at 3-10 % of the peak 14 % against "The Blue Pearl III"'s
+  9-11 %, now 11 %):
   the product's blur merges a farmed valley's villages into one lit strip,
   where ISS night photographs show villages between dark fields (cities,
   built up everywhere, are unchanged). Black Marble 2016 (an

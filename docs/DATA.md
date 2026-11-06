@@ -101,9 +101,9 @@ JRC Global Human Settlement Layer says where the buildings are
 ~3 GB, © European Union 2023, CC BY 4.0). `tools/settlement-grid-bake` sums
 it onto a 131072×65536 grid as each cell's built-up share (17 GB float16,
 ~20 minutes); `night-viirs-bake --settlements` then scales each texel's light
-by its built-up share over its neighbourhood's (~0.8 km; 15 % of the weight
+by its built-up share over its neighbourhood's (~1.6 km; 2 % of the weight
 uniform for roads and yards, 0.5 % counted everywhere for unmapped
-buildings) and renormalises to the observed light over ~2.5 km. Only light
+buildings) and renormalises to the observed light over ~5 km. Only light
 below 40-160 nW moves: brighter texels stay as observed, since refinery,
 flare and port light is not where the buildings are (in the Rumaila oil
 field near Basra one 10 %-built texel among flares had collected their
