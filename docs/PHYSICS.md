@@ -18,7 +18,12 @@ Everything below runs in the fragment shaders `shaders/earth_textured.frag`
   subsolar point moves at its own solar-day rate (checked in tests: Jupiter
   ~36°/h, Uranus ~21°/h, Neptune ~22°/h, Venus and the Moon < 1°/h).
 - **ISS:** the Earth camera can follow the ISS, propagated with SGP4 from
-  CelesTrak elements.
+  CelesTrak elements. The renderer's Earth is a sphere whose maps are laid
+  out by geodetic latitude as the angle and whose local vertical is the
+  sphere normal there, the direction the ellipsoid normal really has; the
+  ISS is placed at SGP4's geodetic latitude on it. (Until 2026-11-06 it took
+  the geocentric angle of its position vector, which put the ground under it
+  up to 0.18°, ~20 km, toward the equator.)
 
 Verified against JPL Horizons (2026-09-27 17:58:10 UTC):
 

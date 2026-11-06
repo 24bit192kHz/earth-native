@@ -91,9 +91,8 @@ impl IssTracker {
             let total = seconds as i128 * 1_000_000 + microseconds as i128 + offset_us as i128;
             let (s, us) = (total.div_euclid(1_000_000) as i64, total.rem_euclid(1_000_000) as i32);
             let position = orbit.propagate_unix_utc(s, us).ok()?;
-            let latitude = geocentric_latitude(position.latitude_radians, position.altitude_kilometres);
             let radius_km = crate::sky::GROUND_KM + position.altitude_kilometres;
-            let direction = scene_direction(latitude, position.longitude_radians);
+            let direction = map_direction(position.latitude_radians, position.longitude_radians);
             Some((direction.map(|v| v * radius_km), position.altitude_kilometres))
         };
         let (before, _) = sample(orbit, -500_000)?;
@@ -201,9 +200,9 @@ impl IssTracker {
         match (current, next) {
             (Ok(current), Ok(next)) => {
                 self.previous_direction =
-                    asset_direction(geocentric_latitude(current.latitude_radians, current.altitude_kilometres), current.longitude_radians);
+                    asset_direction(current.latitude_radians, current.longitude_radians);
                 self.next_direction =
-                    asset_direction(geocentric_latitude(next.latitude_radians, next.altitude_kilometres), next.longitude_radians);
+                    asset_direction(next.latitude_radians, next.longitude_radians);
                 self.sampled_second = Some(seconds);
                 self.last_error = None;
             }
@@ -405,18 +404,21 @@ pub(crate) fn unix_utc_timestamp(now: SystemTime) -> Option<(i64, i32)> {
     Some((i64::try_from(seconds).ok()?, microseconds as i32))
 }
 
-// SGP4 reports WGS72 geodetic latitude and height. Convert the actual satellite
-// position, including altitude, before using its geocentric radial direction.
-fn geocentric_latitude(latitude: f64, altitude_km: f64) -> f64 {
-    let flattening = 1.0 / 298.26;
-    let eccentricity_sq = flattening * (2.0 - flattening);
-    let n = 6378.135 / (1.0 - eccentricity_sq * latitude.sin().powi(2)).sqrt();
-    ((n * (1.0 - eccentricity_sq) + altitude_km) * latitude.sin())
-        .atan2((n + altitude_km) * latitude.cos())
+// The renderer's Earth is a sphere whose maps (Blue Marble, GMGSI, the
+// weather grids: all geodetic latitude) are laid out by angle, and whose
+// local vertical is the sphere normal at that angle: the direction of the
+// true ellipsoid normal, which is what geodetic latitude measures. A point
+// over the ground, the ISS included, therefore sits at its geodetic
+// latitude, as SGP4 reports it. Converted to the geocentric angle of its
+// position vector (as until 2026-11-06), the ISS stood up to 0.18 degrees
+// (~20 km at 45 degrees) equatorward of its true nadir over the maps.
+fn map_direction(latitude: f64, longitude: f64) -> [f64; 3] {
+    scene_direction(latitude, longitude)
 }
 
-/// Unit vector of a geocentric latitude/longitude in the renderer's Earth
-/// frame: ECEF with Y negated (the equirectangular maps grow U westward).
+/// Unit vector of a latitude/longitude, latitude taken as the sphere angle,
+/// in the renderer's Earth frame: ECEF with Y negated (scene longitude is
+/// mirrored; the equirectangular maps' U still grows with east longitude).
 pub fn scene_direction(latitude: f64, longitude: f64) -> [f64; 3] {
     [latitude.cos() * longitude.cos(), -latitude.cos() * longitude.sin(), latitude.sin()]
 }
@@ -472,6 +474,26 @@ mod tests {
         // ~7.66 km/s inertial, minus up to ~0.45 km/s of Earth rotation.
         assert!((7.0..7.8).contains(&state.ground_speed_km_s), "{}", state.ground_speed_km_s);
         assert!(state.velocity.dot(state.position.normalized()).abs() < 0.01);
+    }
+
+    #[test]
+    fn onboard_camera_sits_over_sgp4_geodetic_latitude() {
+        // SGP4 (embedded TLE) -> onboard camera: its sphere angle must be the
+        // geodetic latitude SGP4 reports (the maps' convention), not the
+        // geocentric angle of the position vector.
+        let mut tracker = IssTracker::new();
+        let epoch = tracker.tle_epoch_unix_seconds().expect("embedded TLE");
+        for minutes in [0_i64, 13, 27, 41, 66] {
+            let t = epoch + minutes * 60;
+            let state = tracker.onboard_state(t, 0).expect("state");
+            let geodetic = tracker.orbit.as_mut().expect("orbit").propagate_unix_utc(t, 0).expect("propagate");
+            let p = state.position;
+            let latitude = (f64::from(p.z) / f64::from(p.length())).asin();
+            let longitude = (-f64::from(p.y)).atan2(f64::from(p.x));
+            assert!((latitude - geodetic.latitude_radians).abs() < 2.0e-6, "{minutes}: {latitude} vs {}", geodetic.latitude_radians);
+            let dlon = (longitude - geodetic.longitude_radians + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+            assert!(dlon.abs() < 2.0e-6, "{minutes}: {longitude} vs {}", geodetic.longitude_radians);
+        }
     }
 
     #[test]
@@ -599,12 +621,16 @@ mod tests {
     }
 
     #[test]
-    fn sgp4_geodetic_conversion_includes_satellite_altitude() {
-        let phi = std::f64::consts::FRAC_PI_4;
-        let surface = geocentric_latitude(phi, 0.0);
-        let iss = geocentric_latitude(phi, 420.0);
-        assert!((surface.to_degrees() - 44.80758).abs() < 0.0001);
-        assert!(surface < iss && iss < phi);
-        assert_eq!(geocentric_latitude(0.0, 420.0), 0.0);
+    fn iss_stands_over_its_geodetic_nadir_on_the_maps() {
+        // The maps are laid out by geodetic latitude as the sphere angle, so
+        // the onboard camera's direction must carry SGP4's geodetic latitude
+        // unchanged (a geocentric conversion put it ~20 km equatorward).
+        for degrees in [-51.6_f64, -30.0, 0.0, 30.9, 45.0, 51.6] {
+            let d = map_direction(degrees.to_radians(), -71.0_f64.to_radians());
+            let latitude = d[2].asin().to_degrees();
+            assert!((latitude - degrees).abs() < 1.0e-9, "{degrees}: {latitude}");
+            let longitude = (-d[1]).atan2(d[0]).to_degrees();
+            assert!((longitude + 71.0).abs() < 1.0e-9);
+        }
     }
 }
