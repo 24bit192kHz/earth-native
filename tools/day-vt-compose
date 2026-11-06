@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Compose the base level of a day VT at twice the resolution of the current
+one, for `earth-bake graft-vt`.
+
+Usage: day-vt-compose --old OLD0.rgba --tiles DIR --out NEW0.rgba [--workers 12]
+  OLD0.rgba  current level 0 (65536x32768 RGBA, sRGB, alpha = water), from
+             `earth-bake decode-vt-mip`
+  DIR        EOX Sentinel-2 cloudless zoom-8 tiles (tools/s2-fetch)
+  NEW0.rgba  131072x65536 RGBA written in place (34 GB)
+
+In linear light: new = up2(old) + land * (S2 - up2(down2(S2))). The current
+map keeps every colour and the coastline at its own scale (so the copied
+coarser levels agree with the new base and nothing pops while zooming), and
+Sentinel-2 adds only the detail finer than the current texel: fields,
+streets of villages, river banks, ridges. Water (alpha), missing tiles and
+Sentinel-2's no-data black get none. up2 is the bilinear 2x upsample at texel
+centres; down2 the 2x2 mean.
+"""
+import argparse, os
+from concurrent.futures import ProcessPoolExecutor
+import numpy as np
+from PIL import Image
+
+W0, H0 = 65536, 32768
+W1, H1 = 2 * W0, 2 * H0
+BR, BC = 512, 8192          # block of new texels (rows, columns)
+HALO = 4                    # new texels around a block
+LIN = ((np.arange(256) / 255.0 + 0.055) / 1.055) ** 2.4
+LIN[:11] = np.arange(11) / 255.0 / 12.92
+LIN = LIN.astype(np.float32)
+
+def to_srgb(x):
+    x = np.clip(x, 0.0, 1.0)
+    s = np.where(x <= 0.0031308, 12.92 * x, 1.055 * np.power(x, 1 / 2.4) - 0.055)
+    return np.round(s * 255.0).astype(np.uint8)
+
+def up2(a):
+    """Bilinear 2x upsample at texel centres along both axes (edges clamped)."""
+    def axis(x, ax):
+        x = np.moveaxis(x, ax, 0)
+        prev = np.concatenate([x[:1], x[:-1]]); nxt = np.concatenate([x[1:], x[-1:]])
+        even = 0.25 * prev + 0.75 * x; odd = 0.75 * x + 0.25 * nxt
+        out = np.empty((2 * x.shape[0],) + x.shape[1:], x.dtype); out[0::2] = even; out[1::2] = odd
+        return np.moveaxis(out, 0, ax)
+    return axis(axis(a, 0), 1)
+
+def down2(a):
+    return 0.25 * (a[0::2, 0::2] + a[1::2, 0::2] + a[0::2, 1::2] + a[1::2, 1::2])
+
+def block(args):
+    old_path, tiles, out_path, r0, c0 = args
+    old = np.memmap(old_path, np.uint8, "r", shape=(H0, W0, 4))
+    out = np.memmap(out_path, np.uint8, "r+", shape=(H1, W1, 4))
+    h = HALO // 2                                          # old texels of halo
+    orow = np.clip(np.arange(r0 // 2 - h, (r0 + BR) // 2 + h), 0, H0 - 1)
+    ocol = np.arange(c0 // 2 - h, (c0 + BC) // 2 + h) % W0
+    o = np.asarray(old[orow[0]:orow[-1] + 1][:, ocol] if orow[-1] - orow[0] + 1 == len(orow) else old[orow][:, ocol])
+    base = up2(LIN[o[..., :3]])                            # new texels incl. 2*h halo
+    alpha = up2(o[..., 3].astype(np.float32))
+    land = np.clip(1.0 - alpha / 255.0, 0.0, 1.0)
+    # Sentinel-2 over the block plus halo
+    nr, nc = base.shape[:2]
+    s2 = np.zeros((nr, nc, 3), np.float32); valid = np.zeros((nr, nc), bool)
+    rows = np.arange(r0 - HALO, r0 + BR + HALO); cols = np.arange(c0 - HALO, c0 + BC + HALO)
+    have_any = False
+    for tr in range(max(rows[0], 0) // 256, min(rows[-1], H1 - 1) // 256 + 1):
+        for tc in range(cols[0] // 256, cols[-1] // 256 + 1):
+            p = f"{tiles}/{tr}/{tc % (W1 // 256)}.jpg"
+            if not os.path.exists(p):
+                continue
+            try:
+                t = np.asarray(Image.open(p).convert("RGB"))
+            except OSError:
+                continue
+            if t.shape != (256, 256, 3):
+                continue
+            have_any = True
+            y0, x0 = tr * 256 - rows[0], tc * 256 - cols[0]
+            ys, xs = slice(max(y0, 0), min(y0 + 256, nr)), slice(max(x0, 0), min(x0 + 256, nc))
+            ts = t[ys.start - y0:ys.stop - y0, xs.start - x0:xs.stop - x0]
+            s2[ys, xs] = LIN[ts]
+            valid[ys, xs] = ts.max(axis=-1) > 2                # no-data black
+    if have_any:
+        detail = s2 - up2(down2(s2))
+        # a texel whose 2x2 parent is not fully valid gets no detail
+        v = valid.astype(np.float32); v = up2(down2(v)) > 0.999
+        new = base + (land * v)[..., None] * detail
+    else:
+        new = base
+    inner = (slice(HALO, HALO + BR), slice(HALO, HALO + BC))
+    rgba = np.empty((BR, BC, 4), np.uint8)
+    rgba[..., :3] = to_srgb(new[inner]); rgba[..., 3] = np.round(np.clip(alpha[inner], 0, 255)).astype(np.uint8)
+    out[r0:r0 + BR, c0:c0 + BC] = rgba
+    out.flush()
+    return have_any
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--old", required=True); ap.add_argument("--tiles", required=True); ap.add_argument("--out", required=True)
+    ap.add_argument("--workers", type=int, default=12); ap.add_argument("--rows", help="r0:r1 new-row range (test)")
+    ap.add_argument("--cols", help="c0:c1 new-column range (test)")
+    a = ap.parse_args()
+    if not os.path.exists(a.out) or os.path.getsize(a.out) != W1 * H1 * 4:
+        with open(a.out, "wb") as f:
+            f.truncate(W1 * H1 * 4)
+    rr = range(0, H1, BR) if not a.rows else range(*(int(x) for x in a.rows.split(":")), BR)
+    cc = range(0, W1, BC) if not a.cols else range(*(int(x) for x in a.cols.split(":")), BC)
+    jobs = [(a.old, a.tiles, a.out, r0, c0) for r0 in rr for c0 in cc]
+    n = 0
+    with ProcessPoolExecutor(a.workers) as pool:
+        for i, land in enumerate(pool.map(block, jobs, chunksize=4), 1):
+            n += land
+            if i % 128 == 0:
+                print(f"{i}/{len(jobs)} blocks ({n} with Sentinel-2)", flush=True)
+    print(f"done: {len(jobs)} blocks, {n} with Sentinel-2 detail", flush=True)
+
+if __name__ == "__main__":
+    main()

@@ -35,8 +35,9 @@ use earthvt::{
 use rayon::prelude::*;
 
 mod gpu_bc7;
+mod graft;
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const SOURCE_TILE: usize = 21_600;
 const COLUMNS: [char; 4] = ['A', 'B', 'C', 'D'];
@@ -83,6 +84,8 @@ fn run() -> Result<()> {
             vt_width(&args)?,
             args.flag("--gpu"),
         ),
+        "decode-vt-mip" => graft::decode_vt_mip(Path::new(args.required("--vt")?), args.value("--mip").unwrap_or("0").parse()?, Path::new(args.required("--out")?)),
+        "graft-vt" => graft::graft_vt(Path::new(args.required("--base")?), Path::new(args.required("--raw0")?), Path::new(args.required("--out")?), args.flag("--gpu")),
         "rgba-vt" => bake_rgba_vt(Path::new(args.required("--raw")?), Path::new(args.required("--out")?), vt_width(&args)?, args.flag("--gpu")),
         "gray-bc4" => {
             let width: usize = args.required("--width")?.parse()?;
@@ -100,7 +103,7 @@ fn run() -> Result<()> {
             let exaggeration: f32 = args.value("--exaggeration").unwrap_or("1.0").parse()?;
             bake_relief_bc5(Path::new(args.required("--gebco")?), width, exaggeration, Path::new(args.required("--out")?))
         }
-        _ => Err("usage: earth-bake day-vt --bmng DIR --month YYYYMM [--gebco DIR] --out FILE [--width 65536] [--gpu]\n       earth-bake rgba-vt --raw FILE.rgba --out FILE [--width 65536] [--gpu]\n       earth-bake gray-bc4 --tiles A,B,... --grid CxR --width W --color-space srgb|linear --name NASA/x --out FILE.bc4\n       earth-bake static-vt --textures DIR [--tail-width 4096]".into()),
+        _ => Err("usage: earth-bake day-vt --bmng DIR --month YYYYMM [--gebco DIR] --out FILE [--width 65536] [--gpu]\n       earth-bake rgba-vt --raw FILE.rgba --out FILE [--width 65536] [--gpu]\n       earth-bake decode-vt-mip --vt FILE --mip M --out FILE.rgba\n       earth-bake graft-vt --base OLD.earthvt --raw0 NEW0.rgba --out NEW.earthvt [--gpu]\n       earth-bake gray-bc4 --tiles A,B,... --grid CxR --width W --color-space srgb|linear --name NASA/x --out FILE.bc4\n       earth-bake static-vt --textures DIR [--tail-width 4096]".into()),
     }
 }
 
@@ -703,7 +706,7 @@ fn bake_static_vt(textures: &Path, tail_width: usize) -> Result<()> {
     Ok(())
 }
 
-fn fnv1a(bytes: &[u8]) -> u32 {
+pub(crate) fn fnv1a(bytes: &[u8]) -> u32 {
     let mut hash = 0x811c_9dc5u32;
     for &b in bytes {
         hash ^= u32::from(b);
@@ -712,13 +715,13 @@ fn fnv1a(bytes: &[u8]) -> u32 {
     hash
 }
 
-fn put16(b: &mut [u8], o: usize, v: u16) {
+pub(crate) fn put16(b: &mut [u8], o: usize, v: u16) {
     b[o..o + 2].copy_from_slice(&v.to_le_bytes());
 }
-fn put32(b: &mut [u8], o: usize, v: u32) {
+pub(crate) fn put32(b: &mut [u8], o: usize, v: u32) {
     b[o..o + 4].copy_from_slice(&v.to_le_bytes());
 }
-fn put64(b: &mut [u8], o: usize, v: u64) {
+pub(crate) fn put64(b: &mut [u8], o: usize, v: u64) {
     b[o..o + 8].copy_from_slice(&v.to_le_bytes());
 }
 

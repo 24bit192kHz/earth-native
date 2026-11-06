@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Fetch EOX Sentinel-2 cloudless tiles (WGS84 grid: zoom z has 2^(z+1) x 2^z
+tiles of 256 px, so zoom 8 is 131072x65536) for every page of a day VT level
+that holds land, for tools/day-vt-compose.
+
+Usage: s2-fetch --mask OLD0.rgba --zoom 8 --out DIR [--layer s2cloudless] [--jobs 16]
+  OLD0.rgba: the current day VT's level 0 (earth-bake decode-vt-mip), alpha =
+  water (255) / land (0); a zoom-7 cell is fetched (its four zoom-8 children)
+  when any texel in it is less than 250 water.
+Writes DIR/<row>/<col>.jpg; a missing tile (HTTP 404) is recorded as an empty
+.none file. Resumable. Sentinel-2 cloudless 2016 by EOX (CC BY 4.0); later
+years CC BY-NC-SA 4.0.
+"""
+import argparse, os, time, urllib.error, urllib.request
+from concurrent.futures import ThreadPoolExecutor
+import numpy as np
+
+UA = "earth-native-bake/1.1 (one-time offline texture bake)"
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--mask", required=True); ap.add_argument("--zoom", type=int, default=8)
+    ap.add_argument("--out", required=True); ap.add_argument("--layer", default="s2cloudless")
+    ap.add_argument("--jobs", type=int, default=16)
+    a = ap.parse_args()
+    url = f"https://tiles.maps.eox.at/wmts/1.0.0/{a.layer}/default/WGS84/{a.zoom}/{{r}}/{{c}}.jpg"
+    W0, H0 = 65536, 32768
+    old = np.memmap(a.mask, np.uint8, "r", shape=(H0, W0, 4))
+    scale = 2 ** (a.zoom - 7)
+    jobs = []
+    for r in range(128):
+        alpha = np.asarray(old[r * 256:(r + 1) * 256, :, 3]).reshape(256, 256, 256).min(axis=(0, 2))   # per zoom-7 column
+        for c in np.nonzero(alpha < 250)[0]:
+            for dr in range(scale):
+                for dc in range(scale):
+                    jobs.append((r * scale + dr, int(c) * scale + dc))
+    print(f"{len(jobs)} zoom-{a.zoom} tiles over land", flush=True)
+
+    def have(r, c):
+        p = f"{a.out}/{r}/{c}"
+        return (os.path.exists(p + ".jpg") and os.path.getsize(p + ".jpg") > 0) or os.path.exists(p + ".none")
+
+    def get(rc):
+        r, c = rc
+        if have(r, c):
+            return 0
+        delay = 5
+        os.makedirs(f"{a.out}/{r}", exist_ok=True)
+        for _ in range(12):
+            try:
+                req = urllib.request.Request(url.format(r=r, c=c), headers={"User-Agent": UA})
+                data = urllib.request.urlopen(req, timeout=60).read()
+                tmp = f"{a.out}/{r}/{c}.jpg.part"
+                open(tmp, "wb").write(data); os.rename(tmp, f"{a.out}/{r}/{c}.jpg")
+                return 1
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    open(f"{a.out}/{r}/{c}.none", "w").close(); return 0
+                print(f"retry {r}/{c} ({e})", flush=True)
+            except (urllib.error.URLError, OSError) as e:
+                print(f"retry {r}/{c} ({e})", flush=True)
+            time.sleep(delay); delay = min(delay * 2, 300)
+        print(f"FAIL {r}/{c}", flush=True); return 0
+
+    done, t0 = 0, time.time()
+    with ThreadPoolExecutor(a.jobs) as pool:
+        for i, n in enumerate(pool.map(get, jobs), 1):
+            done += n
+            if i % 4096 == 0:
+                print(f"{i}/{len(jobs)} ({done} new, {time.time() - t0:.0f} s)", flush=True)
+    missing = [rc for rc in jobs if not have(*rc)]
+    print(f"done; {len(jobs)} tiles, missing {len(missing)}", flush=True)
+
+if __name__ == "__main__":
+    main()
