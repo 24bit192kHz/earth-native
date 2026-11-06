@@ -721,8 +721,9 @@ float normal_quantile(float p) {
 // data's scales is the data's (a 222 km fractal tile, and the static 2002
 // NASA cloud map mixed in, regrouped observed fields into large blobs and
 // painted the same cloud streets over every day's weather). Broken cloud
-// (`broken` 1) is convective cells, ~1.6 km apart and up to ~2 km across,
-// grouped by the fractal into clusters with clear lanes, as trade cumulus is
+// (`broken` 1) is cumulus cells, 0.3-2.8 km across in a power law (most
+// small; pipeline cumulus_cells), grouped by the fractal into clusters with
+// clear lanes, as trade cumulus is
 // seen from orbit; a deck (0) is the fractal's holes and rifts with the
 // cells as its lumpy texture. A fine fractal octave, its tile turned and
 // offset against the coarse one so their repeats never line up, frays every

@@ -220,11 +220,15 @@ class DataPipelineTests(unittest.TestCase):
             means = bgra[:, :, 2].astype(float).reshape(256, 4, 256, 4).mean(axis=(1, 3))
             self.assertGreater(float(np.corrcoef(means.ravel(), old.ravel().astype(float))[0, 1]), 0.99)
             self.assertLess(float(np.abs(means - old).mean()), 4.0)
-            # A first-generation texture (R tiled 4x4) is replaced too.
+            self.assertEqual(meta["cumulus"], pipeline.CUMULUS_VERSION)
+            # A texture with older cells (no marker: the lognormal cells and the
+            # first-generation texture with R tiled 4x4) is replaced once.
             tiled = bgra.copy(); tiled[:, :, 2] = np.tile(old, (4, 4))
-            pipeline.atomic_bytes(textures / "tiling-noise.bgra", tiled.tobytes())
+            pipeline.preview(textures, "tiling-noise", tiled[:, :, 2::-1], "srgb", tiled[:, :, 3])
             self.assertTrue(pipeline.ensure_cloud_noise())
             self.assertFalse(pipeline.ensure_cloud_noise())
+            again = np.fromfile(textures / "tiling-noise.bgra", np.uint8).reshape(1024, 1024, 4)
+            np.testing.assert_array_equal(again, bgra)
 
     def test_brightness_temperatures_map_to_gmgsi_counts(self):
         self.assertEqual(list(pipeline.brightness_temperature_counts([330.0, 297.5, 242.0, 203.0])),

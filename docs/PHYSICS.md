@@ -140,8 +140,13 @@ lunar shadow falls over Mexico and Texas as in the DSCOVR/EPIC image of that day
   share (high and thin).
   Where inside a pixel the cloud sits comes from noise projected triplanar
   from the sphere (no lat/lon shear), made of channels that are each normal
-  (mean 0.5, sd 0.15) and independent: convective cells (domes ~1.6 km
-  apart, sized lognormally, joined by a smooth maximum), a 1/f² fractal with
+  (mean 0.5, sd 0.15) and independent: cumulus cells (domes 0.3-2.8 km
+  across, a power law n(D) ~ D^-2.5 with heights independent of size,
+  clustered and joined by a smooth maximum: at low cover many small
+  cells show, as in ISS photos, where lognormal domes whose height grew
+  with size showed only the broad tops of the biggest; puff diameter
+  median 0.39 km against the registered photo ISS075-E-200251's 0.34,
+  was 0.71), a 1/f² fractal with
   nothing finer than 1.6 km, and fibres stretched 6:1. Broken cloud is
   cells grouped by the fractal into clusters with lanes, a deck the
   fractal's rifts with cells as lumps, ice cloud fibres; a fine octave at

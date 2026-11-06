@@ -356,7 +356,46 @@ def _periodic_spectrum(size, rng, beta, low=0.0, high=1.0, stretch=1.0):
     return np.real(np.fft.ifft2(np.where(band, spectrum / radius ** (beta / 2), 0.0)))
 
 
-def cumulus_cells(size, rng, spacing=20.0):
+def cumulus_cells(size, rng, r_min=1.5, r_max=14.0, alpha=2.5, coverage=0.9, cluster=20.0):
+    """Tileable field of cumulus: domes whose radii follow the power law
+    n(R) ~ R^-alpha between `r_min` and `r_max` texels (0.15-1.4 km at the
+    renderer's 104 km tile), with heights independent of size, in clusters
+    of up to 11 around parents. Cut high, many small cells show, as young
+    fair-weather cumulus does; cut lower they merge into clusters with
+    lanes. Measured on ISS075-E-200251 (2026-09-28, scattered cumulus off
+    the US east coast, registered to the map): puff diameter median 0.34 km
+    (quartiles 0.23-0.50); the lognormal cells before (heights grew with
+    size, so a high cut showed the broad tops of the biggest) gave 0.71 km
+    (0.45-1.17), these 0.39 km (0.28-0.65)."""
+    a1 = 1.0 - alpha
+    def draw(n):
+        u = rng.random(n)
+        return (r_min ** a1 + u * (r_max ** a1 - r_min ** a1)) ** (1.0 / a1)
+    mean_area = np.pi * np.mean(draw(200000) ** 2)
+    cells = int(coverage * size * size / mean_area)
+    centres = []
+    while len(centres) < cells:
+        parent = rng.random(2) * size
+        for _ in range(int(rng.integers(1, 12))):
+            centres.append((parent + rng.normal(0.0, cluster * 1.2, 2)) % size)
+    centres = np.array(centres[:cells])
+    radii = draw(cells)
+    heights = np.clip(rng.normal(1.0, 0.25, cells), 0.4, 1.8)
+    k = 6.0                                   # smooth maximum, as below
+    total = np.zeros((size, size))
+    for (cx, cy), radius, height in zip(centres, radii, heights):
+        reach = int(np.ceil(radius)) + 1
+        offsets = np.arange(-reach, reach + 1)
+        xs, ys = (int(cx) + offsets) % size, (int(cy) + offsets) % size
+        dx, dy = (int(cx) + offsets) - cx, (int(cy) + offsets) - cy
+        dome = height * np.sqrt(np.maximum(1.0 - (dy[:, None] ** 2 + dx[None, :] ** 2) / radius ** 2, 0.0))
+        total[np.ix_(ys, xs)] += np.where(dome > 0.0, np.exp(k * dome) - 1.0, 0.0)
+    field = np.log1p(total) / k
+    edge = _periodic_spectrum(size, rng, 2.0, low=0.025, high=0.12)
+    return field / field.std() + 0.25 * edge / edge.std()
+
+
+def lognormal_cells(size, rng, spacing=20.0):
     """Tileable field of convective cells: clustered points `spacing`
     texels apart on average, each a dome whose height and radius grow with
     its own size (lognormal), with lobed detail over everything. Cut high,
@@ -416,7 +455,12 @@ def cloud_noise_texture(size=1024, seed=80):
     wide = np.asarray(Image.fromarray(np.tile(small, (3, 3))).resize((3 * size, 3 * size), Image.Resampling.BICUBIC))
     gray = wide[size:2 * size, size:2 * size].copy()
     rng = np.random.default_rng(seed + 1)
-    linear = np.stack([_gaussianize(cumulus_cells(size, rng)),
+    # The first cells (lognormal, until 2026-11-06) are still drawn from this
+    # stream and dropped, so the fractal and fibres below stay the fields
+    # the renderer was tuned on.
+    lognormal_cells(size, rng)
+    cells = cumulus_cells(size, np.random.default_rng(seed + 1))
+    linear = np.stack([_gaussianize(cells),
                        _gaussianize(_periodic_spectrum(size, rng, 2.0, high=0.06)),
                        _gaussianize(_periodic_spectrum(size, rng, 2.6, low=0.001, stretch=6.0))], axis=-1)
     srgb = np.round(bcn.linear_to_srgb(linear[:, :, :2]) * 255).astype(np.uint8)
@@ -426,25 +470,30 @@ def cloud_noise_texture(size=1024, seed=80):
 
 
 def ensure_cloud_noise():
-    """Installs built before the cloud noise grew its G, B and alpha
-    channels keep the 256 texel gray texture; write the current one into the
-    active textures once (the renderer reads it at its next start). R stays
+    """Write the current cloud noise into the active textures once, when the
+    installed one is older: the 256 texel gray texture of early installs, the
+    first 1024 texture (R tiled 4x4) or cells older than CUMULUS_VERSION
+    (marked in the sidecar). The renderer reads it at its next start; R stays
     the same field, so a renderer still running on the old texture sees no
-    change."""
+    change in the ocean or the lightning."""
     try:
         directory = DATA / json.loads((DATA / "active.json").read_text())["textures"]
-        if json.loads((directory / "tiling-noise.bgra.json").read_text()).get("width") == 1024:
-            # The first 1024 texture (2026-11-06) tiled R 4x4 instead of
-            # stretching it: its R repeats every 256 texels.
-            red = np.fromfile(directory / "tiling-noise.bgra", np.uint8, count=1024 * 512 * 4).reshape(512, 1024, 4)[:, :, 2]
-            if not np.array_equal(red[:256], red[256:512]):
-                return False
+        meta = json.loads((directory / "tiling-noise.bgra.json").read_text())
+        if meta.get("width") == 1024 and meta.get("cumulus") == CUMULUS_VERSION:
+            return False
     except (OSError, ValueError, KeyError, TypeError):
         return False
     rgb, alpha = cloud_noise_texture()
     preview(directory, "tiling-noise", rgb, "srgb", alpha)
-    print("Cloud noise texture upgraded to 1024 texels with cell, fractal and fibre channels", flush=True)
+    meta = json.loads((directory / "tiling-noise.bgra.json").read_text())
+    meta["cumulus"] = CUMULUS_VERSION
+    atomic_json(directory / "tiling-noise.bgra.json", meta)
+    print(f"Cloud noise texture written: 1024 texels, cells {CUMULUS_VERSION}, fractal and fibre channels", flush=True)
     return True
+
+
+# Bumped when the cells change, so installed textures are rewritten once.
+CUMULUS_VERSION = "power-law-2026-11-06"
 
 
 def preview(directory, name, rgb, color_space="linear", alpha=None):
