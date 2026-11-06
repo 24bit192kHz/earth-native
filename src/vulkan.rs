@@ -82,7 +82,10 @@ const VT_BUDGET_ENV: &str = "EARTH_NATIVE_EARTHVT_BUDGET_MB";
 /// several times that as cache, and batched streaming refills the rest in a
 /// few frames. Native A/B captures and live ISS motion validate the smaller
 /// budgets; environment overrides still support larger desktops.
-const VT_DEFAULT_BUDGET_MB: u32 = 24;
+// 40 MB: the 0.3 km day texture (2026-11-06) fills up to 26 MB in a 70-degree
+// ISS view at 3440x1440 (the 0.6 km one 16 MB), so 24 MB ran full; 40 keeps
+// headroom for ISS motion for ~32 MiB more video memory than 24.
+const VT_DEFAULT_BUDGET_MB: u32 = 40;
 const STATIC_VT_DEFAULT_BUDGET_MB: u64 = 24;
 const STATIC_VT_ENV: &str = "EARTH_NATIVE_STATIC_VT";
 const STATIC_VT_BUDGET_ENV: &str = "EARTH_NATIVE_STATIC_VT_BUDGET_MB";

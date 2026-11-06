@@ -1770,11 +1770,17 @@ void main() {
         // Ladoga and the Caspian that the 10 km sea-ice product leaves open.
         if (live_snow()) {
             vec2 white = textureGrad(snow_cover, map_uv, map_dx, map_dy).rg;
-            float open_ground = smoothstep(0.006, 0.06, dot(albedo, vec3(0.2126, 0.7152, 0.0722)));
+            float bright = smoothstep(0.006, 0.06, dot(albedo, vec3(0.2126, 0.7152, 0.0722)));
+            // Trees are dark and green ((g-r)/(g+r) +0.1..+0.4 over taiga,
+            // boreal Canada, Scandinavia and Alpine forest). Shadowed rock
+            // and dark bare ground (Tibet: -1..0) take the snow; darkness
+            // alone read every dark 0.3 km texel as forest and peppered
+            // snowfields with black dots.
+            float trees = (1.0 - bright) * smoothstep(0.0, 0.12, (albedo.g - albedo.r) / max(albedo.g + albedo.r, 1e-4));
+            float rank = (1.0 - trees) * (0.5 + 0.5 * bright);
             float threshold = 1.0 - white.r;
-            float lying = mix(smoothstep(threshold - 0.3, threshold + 0.3, open_ground), 1.0, white.r * white.r);
-            float canopy = 0.15 + 0.85 * open_ground;
-            albedo = mix(albedo, vec3(0.80, 0.82, 0.86), (1.0 - water) * step(0.004, white.r) * lying * canopy);
+            float lying = mix(smoothstep(threshold - 0.5, threshold + 0.5, rank), 1.0, white.r * white.r);
+            albedo = mix(albedo, vec3(0.80, 0.82, 0.86), (1.0 - water) * step(0.004, white.r) * lying * (1.0 - 0.7 * trees));
             float lake_ice = water * white.g;
             albedo = mix(albedo, vec3(0.70, 0.75, 0.80), lake_ice);
             water -= lake_ice;
