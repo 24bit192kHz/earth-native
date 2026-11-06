@@ -136,6 +136,9 @@ pub struct FrameUniforms {
     /// Binding 5 carries the observed sub-8 km cloud structure
     /// (`<clouds>-detail.bc4`, pipeline/cloud_detail.py).
     pub live_cloud_detail: bool,
+    /// Binding 14 carries today's snow on land and lake/sea ice (NOAA IMS
+    /// 1 km; `<clouds>-snow.bgra`, pipeline/snow_cover.py).
+    pub live_snow: bool,
     pub camera_position: [f32; 3],
     pub camera_distance: f32,
     pub forward: [f32; 3],
@@ -177,6 +180,7 @@ impl Default for FrameUniforms {
             live_aerosol: false,
             live_sea_ice: false,
             live_cloud_props: false,
+            live_snow: false,
             night_log_radiance: false,
             live_cloud_detail: false,
             camera_position: [-5.5, 0.0, 0.0],
@@ -411,14 +415,15 @@ impl ShaderFrame {
             // that texture also carries aerosol optical depth, +16 sea ice,
             // +32 clouds off (EARTH_NATIVE_NO_CLOUDS, texture review), +64
             // cloud properties at binding 6, +128 observed cloud structure at
-            // binding 5.
+            // binding 5, +256 snow and lake ice at binding 14.
             material_state: [(u32::from(uniforms.nasa_materials) + u32::from(uniforms.nasa_clouds)
                 + 4 * u32::from(uniforms.live_clouds)
                 + 8 * u32::from(uniforms.live_clouds && uniforms.live_aerosol)
                 + 16 * u32::from(uniforms.live_clouds && uniforms.live_sea_ice)
                 + 32 * u32::from(std::env::var_os("EARTH_NATIVE_NO_CLOUDS").is_some())
                 + 64 * u32::from(uniforms.live_clouds && uniforms.live_cloud_props)
-                + 128 * u32::from(uniforms.live_clouds && uniforms.live_cloud_detail)) as f32,
+                + 128 * u32::from(uniforms.live_clouds && uniforms.live_cloud_detail)
+                + 256 * u32::from(uniforms.live_clouds && uniforms.live_snow)) as f32,
                 u32::from(uniforms.weather_valid_unix_utc > 0) as f32,
                 u32::from(uniforms.aurora_valid_unix_utc > 0) as f32, moon_disc_hi],
             camera_forward: [
@@ -596,6 +601,7 @@ pub struct Renderer {
     live_clouds_bound: bool,
     cloud_props_bound: bool,
     cloud_detail_bound: bool,
+    snow_bound: bool,
 }
 
 /// Camera auto-exposure, like an ISS photographer's: sunlit scenes, even
@@ -1050,6 +1056,9 @@ struct PinnedDayColorTextures {
     /// Observed sub-8 km cloud structure (binding 5, in the slot of the
     /// authored cloud map's second layer, unused by the NASA material).
     cloud_detail: Option<PinnedBgraTexture>,
+    /// Today's snow on land (R) and ice on lakes and seas (G), NOAA IMS 1 km
+    /// (binding 14).
+    snow: Option<PinnedBgraTexture>,
     /// Sodium share of street lighting per country (binding 13, static,
     /// tools/lamp-map-bake).
     lamp_mix: PinnedBgraTexture,
@@ -1067,6 +1076,12 @@ fn cloud_props_path(clouds: &std::path::Path) -> Option<std::path::PathBuf> {
 }
 
 /// The observed clouds' structure from 1 km geostationary imagery, beside
+/// the cover: `clouds.bgra` -> `clouds-detail.bc4`.
+fn snow_cover_path(clouds: &std::path::Path) -> Option<std::path::PathBuf> {
+    let stem = clouds.file_stem()?.to_str()?;
+    Some(clouds.with_file_name(format!("{stem}-snow.bgra")))
+}
+
 /// the cover: `clouds.bgra` -> `clouds-detail.bc4`.
 fn cloud_detail_path(clouds: &std::path::Path) -> Option<std::path::PathBuf> {
     let stem = clouds.file_stem()?.to_str()?;
@@ -2250,6 +2265,7 @@ impl Renderer {
             exposure: ExposureController::new(),
             live_clouds_bound: false,
             cloud_props_bound: false,
+            snow_bound: false,
             cloud_detail_bound: false,
         })
     }
@@ -2489,6 +2505,7 @@ impl Renderer {
         self.live_clouds_bound = false;
         self.cloud_props_bound = false;
         self.cloud_detail_bound = false;
+        self.snow_bound = false;
         if let Some(path) = clouds {
             let upload = crate::day_color::load_preview_texture("EARTH_NATIVE_WEATHER_MANIFEST", path.into_os_string(),
                     crate::day_color::PreviewColorSpace::Linear)
@@ -2565,6 +2582,32 @@ impl Renderer {
         self.cloud_detail_bound = replacement.is_some();
         let previous = std::mem::replace(&mut textures.cloud_detail, replacement);
         textures.write_core_binding(&device.device, 5, textures.binding_five());
+        if let Some(previous) = previous {
+            unsafe { previous.destroy(&device.device) };
+        }
+        // Today's snow on land and ice on lakes (NOAA IMS), beside the cover;
+        // without it the ground keeps the season of its mosaic.
+        let snow = state.clouds_texture.as_ref().filter(|_| self.live_clouds_bound).and_then(|path| snow_cover_path(path))
+            .filter(|path| path.is_file());
+        let upload = snow.map(|path| crate::day_color::load_preview_texture("EARTH_NATIVE_WEATHER_MANIFEST", path.into_os_string(),
+                crate::day_color::PreviewColorSpace::Linear)
+            .map_err(|error| -> Box<dyn std::error::Error> { error.into() })
+            .and_then(|source| {
+                let mapped = source.map_payload()?;
+                PinnedBgraTexture::create_from_preview(&device.device, &textures.resources, LINEAR_PREVIEW_FORMAT,
+                    vk::SamplerAddressMode::REPEAT, &source, mapped.bytes(), "IMS snow and ice")
+            }));
+        let replacement = match upload {
+            Some(Ok(texture)) => Some(texture),
+            Some(Err(error)) => {
+                eprintln!("earth-native: snow cover unavailable: {error}");
+                None
+            }
+            None => None,
+        };
+        self.snow_bound = replacement.is_some();
+        let previous = std::mem::replace(&mut textures.snow, replacement);
+        textures.bind_environment_fields(&device.device);
         if let Some(previous) = previous {
             unsafe { previous.destroy(&device.device) };
         }
@@ -2663,6 +2706,10 @@ impl Renderer {
                 .and_then(|device| device.day_color_textures.as_ref())
                 .is_some_and(|textures| textures.cloud_detail.is_some());
             uniforms.live_cloud_detail = uniforms.live_clouds && self.cloud_detail_bound && detail_resident;
+            let snow_resident = self.device.as_ref()
+                .and_then(|device| device.day_color_textures.as_ref())
+                .is_some_and(|textures| textures.snow.is_some());
+            uniforms.live_snow = uniforms.live_clouds && self.snow_bound && snow_resident;
         }
         self.process_virtual_texture(uniforms)?;
         // Fast path: outputs almost never need recreation, so skip the
@@ -4800,8 +4847,10 @@ impl PinnedDayColorTextures {
         // Weather uploads own binding 11 and must never replace authored clouds.
         let weather = self.weather_fields.as_ref().unwrap_or(&self.cloud_a);
         let height = self.cloud_height.as_ref().unwrap_or(&self.height);
-        // Binding 13 (the lamp mix) is static, written here with the rest.
-        let infos = [weather, height, &self.lamp_mix].map(|texture| vk::DescriptorImageInfo::default()
+        // Binding 13 (the lamp mix) is static, written here with the rest;
+        // binding 14 (snow) falls back to it, read only with the snow flag.
+        let snow = self.snow.as_ref().unwrap_or(&self.lamp_mix);
+        let infos = [weather, height, &self.lamp_mix, snow].map(|texture| vk::DescriptorImageInfo::default()
             .sampler(texture.sampler).image_view(texture.view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL));
         let writes: Vec<_> = infos.iter().enumerate().map(|(index, info)|
@@ -4934,6 +4983,9 @@ impl PinnedDayColorTextures {
             unsafe { previous.destroy(device) };
         }
         if let Some(previous) = self.cloud_detail.take() {
+            unsafe { previous.destroy(device) };
+        }
+        if let Some(previous) = self.snow.take() {
             unsafe { previous.destroy(device) };
         }
         unsafe { for old in olds { old.destroy(device) } }
@@ -5215,6 +5267,7 @@ impl PinnedDayColorTextures {
             cloud_height: None,
             cloud_props: None,
             cloud_detail: None,
+            snow: None,
             lamp_mix,
             descriptor_set,
             earth_resident: true,
@@ -5814,6 +5867,7 @@ impl PinnedDayColorTextures {
             cloud_height: None,
             cloud_props: None,
             cloud_detail: None,
+            snow: None,
             lamp_mix: Self::lamp_mix_texture(device, resources)?,
             descriptor_set,
             earth_resident: true,
@@ -5849,6 +5903,7 @@ impl PinnedDayColorTextures {
         if let Some(texture) = &self.cloud_height { texture.destroy(device); }
         if let Some(texture) = &self.cloud_props { texture.destroy(device); }
         if let Some(texture) = &self.cloud_detail { texture.destroy(device); }
+        if let Some(texture) = &self.snow { texture.destroy(device); }
     }
 }
 

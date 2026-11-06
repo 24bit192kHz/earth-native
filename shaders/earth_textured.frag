@@ -34,6 +34,9 @@ layout(set = 0, binding = 11) uniform sampler2D weather_fields;
 layout(set = 0, binding = 12) uniform sampler2D cloud_terrain_height;
 // Sodium share of street lighting per country (tools/lamp-map-bake).
 layout(set = 0, binding = 13) uniform sampler2D lamp_mix;
+// Today's snow on land (R) and ice on lakes and seas (G): NOAA IMS 1 km
+// (pipeline/snow_cover.py), read only when live_snow().
+layout(set = 0, binding = 14) uniform sampler2D snow_cover;
 // Atmosphere tables baked by src/sky.rs (keep the constants below in sync).
 layout(set = 0, binding = 17) uniform sampler2D sky_transmittance;
 layout(set = 0, binding = 18) uniform sampler2D sky_multiscatter;
@@ -298,6 +301,10 @@ bool live_cloud_props() {
 
 bool live_cloud_detail() {
     return (uint(frame.material_state.x) & 128u) != 0u;
+}
+
+bool live_snow() {
+    return (uint(frame.material_state.x) & 256u) != 0u;
 }
 
 bool night_log_radiance() {
@@ -1749,6 +1756,28 @@ void main() {
             float ice = water * textureGrad(cloud_terrain_height, map_uv, map_dx, map_dy).g;
             albedo = mix(albedo, vec3(0.70, 0.75, 0.80), ice);
             water -= ice;
+        }
+        // Today's snow (NOAA IMS, 1 km in ~10 km cells): the ground mosaic is
+        // one snow-free season, so winter Canada, Siberia and the Alps lay
+        // brown and green under ISS photos' white. Fresh snow is ~0.8 in the
+        // visible. The summer ground says where it lies (linear luminance:
+        // boreal forest 0.008-0.025, prairie and tundra 0.04-0.09, steppe
+        // 0.13-0.25): in a partly snowy cell the open, bright texels take it
+        // first, so its edge follows the land rather than the 10 km grid; a
+        // forest canopy hides most of the snow under it, so snowed-in taiga
+        // reads mottled grey (~0.2-0.3, as VIIRS shows it) beside white
+        // prairie. IMS lake and coastal ice (G) covers the Great Lakes,
+        // Ladoga and the Caspian that the 10 km sea-ice product leaves open.
+        if (live_snow()) {
+            vec2 white = textureGrad(snow_cover, map_uv, map_dx, map_dy).rg;
+            float open_ground = smoothstep(0.006, 0.06, dot(albedo, vec3(0.2126, 0.7152, 0.0722)));
+            float threshold = 1.0 - white.r;
+            float lying = mix(smoothstep(threshold - 0.3, threshold + 0.3, open_ground), 1.0, white.r * white.r);
+            float canopy = 0.15 + 0.85 * open_ground;
+            albedo = mix(albedo, vec3(0.80, 0.82, 0.86), (1.0 - water) * step(0.004, white.r) * lying * canopy);
+            float lake_ice = water * white.g;
+            albedo = mix(albedo, vec3(0.70, 0.75, 0.80), lake_ice);
+            water -= lake_ice;
         }
 
         float sun_visible = solar_visibility(point);

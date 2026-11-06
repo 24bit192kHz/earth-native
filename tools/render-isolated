@@ -148,6 +148,13 @@ def freeze_weather(out):
                 shutil.copy2(props, props_copy)
                 shutil.copy2(Path(str(props) + ".json"), Path(str(props_copy) + ".json"))
                 record["props_sha256"] = sha256(props_copy)
+            # Today's snow and lake ice beside it (snow_cover.py).
+            snow = source.with_name(f"{source.stem}-snow.bgra")
+            if snow.is_file() and Path(str(snow) + ".json").is_file():
+                snow_copy = destination.with_name(f"{destination.stem}-snow.bgra")
+                shutil.copy2(snow, snow_copy)
+                shutil.copy2(Path(str(snow) + ".json"), Path(str(snow_copy) + ".json"))
+                record["snow_sha256"] = sha256(snow_copy)
             # and the observed sub-8 km structure beside it (cloud_detail.py).
             detail = source.with_name(f"{source.stem}-detail.bc4")
             if detail.is_file() and Path(str(detail) + ".json").is_file():

@@ -1564,6 +1564,17 @@ def weather():
                             atomic_json(generation / "clouds-detail.bc4.json", detail_meta)
                     except Exception as error:  # imagery is an enhancement, never a failure
                         print(f"observed cloud structure unavailable, noise stays: {error}", file=sys.stderr, flush=True)
+                # Today's snow on land and ice on lakes (NOAA IMS 1 km,
+                # snow_cover.py), read by the renderer beside the clouds
+                # (<clouds>-snow.bgra); without it the ground keeps its season.
+                if not os.environ.get("EARTH_NATIVE_NO_SNOW"):
+                    try:
+                        import snow_cover
+                        snow, _snow_utc = snow_cover.build(now, download, DATA / "weather",
+                            log=lambda message: print(message, file=sys.stderr, flush=True))
+                        preview(generation, "clouds-snow", snow[:, :, :3], alpha=snow[:, :, 3])
+                    except Exception as error:  # an enhancement, never a failure
+                        print(f"IMS snow unavailable, the ground keeps its season: {error}", file=sys.stderr, flush=True)
                 clouds_meta = {"clouds_texture": str(generation / clouds_asset["file"]), "clouds_sha256": clouds_asset["sha256"],
                                "clouds_unix_utc": clouds_utc, "clouds_source": "NOAA-NESDIS-GMGSI-VIS-LW+GFS",
                                "clouds_carried_seconds": int(round(carried)),
@@ -1589,7 +1600,8 @@ def weather():
             snapshots = sorted(path for path in existing_path.parent.iterdir()
                                if path.is_dir() and re.fullmatch(r"\d{8}T\d{2}-\d{10}", path.name))
             owned = {"fields.bgra", "fields.bgra.json", "clouds.bgra", "clouds.bgra.json",
-                     "clouds-props.bgra", "clouds-props.bgra.json", "clouds-detail.bc4", "clouds-detail.bc4.json"}
+                     "clouds-props.bgra", "clouds-props.bgra.json", "clouds-detail.bc4", "clouds-detail.bc4.json",
+                     "clouds-snow.bgra", "clouds-snow.bgra.json"}
             # One previous generation covers a reload in progress. A cloud
             # observation retained after fetch failures may live in an older
             # generation; protect that one until replaced or six hours old.

@@ -724,6 +724,32 @@ class CloudWindTests(unittest.TestCase):
         self.assertEqual(int(clouds[256, 121, 0]), 0)               # the input is not modified
 
 
+
+class SnowCoverTests(unittest.TestCase):
+    def test_projection_puts_known_places_on_the_ims_grid(self):
+        import snow_cover as sc
+        for lat, lon in ((90.0, 0.0), (60.0, -80.0)):
+            x, y = sc._xy(np.radians(lat), np.radians(lon))
+            col, row = (x - sc.ORIGIN) / sc.CELL_M, (-sc.ORIGIN - y) / sc.CELL_M
+            self.assertTrue(0 <= col < sc.N and 0 <= row < sc.N)
+        x, y = sc._xy(np.radians(90.0), np.radians(10.0))
+        self.assertAlmostEqual(float(x), 0.0, places=3); self.assertAlmostEqual(float(y), 0.0, places=3)
+        # the straight-down meridian (80 W) runs toward +row below the pole
+        x, y = sc._xy(np.radians(60.0), np.radians(-80.0))
+        self.assertAlmostEqual(float(x), 0.0, places=3); self.assertLess(float(y), 0.0)
+
+    def test_shares_of_land_and_water(self):
+        import snow_cover as sc
+        grid = np.full((sc.N, sc.N), 2, np.uint8)            # snow-free land
+        grid[: sc.N // 2] = 4                                # northern rows of the grid: snow
+        out = sc.from_grid(grid)
+        self.assertEqual(out.shape, (sc.SIZE[1], sc.SIZE[0], 4))
+        self.assertTrue((out[..., 3] == 255).all())
+        self.assertEqual(int(out[sc.SIZE[1] // 2 + 10, 0, 0]), 0)    # southern hemisphere: nothing
+        self.assertGreater(int(out[..., 0].max()), 250); self.assertEqual(int(out[..., 1].max()), 0)
+        grid[:] = 3                                          # all ice-covered water
+        self.assertGreater(int(sc.from_grid(grid)[5, 100, 1]), 250)
+
 if __name__ == "__main__":
     unittest.main()
 
