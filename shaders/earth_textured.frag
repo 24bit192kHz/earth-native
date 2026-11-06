@@ -1808,6 +1808,14 @@ void main() {
         sky = max(sky + horizontal_beam * (1.0 - beam_change) * AEROSOL_ALBEDO * 0.8, vec3(0.0));
         sun_beam *= beam_change;
         float lambert = max(dot(shading_normal, sun), 0.0);
+        // Opposition hot spot: looking down along the sunbeam, a canopy
+        // hides its own shadows and the ground brightens over a few degrees
+        // around the antisolar point (POLDER/MODIS forest signatures: ~+30 %
+        // in the visible, e-fold ~3 degrees). The Sentinel-2 mosaic was
+        // imaged well away from it (phase 30-60 degrees), so it is not in
+        // the map. Under tropical noon haze it lifts the total by ~3 %.
+        float phase = acos(clamp(dot(sun, -ray), -1.0, 1.0));
+        lambert *= 1.0 + 0.3 * (1.0 - water) * exp(-phase / 0.05);
         vec3 ground = albedo * (sun_beam * lambert * sun_shadow + sky * (1.0 - 0.6 * cloud_shadow));
         // Ocean surface: Cox-Munk sunglint plus the Fresnel reflection of
         // the sky (~2 % near nadir, rising toward grazing views, where the
