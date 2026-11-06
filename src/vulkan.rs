@@ -635,6 +635,8 @@ struct ExposureController {
     /// The night series' own exposure (EV, at most 16) and its target.
     night_ev: f32,
     night_target_ev: f32,
+    /// The sunrise arc as last classified (`sunrise_in_view` with hysteresis).
+    sunrise: bool,
 }
 
 impl ExposureController {
@@ -646,7 +648,7 @@ impl ExposureController {
 
     fn new() -> Self {
         Self { ev: 0.0, target_ev: 0.0, last_update: None, snap_frames: 4, stale_frames: 0, frame: 0, cut_settle_seconds: 2.0, steering_seconds: 0.0,
-            night_ev: Self::NIGHT_SERIES_EV, night_target_ev: Self::NIGHT_SERIES_EV }
+            night_ev: Self::NIGHT_SERIES_EV, night_target_ev: Self::NIGHT_SERIES_EV, sunrise: false }
     }
 
     /// Daylight scenes, even dark ocean, are shot near the "sunny 16"
@@ -738,6 +740,7 @@ impl ExposureController {
     /// the daylight exposure, where sunlit ground is right or dark and the
     /// night side (which has its own exposure) looks as it will.
     fn cut(&mut self) {
+        self.sunrise = false;
         self.snap_frames = 8;
         self.stale_frames = 2;
         self.ev = 0.0;
@@ -815,6 +818,12 @@ impl ExposureController {
 /// night exposure, aurora and lights bright beside the blue limb. The uniforms' Sun has the opposite Y
 /// sign to the camera vectors (the shader frame mirrors it).
 fn sunrise_in_view(uniforms: &FrameUniforms) -> bool {
+    sunrise_in_view_within(uniforms, 0.0, 0.0)
+}
+
+/// `sunrise_in_view` with the window widened by `extra_reach` (radians off
+/// the axis) and `extra_limb` (degrees over the limb at either end).
+fn sunrise_in_view_within(uniforms: &FrameUniforms, extra_reach: f64, extra_limb: f64) -> bool {
     let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     let p = uniforms.camera_position.map(f64::from);
     let f = uniforms.forward.map(f64::from);
@@ -828,8 +837,8 @@ fn sunrise_in_view(uniforms: &FrameUniforms) -> bool {
     let dip = (radius / pn).clamp(-1.0, 1.0).acos();
     let over_limb = (elevation + dip).to_degrees();
     let off_axis = (dot(f, s) / (fn_ * sn)).clamp(-1.0, 1.0).acos();
-    let reach = f64::from(uniforms.tan_half_fov_x).atan() + 0.17;
-    (-1.0..10.0).contains(&over_limb) && off_axis < reach
+    let reach = f64::from(uniforms.tan_half_fov_x).atan() + 0.17 + extra_reach;
+    (-1.0 - extra_limb..10.0 + extra_limb).contains(&over_limb) && off_axis < reach
 }
 
 /// Fraction of a luminous disc's light reaching the camera per channel:
@@ -2781,7 +2790,16 @@ impl Renderer {
         let earth = self.current_body == crate::body::Body::Earth;
         // No exposure cap for a Sun in frame: its glare is display-relative
         // (camera_settings), so the night side and its lights stay visible.
-        let sunrise = earth && sunrise_in_view(&uniforms);
+        // With hysteresis: at the window's edge the key swapped between the
+        // arc and the scene, up to ~10 stops, every frame the Sun crossed it
+        // while the camera turned (a flash, then a slow recovery). It now
+        // leaves only ~7 degrees and 1.5 degrees of elevation further out.
+        let sunrise = earth && if self.exposure.sunrise {
+            sunrise_in_view_within(&uniforms, 0.12, 1.5)
+        } else {
+            sunrise_in_view(&uniforms)
+        };
+        self.exposure.sunrise = sunrise;
         self.exposure.update(reading, None, sunrise, Instant::now());
         needs_redraw |= self.exposure.converging();
         let camera = camera_settings(uniforms, body_selector, &self.exposure, earth);
@@ -7420,6 +7438,24 @@ mod tests {
                 assert!((aurora / old - 1.0).abs() < 1.0e-5, "{ev} {pre}");
             }
         }
+    }
+
+    #[test]
+    fn the_sunrise_window_lets_go_only_past_a_margin() {
+        // Camera 0.22 Earth radii up, looking at the Sun 10.5 degrees over
+        // the limb: just outside the window, inside its hysteresis margin.
+        let r = f64::from(SCENE_EARTH_RADIUS);
+        let dip = (r / 1.0).acos().to_degrees();
+        let elevation = (10.5 - dip).to_radians();
+        let sun = [elevation.cos() as f32, 0.0, elevation.sin() as f32];
+        let uniforms = FrameUniforms { camera_position: [0.0, 0.0, 1.0], forward: sun, sun_direction: sun,
+            tan_half_fov_x: 0.6, ..FrameUniforms::default() };
+        assert!(!sunrise_in_view(&uniforms));
+        assert!(sunrise_in_view_within(&uniforms, 0.12, 1.5));
+        let higher = (12.5 - dip).to_radians();
+        let sun = [higher.cos() as f32, 0.0, higher.sin() as f32];
+        let gone = FrameUniforms { forward: sun, sun_direction: sun, ..uniforms };
+        assert!(!sunrise_in_view_within(&gone, 0.12, 1.5));
     }
 
     #[test]
