@@ -86,7 +86,9 @@ const VT_BUDGET_ENV: &str = "EARTH_NATIVE_EARTHVT_BUDGET_MB";
 // ISS view at 3440x1440 (the 0.6 km one 16 MB), so 24 MB ran full; 40 keeps
 // headroom for ISS motion for ~32 MiB more video memory than 24.
 const VT_DEFAULT_BUDGET_MB: u32 = 40;
-const STATIC_VT_DEFAULT_BUDGET_MB: u64 = 24;
+// 48 MB (345 tiles of 139 KB): a zoomed night view over a dense lamp field
+// on both monitors wanted 296 tiles, past the 172 of 24 MB.
+const STATIC_VT_DEFAULT_BUDGET_MB: u64 = 48;
 const STATIC_VT_ENV: &str = "EARTH_NATIVE_STATIC_VT";
 const STATIC_VT_BUDGET_ENV: &str = "EARTH_NATIVE_STATIC_VT_BUDGET_MB";
 const VT_ATLAS_SIZE: u32 = PADDED_TILE_SIZE;
@@ -1233,6 +1235,15 @@ enum VtKind {
 /// tools/night-viirs-bake): the virtual texture streams every finer level,
 /// three at 32768 wide, four at 65536.
 const STATIC_TAIL_WIDTH: u32 = 4096;
+
+/// Never ask for more tiles than the pool holds. Past it every upload
+/// evicted a tile still on screen, which the next feedback asked for again:
+/// the night lights over a zoomed India swapped between sharp and blurry
+/// chunks. The least-covered tiles (`requests` sorted by coverage, coarse
+/// parents first) wait; their area keeps the next coarser level, steadily.
+fn fit_requests_to_slots(requests: &mut Vec<TileRequest>, slots: usize) {
+    requests.truncate(slots.saturating_sub(slots / 10).max(1));
+}
 
 fn static_vt_mips(layer: LayerDescriptor) -> u16 {
     let levels = (layer.base_width / STATIC_TAIL_WIDTH).max(1).ilog2() as u16;
@@ -2907,7 +2918,9 @@ impl Renderer {
                     self.vt_frame, day_requests.len(), mips, streamer.residency().resident_bytes(), self.vt_pending_jobs.len());
             }
             if day_layer.is_some() {
+                let mut day_requests = day_requests;
                 self.vt_wanted_tiles.0 = day_requests.len();
+                fit_requests_to_slots(&mut day_requests, texture.allocator.states().len());
                 let visible: std::collections::HashSet<TileKey> = day_requests.iter().map(|request| request.key).collect();
                 texture.allocator.touch_visible(&visible);
                 streamer.submit_feedback(self.vt_frame, day_requests, false);
@@ -2929,6 +2942,7 @@ impl Renderer {
             let mut static_requests: Vec<_> = wanted.into_values().collect();
             static_requests.sort_by(|left, right| right.priority.cmp(&left.priority).then_with(|| left.key.cmp(&right.key)));
             self.vt_wanted_tiles.1 = static_requests.len();
+            fit_requests_to_slots(&mut static_requests, texture.allocator.states().len());
             let visible: std::collections::HashSet<TileKey> = static_requests.iter().map(|request| request.key).collect();
             texture.allocator.touch_visible(&visible);
             streamer.submit_feedback(self.vt_frame, static_requests, false);
