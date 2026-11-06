@@ -16,8 +16,10 @@ subtracted, solved on the renderer's three lamp colours. The rest are
 estimates by country or subregion. Read the table as an estimate, not as data.
 
 Usage: tools/lamp-map-bake --countries ne_50m_admin_0_countries.geojson \
+           --provinces ne_10m_admin_1_states_provinces.geojson \
            --out assets/lamp-mix.bgra
-(Natural Earth 1:50m admin-0 countries, public domain.)
+(Natural Earth 1:50m admin-0 countries and 1:10m admin-1 provinces, public
+domain; --provinces is optional and only adds the PROVINCES overrides.)
 """
 import argparse
 import json
@@ -40,9 +42,9 @@ MEASURED = {
     # with Greece and Libya far off, and 22:15 southern China): R/G
     # 1.09-1.11, B/G 0.86-0.87, orange 12-17 %, green-cyan 18-21 %
     "EGY": 0.15,
-    # "Hong Kong, Macau, Shenzhen, Guangzhou" 22:15-26:00 and "Shanghai"
-    # 26:25: R/G 0.97-1.36, B/G 0.62-0.93, orange 12-50 %, green-cyan 10-28 %;
-    # Hong Kong itself is the orange patch beside Shenzhen's white
+    # China: Guangdong and the Yangtze delta are measured as PROVINCES below;
+    # the rest of the country (no chapter shows it) takes a value between
+    # them. Hong Kong is the orange patch beside Shenzhen's white (23:25).
     "CHN": 0.35, "HKG": 0.80, "MAC": 0.70,
     # "Pakistan-India border", "Delhi, Jaipur, Jodhpur" 28:00-32:25 (moonless):
     # R/G 0.81-0.92, B/G 0.95-1.02, orange 1-7 %, green-cyan 18-35 %; the
@@ -57,6 +59,16 @@ MEASURED = {
     # "Cyprus, Israel, Palestine" 45:20-48:00: R/G 1.17-1.33, B/G 0.76-0.84,
     # orange 21-45 %
     "CYP": 0.40, "ISR": 0.35, "PSX": 0.40,
+}
+# Provinces whose chapters differ from their country's mean (ISO 3166-2:
+# (sodium, cool)), drawn over the country. China's two chapters disagree:
+# Guangdong (the Pearl River Delta coming into the near field, 23:00-24:10)
+# R/G 0.98-1.10, B/G 0.77-0.95, orange 13-27 %, green-cyan with blue 45-57 %;
+# the Yangtze delta ("Shanghai", 26:10-26:55, Hangzhou Bay in view) R/G
+# 1.35-1.49, B/G 0.60-0.66, orange 48-58 %, green-cyan 10-16 %.
+PROVINCES = {
+    "CN-GD": (0.10, 0.40),
+    "CN-SH": (0.68, 0.12), "CN-JS": (0.68, 0.12), "CN-ZJ": (0.68, 0.12),
 }
 # Share of the cool green-cyan lamp (the rest of the light is white LED).
 # India's whole palette is cool in the footage (its white pixels too, 0.95,
@@ -133,6 +145,7 @@ def rings(geometry):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--countries", type=Path, required=True)
+    parser.add_argument("--provinces", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     data = json.loads(args.countries.read_text())
@@ -151,6 +164,20 @@ def main():
             draws[0].polygon(points, fill=float(sodium))
             draws[1].polygon(points, fill=float(cool))
             draws[2].polygon(points, fill=1.0)
+    if args.provinces:
+        found = set()
+        for feature in json.loads(args.provinces.read_text())["features"]:
+            code = feature["properties"].get("iso_3166_2")
+            if code not in PROVINCES:
+                continue
+            found.add(code)
+            sodium, cool = PROVINCES[code]
+            for ring in rings(feature["geometry"]):
+                points = [((lon + 180.0) / 360.0 * w, (90.0 - lat) / 180.0 * h) for lon, lat in ring]
+                draws[0].polygon(points, fill=float(sodium))
+                draws[1].polygon(points, fill=float(cool))
+        assert found == set(PROVINCES), set(PROVINCES) - found
+        used["provinces"] = len(found)
     # Borders blend over ~one cell (lamp types do not change at a line),
     # weighted by land: a coastal city keeps its country's mix instead of
     # taking half the open sea's default, and the sea next to a coast (ports,

@@ -207,8 +207,9 @@ binary) holds, per country for 2016-2020 (the era of the ISS night
 photographs the look follows), the share of street lighting that is
 high-pressure sodium (R) and the share that is a cool green-cyan lamp
 (mercury, cool fluorescent, cool LED; G); the rest is white LED.
-`tools/lamp-map-bake --countries ne_50m_admin_0_countries.geojson --out
-assets/lamp-mix.bgra` rasterises the tables in the tool (17 countries fitted
+`tools/lamp-map-bake --countries ne_50m_admin_0_countries.geojson --provinces
+ne_10m_admin_1_states_provinces.geojson --out assets/lamp-mix.bgra` rasterises
+the tables in the tool (17 countries and 4 Chinese provinces fitted
 to cosma.'s "The Blue Pearl III" and "Orbit" by chapter, located by the
 film's chapter list, the rest estimated) onto Natural Earth 1:50m borders
 (public domain), blending borders over one cell weighted by land so coastal

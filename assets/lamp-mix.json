@@ -10,6 +10,7 @@
     "measured": 17,
     "estimated": 95,
     "subregion": 124,
-    "default": 6
+    "default": 6,
+    "provinces": 4
   }
 }

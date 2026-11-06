@@ -235,7 +235,8 @@ lunar shadow falls over Mexico and Texas as in the DSCOVR/EPIC image of that day
   (an earlier fit had taken Japan and Greece frames for Italy and the
   Pearl River Delta for Korea and Taiwan): the Gulf sodium 0.9; Greece and
   Turkey 0.35; Cyprus, Israel and Palestine 0.35-0.4; Egypt 0.15 (+0.1
-  cool); China 0.35 (+0.1); Japan 0.5 (+0.45 cool, little white LED); India
+  cool); China by province where the film shows it (Guangdong 0.1 with 0.4
+  cool, the Yangtze delta 0.68 with 0.12; elsewhere 0.35 with 0.1); Japan 0.5 (+0.45 cool, little white LED); India
   0.06 and Pakistan 0.1, with 0.65 and 0.55 cool. Elsewhere they are
   estimated by country and subregion (one global 15 % sodium share drew
   every city cream). The cool lamp is the footage's own white with red cut
@@ -258,9 +259,9 @@ lunar shadow falls over Mexico and Texas as in the DSCOVR/EPIC image of that day
   odds (an invented map; only each country's mean is measured), blended
   over a district's width and faded to the mean once a pixel spans a
   district, so mixed countries show the footage's patchwork of orange,
-  white and cyan towns and the globe does not shimmer. One value per
-  country cannot hold China's range (the Pearl River Delta reads 1.14 /
-  0.84 in the footage, Shanghai 1.36 / 0.62). Light diffused by air or cloud (the halo over a city, low cloud
+  white and cyan towns and the globe does not shimmer. Guangdong renders
+  0.98 against 0.98-1.10 and Jiangsu/Zhejiang 1.40-1.42 against 1.35-1.49
+  (one national value drew them 1.20 and 1.15-1.19). Light diffused by air or cloud (the halo over a city, low cloud
   lit from below) keeps the local lamps' mixed colour. City light
   under a cloud comes through it at the light map's own ~1 km (about the
   cloud's thickness), dimmed by what the cloud reflects back down
