@@ -1185,9 +1185,23 @@ def _bt(counts):
 
 
 PROPS_SIZE = (2048, 1024)
+# Thin-cloud veil from the infrared alone (`cloud_properties`, alpha):
+# optical depth of the thin cloud a cell holds against how much colder than
+# its clear-sky reference the 10.7 um cell is, fitted to the GOES-19/18
+# daytime veil (cloud_veil.py) over cells with little opaque cover, |lat| <
+# 60 (5 Nov 2026 14-21Z GMGSI replay).
+# Open water only: over land the clear reference swings with the day (at
+# 7 am the ground still sits at its night composite) and the estimate drew
+# an even grey haze over morning Australia (held out: correlation 0.48).
+# Mean GOES veil per 2 K bin of 628 k sea cells (14-17Z), less its 0.25
+# floor (GOES also reports thin cloud where the infrared is warmer than
+# clear sky). Held out (18-21Z): correlation 0.57 with the GOES veil, RMS
+# error 0.57 against 0.83 for no veil, the only choice outside GOES before.
+CIRRUS_COLD_K = (-3.0, -1.0, 1.0, 3.0, 5.0, 7.0, 9.0, 11.0, 13.0, 15.0, 17.0)
+CIRRUS_TAU = (0.0, 0.13, 0.51, 0.69, 0.73, 0.77, 0.83, 0.91, 0.98, 1.03, 1.05)
 
 
-def cloud_properties(cover, vis_excess, vis_cloud, vis_surface, ir, ir_cold, day, fill, edge):
+def cloud_properties(cover, vis_excess, vis_cloud, vis_surface, ir, ir_cold, day, fill, edge, sea=None):
     """What the cloud in each pixel is, for the renderer (`clouds-props`,
     2048x1024 BGRA): R top height (km / 16), G optical thickness (0 a thin
     veil, 1 an opaque deck), B ice share (high and thin: cirrus), A 1.
@@ -1197,7 +1211,13 @@ def cloud_properties(cover, vis_excess, vis_cloud, vis_surface, ir, ir_cold, day
     low (it lets warmth through), deep convection right. Thickness is the
     in-cloud albedo by day (the excess over clear divided among the cloudy
     share); at night only height speaks for it. Where the model filled the
-    observation, a mid-level default."""
+    observation, a mid-level default.
+
+    Alpha is the thin-cloud veil the opaque cover leaves out, as
+    255 * (1 - tau / 4) (cloud_veil.to_alpha): from the infrared by day
+    (CIRRUS_COLD_K) over open water (`sea`, boolean; None: nowhere), so the
+    seas around Asia, Africa and Europe get the veils GOES measures off the
+    Americas; the GOES veil replaces it where GOES saw."""
     cold = np.nan_to_num(_bt(ir_cold) - _bt(ir), nan=0.0)
     share = np.clip(cover, 0.3, 1.0)
     top = np.clip(cold / 6.5 / share, 0.5, 15.0)
@@ -1221,8 +1241,16 @@ def cloud_properties(cover, vis_excess, vis_cloud, vis_surface, ir, ir_cold, day
         den = np.asarray(Image.fromarray(np.asarray(weight, np.float32)).resize(PROPS_SIZE, Image.Resampling.BOX))
         return np.where(den > 1e-3, num / np.maximum(den, 1e-3), shrink(field))
     weight = np.clip(cover, 0.02, 1.0).astype(np.float32)
+    cell_cover = shrink(cover)
+    lat = 90.0 - (np.arange(height) + 0.5) * 180.0 / height
+    veil = (np.interp(shrink(cold), CIRRUS_COLD_K, CIRRUS_TAU)
+            * (1.0 - smoothstep(0.3, 0.6, cell_cover))          # opaque cover draws itself
+            * smoothstep(0.0, 0.2, shrink(day))                 # by day, as the GOES veil
+            * (1.0 - shrink(model))                             # not over the model's fill
+            * smoothstep(65.0, 55.0, np.abs(lat))[:, None]      # polar inversions fool it
+            * (smoothstep(0.5, 1.0, shrink(sea)) if sea is not None else 0.0))
     props = np.stack([shrink(top, weight) / 16.0, shrink(thickness, weight), shrink(ice, weight),
-                      np.ones((height, width), np.float32)], axis=-1)
+                      1.0 - np.clip(veil / 4.0, 0.0, 1.0)], axis=-1)
     return np.round(np.clip(props, 0, 1) * 255).astype(np.uint8)
 
 
@@ -1342,7 +1370,7 @@ def cloud_cover(now, vis, ir, vis_time, observed, gfs_cloud, gfs_low, aerosol=No
         aod, angstrom = aerosol
         extra = [upsample((angstrom + 0.5) / 3.0), upsample(np.sqrt(aod / 4.0))]
     rgba = np.stack([cover, height if sea_ice is None else sea_ice, *extra], axis=-1)
-    props = cloud_properties(cover, vis_excess, vis_cloud, vis_surface, ir, ir_cold, day, fill, edge)
+    props = cloud_properties(cover, vis_excess, vis_cloud, vis_surface, ir, ir_cold, day, fill, edge, ocean)
     return np.round(np.clip(rgba, 0, 1) * 255).astype(np.uint8), int(observed.timestamp()), \
         deep_convection(ir, ir_cold, lat), props
 
@@ -1528,15 +1556,23 @@ def weather():
                 # Thin cloud the opaque cover leaves out: GOES-19/18 optical
                 # depth of the same hour in the properties' alpha
                 # (cloud_veil.py; 255 = no veil, as before it existed).
+                # Elsewhere the infrared's estimate (cloud_properties).
                 props_alpha = props[:, :, 3]
-                if not os.environ.get("EARTH_NATIVE_NO_CLOUD_VEIL"):
+                if os.environ.get("EARTH_NATIVE_NO_CLOUD_VEIL"):
+                    props_alpha = np.full_like(props_alpha, 255)
+                else:
                     try:
                         import cloud_veil
-                        veil, veil_share = cloud_veil.build(
+                        veil, veil_share, view = cloud_veil.build(
                             datetime.fromtimestamp(clouds_utc, timezone.utc), PROPS_SIZE,
-                            log=lambda message: print(message, file=sys.stderr, flush=True))
+                            log=lambda message: print(message, file=sys.stderr, flush=True), with_mask=True)
                         if veil_share > 0.0:
-                            props_alpha = cloud_veil.to_alpha(veil)
+                            # GOES fades into the infrared estimate over the
+                            # outer 8 degrees of its disk (no step at 66).
+                            near = smoothstep(math.cos(math.radians(cloud_veil.MAX_CENTRAL_DEG)),
+                                              math.cos(math.radians(cloud_veil.MAX_CENTRAL_DEG - 8.0)), view)
+                            props_alpha = np.round(near * cloud_veil.to_alpha(veil)
+                                                   + (1.0 - near) * props_alpha).astype(np.uint8)
                     except Exception as error:  # an enhancement, never a failure
                         print(f"thin cloud veil unavailable, opaque cover only: {error}", file=sys.stderr, flush=True)
                 # The observation as it stands in the middle of the half hour

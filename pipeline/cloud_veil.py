@@ -138,9 +138,11 @@ def _sun_cos(when, lat, lon):
     return np.sin(phi) * math.sin(decl) + np.cos(phi) * math.cos(decl) * np.cos(hour_angle)
 
 
-def build(when, size, log=print):
+def build(when, size, log=print, with_mask=False):
     """(veil tau / TAU_MAX on the `size` (width, height) grid, share of the
-    map covered by a satellite's daytime retrieval)."""
+    map covered by a satellite's daytime retrieval[, when `with_mask` the
+    cosine of the central angle to the satellite each cell was taken from,
+    -1 where none retrieved])."""
     width, height = size
     when = when.astimezone(timezone.utc)
     best_cos = np.full((height, width), -1.0)
@@ -186,6 +188,8 @@ def build(when, size, log=print):
     share = float((best_cos > -1.0).mean())
     log(f"cloud veil: {', '.join(used) or 'no satellite'}; daytime retrieval on {share:.0%} of the map, "
         f"mean thin optical depth there {float(veil[best_cos > -1].mean() * TAU_MAX) if share else 0:.2f}")
+    if with_mask:
+        return np.clip(veil, 0.0, 1.0), share, best_cos
     return np.clip(veil, 0.0, 1.0), share
 
 

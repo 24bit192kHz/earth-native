@@ -212,6 +212,25 @@ class DataPipelineTests(unittest.TestCase):
         self.assertLess(cumulus[0], 2.0)
         self.assertLess(cumulus[2], 0.05)
 
+    def test_infrared_veil_marks_thin_cold_cloud_by_day_only(self):
+        shape = (4, 8)
+        ones = np.ones(shape, np.float32)
+        def veil(cover, cold_k, day=1.0, fill=0.0, sea=True):
+            # counts: 65 is 297.5 K; 10.7 um counts fall 2 per K above 242 K
+            ir = 65.0 + 2.0 * cold_k
+            vis_cloud = pipeline.cloud_fraction(np.full(shape, 0.02))
+            with patch.object(pipeline, "PROPS_SIZE", (4, 2)):
+                out = pipeline.cloud_properties(np.full(shape, cover), np.full(shape, 0.02), vis_cloud,
+                                                np.full(shape, 0.035), np.full(shape, ir), np.full(shape, 65.0),
+                                                np.full(shape, day), fill * ones, ones, np.full(shape, sea))
+            return 4.0 * (1.0 - out[1, 0, 3] / 255.0)
+        self.assertGreater(veil(0.05, 10.0), 0.7)        # 10 K colder than clear: cirrus
+        self.assertLess(veil(0.05, -3.0), 0.02)          # warmer than the reference: none
+        self.assertLess(veil(0.05, 10.0, day=0.0), 0.02)  # never by night
+        self.assertLess(veil(0.9, 10.0), 0.02)           # the opaque cover draws itself
+        self.assertLess(veil(0.05, 10.0, fill=1.0), 0.02)  # nor over the model's fill
+        self.assertLess(veil(0.05, 10.0, sea=False), 0.02)  # nor over land
+
     def test_old_cloud_noise_is_upgraded_once_with_the_same_red_channel(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(pipeline, "DATA", Path(directory)):
             textures = Path(directory) / "textures"
