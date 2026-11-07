@@ -228,6 +228,7 @@ struct CloudCut {
     float footprint;   // km, the axis the sampler reads
     float extent;      // km, the pixel's major axis
     float thin_shape;  // the imagery's streaks in the veil
+    float shade;       // inside a deck: the imagery's local structure (z, 0 = none)
     bool clear;        // no cover and no veil: nothing to cut
 };
 
@@ -242,6 +243,7 @@ CloudCut live_cloud_cut(vec2 map_uv, vec3 n, float slant, vec4 props, vec2 dx, v
     c.field = vec3(0.5, 0.0, 0.5);
     c.threshold = 2.0;
     c.thin_shape = 1.0;
+    c.shade = 0.0;
     float km_x = length(vec2(dx.x * 40075.0 * sqrt(max(1.0 - n.z * n.z, 0.0)), dx.y * 20037.5));
     float km_y = length(vec2(dy.x * 40075.0 * sqrt(max(1.0 - n.z * n.z, 0.0)), dy.y * 20037.5));
     // The sampler's 8x anisotropy reads the minor axis unless the pixel is
@@ -275,7 +277,11 @@ CloudCut live_cloud_cut(vec2 map_uv, vec3 n, float slant, vec4 props, vec2 dx, v
     // thin pixels (tau < 4) at ~20 km, in the properties' alpha.
     float thin_tau = props.w;
     float thin_shape = 1.0;
-    if (live_cloud_detail() && (cover > 0.01 || thin_tau > 0.02) && cover < 0.99) {
+    // Inside a deck (cover 0.99+) the cut is the same either way, but the
+    // imagery's structure still shades it: Sen's fronts are streaky grey and
+    // white where ours were one flat white (15:13 UTC).
+    float shade = 0.0;
+    if (live_cloud_detail() && (cover > 0.01 || thin_tau > 0.02)) {
         float detail = footprint > 2.0 ? textureGrad(clouds_ba, map_uv, dx, dy).r : live_cloud_detail_at(map_uv, dx, dy);
         if (detail > 0.5 / 255.0) {
             // Near the imagery's edge a tap blends real structure with the
@@ -287,6 +293,8 @@ CloudCut live_cloud_cut(vec2 map_uv, vec3 n, float slant, vec4 props, vec2 dx, v
             // (cloud_detail.py), so 2.5 levels up the edge lies 4-8 texels
             // inside; the imagery fades into the noise before it.
             float inside = smoothstep(0.3, 0.47, textureLod(clouds_ba, map_uv, max(log2(footprint / 2.44), 0.0) + 2.5).r);
+            shade = inside * smoothstep(0.9, 0.99, cover) * (detail - 0.5) / 0.15;
+            inside *= step(cover, 0.99);
             // The imagery's own streaks shape it below the veil's 20 km.
             thin_shape = mix(1.0, clamp(1.0 + 3.0 * (detail - 0.5), 0.0, 2.5), inside);
             float detail_spread = 0.15 * exp2(-0.5 * max(log2(footprint / 2.44), 0.0));
@@ -299,6 +307,7 @@ CloudCut live_cloud_cut(vec2 map_uv, vec3 n, float slant, vec4 props, vec2 dx, v
     }
     c.field = field;
     c.thin_shape = thin_shape;
+    c.shade = shade;
     // Cut at the (1 - cover) quantile of the whole field (sd 0.15).
     c.threshold = 0.5 + 0.15 * normal_quantile(1.0 - cover);
     return c;
@@ -355,6 +364,7 @@ vec3 live_cloud(vec2 map_uv, vec3 n, float slant, vec4 props) {
     // cloud, Sen 08:59 UTC), read as a sandy grain over the Southern Ocean
     // cyclone (10:42 UTC: 6x Sen's small bright specks, 1.6x its fine texture).
     near.z *= mix(1.0, 0.35, smoothstep(0.85, 0.98, c.cover) * smoothstep(0.6, 0.9, props.y));
+    near.y *= clamp(1.0 + 0.1 * c.shade, 0.75, 1.15);
     // A low, warm, nearly overcast deck is stratocumulus: closed cells a few
     // to ~20 km across, each a smooth dome with a bright top, the lanes
     // between them thinner and grey (Sen's live ISS camera off Namibia,
