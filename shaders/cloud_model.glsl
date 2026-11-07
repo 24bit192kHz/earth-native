@@ -339,6 +339,11 @@ vec3 live_cloud(vec2 map_uv, vec3 n, float slant, vec4 props) {
     // rather than turrets. Nearer to a pixel they would shade as salt.
     float relief = max(mix(field.z, field.x, smoothstep(3.0, 8.0, 0.287 / footprint)) - threshold, 0.0) / 0.15;
     vec3 near = vec3(opacity, mix(0.62, 0.93, smoothstep(0.0, 1.1, rise)), relief / (relief + 2.5));
+    // Thick overcast (nimbostratus, a front's shield) has smooth tops: the
+    // sub-km cells' relief, right for cumulus and a front's towers (thinner
+    // cloud, Sen 08:59 UTC), read as a sandy grain over the Southern Ocean
+    // cyclone (10:42 UTC: 6x Sen's small bright specks, 1.6x its fine texture).
+    near.z *= mix(1.0, 0.35, smoothstep(0.85, 0.98, c.cover) * smoothstep(0.6, 0.9, props.y));
     // A low, warm, nearly overcast deck is stratocumulus: closed cells a few
     // to ~20 km across, each a smooth dome with a bright top, the lanes
     // between them thinner and grey (Sen's live ISS camera off Namibia,
