@@ -7,9 +7,11 @@ mod data_dir;
 mod day_color;
 mod debug_capture;
 mod debug_scenes;
+mod events;
 mod earthvt;
 mod ipc;
 mod orbit;
+mod places;
 mod sgp4;
 mod sky;
 mod star_catalog;
@@ -305,7 +307,17 @@ fn serve(debug_screenshots: bool) -> Result<(), Box<dyn std::error::Error>> {
             loop {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        // A JSON `subscribe` keeps its connection: the panel
+                        // reads the state stream and sends commands on it.
                         let response = match ipc::read_request(&stream) {
+                            Ok(ipc::Request::Json(line)) => match serde_json::from_str::<serde_json::Value>(&line) {
+                                Ok(request) if request["cmd"] == "subscribe" => {
+                                    app.add_subscriber(stream, request["hz"].as_f64().unwrap_or(10.0));
+                                    continue;
+                                }
+                                Ok(request) => app.handle_json(&request).to_string(),
+                                Err(error) => serde_json::json!({"ok": false, "error": format!("bad JSON: {error}")}).to_string(),
+                            },
                             Ok(request) => app.handle_socket_request(request),
                             Err(error) => format!("error {error}"),
                         };
@@ -318,6 +330,11 @@ fn serve(debug_screenshots: bool) -> Result<(), Box<dyn std::error::Error>> {
             Ok(PostAction::Continue)
         },
     )?;
+    // The control panels' state stream (and their commands), ~10 Hz while
+    // one listens.
+    loop_handle.insert_source(Timer::immediate(), |_, _, app| {
+        TimeoutAction::ToDuration(app.service_subscribers())
+    })?;
     loop_handle.insert_source(Timer::immediate(), |_, _, app| {
         if let Err(error) = app.render_frame() {
             eprintln!("earth-native: render failure: {error}");

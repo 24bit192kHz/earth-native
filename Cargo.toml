@@ -32,6 +32,7 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 # Xorg frontend: XCB connection (for VK_KHR_xcb_surface), RandR monitors,
 # and the SHAPE input region that makes the desktop window click-through.
 x11rb = { version = "0.13", features = ["allow-unsafe-code", "dl-libxcb", "randr", "shape"] }
+jiff = { version = "0.2.38", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 
 [build-dependencies]
 cc = "1"

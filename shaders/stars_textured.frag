@@ -232,6 +232,14 @@ void main() {
         vec3 across = limb_transmission(camera, ray);
         float behind_air = max(dot(across * across, vec3(0.2126, 0.7152, 0.0722)), 0.004);
         colour += vec3(disc * limb * min(mean_radiance * exposure, 40.0 / behind_air));
+        // The corona is always there, ~1e-6 of the photosphere's radiance
+        // just off the limb and falling with about the cube of the distance;
+        // the lens glare drowns it until the Moon hides the disc (then the
+        // glare goes too, vulkan.rs). The Moon's disc is mixed over it below.
+        float corona_r = sun_angle / max(sun_angular_radius, 1.0e-6);
+        if (body == 0 && corona_r > 1.0 && corona_r < 14.0) {
+            colour += vec3(0.93, 0.96, 1.0) * (mean_radiance * 1.2e-6 * pow(corona_r, -3.0) * exposure);
+        }
     }
     if (body == 0 && moon_alpha > 0.0) {
         vec3 albedo = textureGrad(moon_albedo, moon_uv, moon_dx, moon_dy).rgb;
@@ -272,6 +280,13 @@ void main() {
             max(earth_angular_radius - sun_from_moon_radius, 0.0),
             earth_angular_radius + sun_from_moon_radius,
             shadow_separation);
+        // Totality is not black: sunlight bent through the Earth's
+        // atmosphere (all its sunsets at once) reaches the umbra, ~1e-4 of
+        // sunlight and red, darker toward the centre (a Danjon 2-3 eclipse).
+        // The air also widens the umbra by about a fiftieth.
+        float umbra_radius = max(1.02 * earth_angular_radius - sun_from_moon_radius, 1.0e-5);
+        float in_umbra = 1.0 - smoothstep(0.93 * umbra_radius, 1.02 * umbra_radius, shadow_separation);
+        float umbral_light = 1.6e-4 * mix(0.35, 1.0, smoothstep(0.0, umbra_radius, shadow_separation)) * in_umbra;
         // Earthshine: sunlight reflected by the whole sunlit Earth falls on
         // the Moon's Earth-facing hemisphere, bluish and phase-dependent.
         float earth_facing = max(dot(surface_normal, earth_from_moon), 0.0);
@@ -281,7 +296,7 @@ void main() {
         vec3 earthshine = vec3(0.55, 0.62, 0.85)
             * (earthshine_scale * earth_facing * (1.0 - clamp(frame.celestial_state.y, 0.0, 1.0)));
         vec3 moon_colour = albedo
-            * (earthshine + lighting * phase_surge * eclipse_visibility);
+            * (earthshine + lighting * phase_surge * (vec3(eclipse_visibility) + vec3(1.0, 0.36, 0.13) * umbral_light));
         {
             float solar_au = frame.celestial_distances.x * (6378.137 / 149597870.7);
             float moon_exposure = exposure / (solar_au * solar_au);
@@ -295,7 +310,11 @@ void main() {
             // disc. Compress the disc so average sunlit ground sits at 0.35
             // before the camera's contrast grade (highlands then just under
             // white, maria mid-grey). Its glare scales the same way (vulkan.rs).
-            moon_exposure *= min(1.0, 0.35 / (0.12 * moon_exposure));
+            // Keyed to how lit the disc is: the eclipsed Moon stays a dim
+            // red disc (0.35 x illumination^0.3: ~0.02 in totality) instead
+            // of the full Moon's compression leaving it black.
+            float lit = max(eclipse_visibility + umbral_light, 1.0e-6);
+            moon_exposure *= min(1.0, 0.35 * pow(lit, 0.3) / (0.12 * moon_exposure * lit));
             moon_colour *= moon_exposure;
         }
         colour = mix(colour, moon_colour, moon_alpha);

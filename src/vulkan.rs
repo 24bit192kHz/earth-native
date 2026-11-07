@@ -600,6 +600,14 @@ pub struct Renderer {
     debug_scene_name: String,
     weather: Option<crate::weather::WeatherState>,
     pending_weather: Option<crate::weather::WeatherState>,
+    /// Clouds made in memory for a date far from now (wayland/control.rs):
+    /// the cover file's BGRA with a new R, and optionally the matching
+    /// properties, waiting to replace the observed ones.
+    pending_cloud_cover: Option<(Vec<u8>, Option<Vec<u8>>)>,
+    /// The bound cover is that synthetic one (today's observed structure is
+    /// then off, and today's properties unless synthetic ones came along).
+    synthetic_clouds: bool,
+    synthetic_props: bool,
     nasa_materials: bool,
     nasa_clouds: bool,
     render_quality: RenderQuality,
@@ -2323,6 +2331,9 @@ impl Renderer {
             saturn_ring_preview,
             debug_scene_name: "day-earth".to_owned(),
             weather: None,
+            pending_cloud_cover: None,
+            synthetic_clouds: false,
+            synthetic_props: false,
             pending_weather: if std::env::var_os("EARTH_NATIVE_NASA_DATA").is_some() {
                 crate::weather::WeatherState::load().unwrap_or_else(|error| {
                     eprintln!("weather unavailable; rendering without live fields: {error}"); None
@@ -2524,6 +2535,90 @@ impl Renderer {
             && self.outputs.keys().all(|id| self.suspended_outputs.contains(id))
     }
 
+    /// Replaces the observed clouds with ones made in memory: `cover` has
+    /// the observed cover file's size and layout (BGRA, cover in R), `props`
+    /// the properties file's (None: the shader's one mid-level layer).
+    pub fn set_synthetic_clouds(&mut self, cover: Vec<u8>, props: Option<Vec<u8>>) {
+        self.pending_cloud_cover = Some((cover, props));
+    }
+
+    /// Whether synthetic clouds are bound or about to be.
+    pub fn synthetic_clouds_shown(&self) -> bool {
+        self.synthetic_clouds || self.pending_cloud_cover.is_some()
+    }
+
+    /// Back to the observed clouds (re-uploads the current weather).
+    pub fn clear_synthetic_cloud_cover(&mut self) {
+        self.pending_cloud_cover = None;
+        if self.synthetic_clouds && self.pending_weather.is_none() {
+            self.pending_weather = self.weather.clone();
+        }
+    }
+
+    fn apply_cloud_cover(&mut self) -> RendererResult<()> {
+        if self.pending_weather.is_some() || self.pending_cloud_cover.is_none() {
+            return Ok(());
+        }
+        let Some(path) = self.weather.as_ref().and_then(|w| w.clouds_texture.clone()) else {
+            self.pending_cloud_cover = None;
+            return Ok(());
+        };
+        let Some(device) = self.device.as_mut() else { return Ok(()); };
+        // Descriptor updates cannot race any output's submitted command buffer.
+        for target in self.outputs.values() {
+            if !unsafe { device.device.get_fence_status(target.in_flight)? } { return Ok(()); }
+        }
+        let Some(textures) = device.day_color_textures.as_mut() else { return Ok(()); };
+        // The bytes go only once both files' layouts are known to fit, so a
+        // failure drops this one upload (the caller sees it not shown).
+        let (cover, props) = self.pending_cloud_cover.take().unwrap_or_default();
+        let source = crate::day_color::load_preview_texture("EARTH_NATIVE_WEATHER_MANIFEST", path.clone().into_os_string(),
+            crate::day_color::PreviewColorSpace::Linear)?;
+        if source.block_format().is_some() || cover.len() != (source.extent().0 * source.extent().1 * 4) as usize {
+            return Err("synthetic cloud cover does not match the observed cover's layout".into());
+        }
+        let props_source = match (&props, cloud_props_path(&path)) {
+            (Some(bytes), Some(props_path)) => {
+                let props_source = crate::day_color::load_preview_texture("EARTH_NATIVE_WEATHER_MANIFEST",
+                    props_path.into_os_string(), crate::day_color::PreviewColorSpace::Linear)?;
+                if props_source.block_format().is_some() || bytes.len() != (props_source.extent().0 * props_source.extent().1 * 4) as usize {
+                    return Err("synthetic cloud properties do not match the observed layout".into());
+                }
+                Some(props_source)
+            }
+            _ => None,
+        };
+        let texture = PinnedBgraTexture::create_from_preview(&device.device, &textures.resources, LINEAR_PREVIEW_FORMAT,
+            vk::SamplerAddressMode::CLAMP_TO_EDGE, &source, &cover, "synthetic clouds")?;
+        let props_texture = match (props_source, props) {
+            (Some(props_source), Some(bytes)) => Some(PinnedBgraTexture::create_from_preview(&device.device, &textures.resources,
+                LINEAR_PREVIEW_FORMAT, vk::SamplerAddressMode::REPEAT, &props_source, &bytes, "synthetic cloud properties")?),
+            _ => None,
+        };
+        let info = [vk::DescriptorImageInfo::default().sampler(texture.sampler)
+            .image_view(texture.view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let write = [vk::WriteDescriptorSet::default().dst_set(textures.descriptor_set).dst_binding(12)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&info)];
+        unsafe {
+            device.device.update_descriptor_sets(&write, &[]);
+            if let Some(previous) = textures.cloud_height.take() {
+                previous.destroy(&device.device);
+            }
+        }
+        textures.cloud_height = Some(texture);
+        self.synthetic_props = props_texture.is_some();
+        if let Some(props_texture) = props_texture {
+            let previous = textures.cloud_props.replace(props_texture);
+            textures.write_core_binding(&device.device, 6, textures.binding_six());
+            if let Some(previous) = previous {
+                unsafe { previous.destroy(&device.device) };
+            }
+            self.cloud_props_bound = true;
+        }
+        self.synthetic_clouds = true;
+        Ok(())
+    }
+
     pub fn reload_weather(&mut self) -> RendererResult<()> {
         if !self.nasa_materials {
             return Err("weather requires the NASA data material".into());
@@ -2564,6 +2659,8 @@ impl Renderer {
         // height map, unused by the NASA material).
         let clouds = state.clouds_texture.clone();
         self.live_clouds_bound = false;
+        self.synthetic_clouds = false;
+        self.synthetic_props = false;
         self.cloud_props_bound = false;
         self.cloud_detail_bound = false;
         self.snow_bound = false;
@@ -2741,6 +2838,9 @@ impl Renderer {
             eprintln!("weather upload failed; retaining previous fields: {error}");
             self.pending_weather = None;
         }
+        if let Err(error) = self.apply_cloud_cover() {
+            eprintln!("earth-native: typical-day clouds not applied: {error}");
+        }
         uniforms.nasa_materials = self.nasa_materials;
         uniforms.nasa_clouds = self.nasa_clouds;
         uniforms.night_log_radiance = self.night_emission.as_ref().is_some_and(NightEmissionPreview::log_radiance);
@@ -2762,11 +2862,14 @@ impl Renderer {
             let props_resident = self.device.as_ref()
                 .and_then(|device| device.day_color_textures.as_ref())
                 .is_some_and(|textures| textures.cloud_props.is_some());
-            uniforms.live_cloud_props = uniforms.live_clouds && self.cloud_props_bound && props_resident;
+            // Today's properties do not belong to synthetic clouds' shapes.
+            uniforms.live_cloud_props = uniforms.live_clouds && self.cloud_props_bound && props_resident
+                && (!self.synthetic_clouds || self.synthetic_props);
             let detail_resident = self.device.as_ref()
                 .and_then(|device| device.day_color_textures.as_ref())
                 .is_some_and(|textures| textures.cloud_detail.is_some());
-            uniforms.live_cloud_detail = uniforms.live_clouds && self.cloud_detail_bound && detail_resident;
+            // Today's observed structure does not belong to a typical day's cover.
+            uniforms.live_cloud_detail = uniforms.live_clouds && self.cloud_detail_bound && detail_resident && !self.synthetic_clouds;
             let snow_resident = self.device.as_ref()
                 .and_then(|device| device.day_color_textures.as_ref())
                 .is_some_and(|textures| textures.snow.is_some());
@@ -3495,8 +3598,12 @@ fn camera_settings(uniforms: FrameUniforms, body_selector: f32, exposure: &Expos
             // Like the Moon, the Sun is shown as the adapted eye sees it:
             // the disc saturates (stars_textured.frag) and its glare carries
             // a fixed display-relative energy, a soft glow at any exposure.
+            // The part of the disc the Moon leaves uncovered (a solar
+            // eclipse seen from the camera): in totality the glare goes and
+            // the corona shows (stars_textured.frag).
             sun_light: source(frame.celestial_sun_view,
-                sun_irradiance * (SUN_GLARE / (f64::from(preexposure) * sun_irradiance)).min(1.0), true),
+                sun_irradiance * (SUN_GLARE / (f64::from(preexposure) * sun_irradiance)).min(1.0)
+                    * if earth { disc_uncovered(frame.celestial_sun_view, frame.celestial_moon_view) } else { 1.0 }, true),
             moon: to_camera(frame.celestial_moon_view),
             // The Moon disc is compressed toward display white like the
             // eye's local adaptation (stars_textured.frag); so is its glare.
@@ -3512,6 +3619,28 @@ fn camera_settings(uniforms: FrameUniforms, body_selector: f32, exposure: &Expos
             ..PostFrame::default()
         },
     }
+}
+
+/// Fraction of a disc (direction xyz, angular radius w) not covered by a
+/// second disc in front of it: two circles' overlap on the sky.
+fn disc_uncovered(back: [f32; 4], front: [f32; 4]) -> f64 {
+    let (r1, r2) = (f64::from(back[3]).max(1.0e-9), f64::from(front[3]).max(0.0));
+    let dot = (f64::from(back[0]) * f64::from(front[0]) + f64::from(back[1]) * f64::from(front[1]) + f64::from(back[2]) * f64::from(front[2])).clamp(-1.0, 1.0);
+    let d = dot.acos();
+    if dot <= 0.0 || d >= r1 + r2 {
+        return 1.0;
+    }
+    if d <= (r2 - r1).max(0.0) {
+        return 0.0;
+    }
+    if d <= r1 - r2 {
+        return 1.0 - (r2 * r2) / (r1 * r1);
+    }
+    let a = (d * d + r1 * r1 - r2 * r2) / (2.0 * d * r1);
+    let b = (d * d + r2 * r2 - r1 * r1) / (2.0 * d * r2);
+    let overlap = r1 * r1 * a.clamp(-1.0, 1.0).acos() + r2 * r2 * b.clamp(-1.0, 1.0).acos()
+        - 0.5 * ((-d + r1 + r2) * (d + r1 - r2) * (d - r1 + r2) * (d + r1 + r2)).max(0.0).sqrt();
+    (1.0 - overlap / (std::f64::consts::PI * r1 * r1)).clamp(0.0, 1.0)
 }
 
 /// Bakes the atmosphere tables (sky.rs) and uploads them as half floats.

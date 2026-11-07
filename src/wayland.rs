@@ -50,6 +50,7 @@ use crate::{
 };
 
 pub mod x11;
+mod control;
 
 const IDLE_FRAME_RATE: u32 = 15;
 // Riding the ISS the ground moves continuously (~16-39 px/s on a 3440 px
@@ -324,7 +325,21 @@ pub struct NativeApp {
     last_tick: Instant,
     last_render_ms: f32,
     frame_cadence: FrameCadence,
-    fixed_unix_seconds: Option<i64>,
+    /// The scene's clock: live, paused or running at a rate (control.rs).
+    time: control::TimeControl,
+    /// A camera flight or a globe turn in progress (control.rs).
+    flight: Option<control::Flight>,
+    globe_turn: Option<control::GlobeTurn>,
+    /// Place names for search, fly-to and "what is here" (places.rs).
+    gazetteer: Option<crate::places::Gazetteer>,
+    /// The gazetteer while it loads on its own thread (0.3 s at start).
+    gazetteer_loading: Option<std::sync::mpsc::Receiver<crate::places::Gazetteer>>,
+    weather_sample: Option<control::WeatherSample>,
+    /// Typical-day clouds for dates far from now (control.rs).
+    climate: control::ClimateClouds,
+    control_cache: control::ControlCache,
+    /// Panels listening on the socket (`{"cmd":"subscribe"}`).
+    subscribers: Vec<control::Subscriber>,
     active_unix_seconds: i64,
     last_astronomy_second: i64,
     last_astronomy_error: Option<String>,
@@ -432,7 +447,15 @@ impl NativeApp {
             last_tick: now,
             last_render_ms: 0.0,
             frame_cadence: FrameCadence::new(now),
-            fixed_unix_seconds: None,
+            time: control::TimeControl::live(),
+            flight: None,
+            globe_turn: None,
+            gazetteer: None,
+            gazetteer_loading: Some(control::load_gazetteer_in_background()),
+            weather_sample: None,
+            climate: control::ClimateClouds::load(),
+            control_cache: control::ControlCache::default(),
+            subscribers: Vec::new(),
             active_unix_seconds: unix_seconds,
             last_astronomy_second: unix_seconds,
             last_astronomy_error: None,
@@ -482,11 +505,15 @@ impl NativeApp {
             frame_interval(INTERACTIVE_FRAME_RATE)
         } else if self.riding_iss() {
             frame_interval(ONBOARD_FRAME_RATE)
-        } else if self.fixed_unix_seconds.is_none() && self.renderer.has_weather_animation() {
+        } else if self.time.is_running() {
+            frame_interval(INTERACTIVE_FRAME_RATE)
+        } else if self.time.is_live() && self.renderer.has_weather_animation() {
             frame_interval(WEATHER_ANIMATION_FRAME_RATE)
         } else {
             self.idle_interval
         };
+        // A typical-day cloud frame on its way: look again soon to show it.
+        let mode = if self.climate.busy() { mode.min(Duration::from_millis(100)) } else { mode };
         match self.motion_frame_rate() {
             0 => mode,
             rate => mode.min(frame_interval(rate)),
@@ -502,7 +529,9 @@ impl NativeApp {
             INTERACTIVE_FRAME_RATE
         } else if self.riding_iss() {
             ONBOARD_FRAME_RATE
-        } else if self.fixed_unix_seconds.is_none() && self.renderer.has_weather_animation() {
+        } else if self.time.is_running() {
+            INTERACTIVE_FRAME_RATE
+        } else if self.time.is_live() && self.renderer.has_weather_animation() {
             WEATHER_ANIMATION_FRAME_RATE
         } else {
             IDLE_FRAME_RATE
@@ -651,7 +680,7 @@ impl NativeApp {
         let (active_seconds, active_microseconds) = if self.debug_mode {
             (1_710_936_000, 0) // 2024-03-20 12:00 UTC, repeatable weather animation.
         } else {
-            active_timestamp(self.fixed_unix_seconds, wall_timestamp)
+            self.time.timestamp(now, wall_timestamp)
         };
         self.active_unix_seconds = active_seconds;
         let elapsed = now.saturating_duration_since(self.last_tick);
@@ -663,6 +692,8 @@ impl NativeApp {
         // idle that drift is usually sub-pixel: the motion gate below decides
         // whether it needs a present. Structural `dirty` is untouched.
         self.camera.tick(elapsed.as_secs_f32());
+        self.advance_camera_moves(now);
+        self.sync_climate_clouds(now);
         self.fly(elapsed.as_secs_f32());
         if self.pov_active() && (self.keyboard_yaw != 0.0 || self.keyboard_pitch != 0.0) {
             let degrees = POV_KEY_DEGREES_PER_SECOND * self.pov_scale() * elapsed.as_secs_f32().min(0.1);
@@ -730,7 +761,8 @@ impl NativeApp {
             let motion_px = self.sample_motion(now, &view, &cached);
             if !self.dirty
                 && !self.riding_iss()
-                && !(self.fixed_unix_seconds.is_none() && self.renderer.has_weather_animation())
+                && !(self.time.is_live() && self.renderer.has_weather_animation())
+                && !self.time.is_running()
                 && !self.is_interactive(now)
                 && self.renderer_clean
                 && self.presented_view.is_some()
@@ -1064,6 +1096,10 @@ impl NativeApp {
 
     pub fn handle_socket_request(&mut self, request: ipc::Request) -> String {
         match request {
+            ipc::Request::Json(line) => match serde_json::from_str::<serde_json::Value>(&line) {
+                Ok(request) => self.handle_json(&request).to_string(),
+                Err(error) => format!("{{\"ok\":false,\"error\":\"bad JSON: {}\"}}", error.to_string().replace('"', "'")),
+            },
             ipc::Request::Status => self.status_line(),
             ipc::Request::Camera { yaw, pitch, distance } => {
                 let values = [yaw, pitch, distance].map(|value| value.parse::<f32>().unwrap_or(f32::NAN));
@@ -1231,18 +1267,19 @@ impl NativeApp {
         // a time without treating each step as an editorial jump cut. Large
         // jumps and ordinary IPC retain the immediate re-metering behavior.
         let replay_step = std::env::var_os("EARTH_NATIVE_REPLAY_TIME").is_some_and(|v| v == "1")
-            && self.fixed_unix_seconds.is_some_and(|previous| previous.abs_diff(seconds) <= 2);
+            && self.time.mode == control::TimeMode::Paused
+            && (self.time.anchor_scene as i64).abs_diff(seconds) <= 2;
         if !replay_step {
             self.renderer.snap_exposure();
         }
-        self.fixed_unix_seconds = Some(seconds);
+        self.time = control::TimeControl::paused(seconds as f64);
         self.active_unix_seconds = seconds;
         self.update_celestial_state(seconds);
         self.dirty = true;
     }
 
     fn restore_live_time(&mut self) {
-        self.fixed_unix_seconds = None;
+        self.time = control::TimeControl::live();
         if let Some((seconds, _)) = unix_utc_timestamp(SystemTime::now()) {
             self.active_unix_seconds = seconds;
             self.update_celestial_state(seconds);
@@ -1325,7 +1362,7 @@ impl NativeApp {
             ) * 60.0;
         format!(
             "time_mode={} active_unix_utc={} astronomy={} sun={} sun_yaw={:.3} sun_pitch={:.3} sun_distance_earth_radii={sun_distance:.3} sun_apparent_diameter_arcmin={sun_apparent_diameter_arcminutes:.3} moon={} moon_yaw={:.3} moon_pitch={:.3} moon_distance_earth_radii={moon_distance:.3} moon_apparent_diameter_arcmin={moon_apparent_diameter_arcminutes:.3} moon_illumination={illumination:.6} moon_phase_radians={phase:.6}",
-            if self.fixed_unix_seconds.is_some() { "fixed" } else { "live" },
+            match self.time.mode { control::TimeMode::Live => "live", control::TimeMode::Paused => "fixed", control::TimeMode::Running => "running" },
             self.active_unix_seconds,
             self.astronomy_status(),
             sun_state,
@@ -2190,6 +2227,9 @@ impl NativeApp {
     /// a fixed viewpoint it grabs the view and turns the camera; otherwise it
     /// orbits the globe.
     fn control_drag(&mut self, delta_x: f32, delta_y: f32) -> bool {
+        // Steering takes over from a flight in progress.
+        self.flight = None;
+        self.globe_turn = None;
         if !self.pov_active() {
             return self.camera.orbit_mouse(delta_x, delta_y);
         }
@@ -2220,6 +2260,10 @@ impl NativeApp {
     fn handle_evdev_key(&mut self, key: u32, pressed: bool, ctrl_held: bool) {
         if self.controlled_output.is_none() {
             return;
+        }
+        if pressed {
+            self.flight = None;
+            self.globe_turn = None;
         }
         if pressed && ctrl_held && (key == 105 || key == 106) {
             let bodies = crate::body::Body::TOUR;

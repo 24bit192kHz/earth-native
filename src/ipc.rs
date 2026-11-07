@@ -13,6 +13,8 @@ pub const SOCKET_NAME: &str = "earth-native.sock";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
+    /// A JSON request line (the control surface; wayland/control.rs).
+    Json(String),
     Status,
     CaptureFrame,
     WeatherReload,
@@ -50,6 +52,7 @@ pub enum Request {
 impl Request {
     pub fn encode(&self) -> String {
         match self {
+            Self::Json(line) => format!("{line}\n"),
             Self::Status => "status\n".to_owned(),
             Self::CaptureFrame => "capture_frame\n".to_owned(),
             Self::WeatherReload => "weather reload\n".to_owned(),
@@ -78,6 +81,9 @@ impl Request {
     }
 
     pub fn parse(line: &str) -> Result<Self, &'static str> {
+        if line.trim_start().starts_with('{') {
+            return Ok(Self::Json(line.trim().to_owned()));
+        }
         let fields = line.split_whitespace().collect::<Vec<_>>();
         match fields.as_slice() {
             ["status"] => Ok(Self::Status),
