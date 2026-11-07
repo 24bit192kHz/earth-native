@@ -314,7 +314,11 @@ vec3 live_cloud(vec2 map_uv, vec3 n, float slant, vec4 props) {
     vec3 field = c.field;
     float threshold = c.threshold;
     float footprint = c.footprint;
-    float thin_tau = props.w;
+    // Inside a deck the gaps are seldom clear sea: a thin layer fills them.
+    // Sen 12:22, 14:00 UTC and the 09:12 deck have no clear sea anywhere
+    // in the frame's centre (darkest 5 % 0.23-0.34 grey-blue, ours 0.00-0.04
+    // navy): the partial cover drew opaque cloud and black holes.
+    float thin_tau = max(props.w, 4.0 * smoothstep(0.55, 0.95, c.cover));
     // What the pixel's mip has averaged away (sd `lost`) is the detail
     // inside the pixel, so the share of the pixel that is cloud is the
     // normal CDF of (field - cut) / lost: crisp where the pixel is smaller
