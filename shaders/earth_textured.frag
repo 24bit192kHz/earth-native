@@ -356,8 +356,17 @@ vec3 aerosol_extinction_at(vec3 unit) {
 // crowd toward `dense` (clamped into the segment), where the air is densest:
 // the ground end of a downward ray or the tangent point of a limb ray. The
 // aerosol load is taken at that point, where the ray meets the haze layer.
+// The multiple-scattering table assumes a 0.12 ground (src/sky.rs). Over a
+// bright deck the air is lit from below too: baked at albedo 0.7 the term is
+// 1.3-2.9x (more with a high Sun, more in red/green), which this fits
+// (1 + a mu^1.3 (albedo - 0.12) / 0.58). Sen's limb over the Southern Ocean
+// decks is that much brighter than ours (blue 0.55 vs 0.39-0.42).
+vec3 multiscatter_gain(float mu_sun, float albedo_below) {
+    return 1.0 + vec3(2.5, 2.1, 1.5) * pow(max(mu_sun, 0.0), 1.3) * ((albedo_below - GROUND_HAZE_ALBEDO) / 0.58);
+}
+
 void march(vec3 origin, vec3 direction, float t0, float t1, float dense, int steps,
-    Light sun, Light moon, bool with_moon, inout vec3 radiance, inout vec3 transmittance) {
+    Light sun, Light moon, bool with_moon, float albedo_below, inout vec3 radiance, inout vec3 transmittance) {
     if (t1 <= t0) return;
     dense = clamp(dense, t0, t1);
     vec3 aerosol_extinction = aerosol_extinction_at(normalize(origin + direction * dense));
@@ -388,7 +397,7 @@ void march(vec3 origin, vec3 direction, float t0, float t1, float dense, int ste
         float mu_sun = dot(n, sun.direction);
         vec3 source = sun.irradiance * (light_transmittance(r, mu_sun, sun.angular_radius)
                 * (rayleigh * sun.rayleigh + aerosol * sun.aerosol)
-            + multiscatter(r, mu_sun) * (rayleigh + aerosol));
+            + multiscatter(r, mu_sun) * multiscatter_gain(mu_sun, albedo_below) * (rayleigh + aerosol));
         if (with_moon) {
             float mu_moon = dot(n, moon.direction);
             source += moon.irradiance * (light_transmittance(r, mu_moon, moon.angular_radius)
@@ -1679,12 +1688,15 @@ void main() {
         // preserve the 16-step integration near the horizon and the
         // separate 32-step limb march below.
         int air_steps = view_cos > 0.35 ? 12 : 16;
-        march(origin_km, ray, t_entry, t_split, t_split, air_steps, sun_light, moon_light, with_moon,
+        // What lies below lights the air from beneath: the observed cover.
+        float albedo_below = live_clouds() && !clouds_off()
+            ? mix(GROUND_HAZE_ALBEDO, 0.7, clamp(live_cloud_cover(map_uv, map_dx, map_dy), 0.0, 1.0)) : GROUND_HAZE_ALBEDO;
+        march(origin_km, ray, t_entry, t_split, t_split, air_steps, sun_light, moon_light, with_moon, albedo_below,
             above_radiance, above_transmittance);
         vec3 below_radiance = vec3(0.0);
         vec3 below_transmittance = vec3(1.0);
         if (through_cloud) {
-            march(origin_km, ray, t_cloud, t_ground, t_ground, 6, sun_light, moon_light, with_moon,
+            march(origin_km, ray, t_cloud, t_ground, t_ground, 6, sun_light, moon_light, with_moon, GROUND_HAZE_ALBEDO,
                 below_radiance, below_transmittance);
             // Air under the tops that lies in cloud shadow scatters little
             // sunlight: over the sea it is most of a cumulus shadow.
@@ -1841,7 +1853,12 @@ void main() {
     } else if (in_air) {
         // Limb: the densest air is at the ray's closest approach.
         float t_closest = -dot(origin_km, ray);
-        march(origin_km, ray, t_entry, t_exit, t_closest, 32, sun_light, moon_light, with_moon,
+        float limb_albedo = GROUND_HAZE_ALBEDO;
+        if (live_clouds() && !clouds_off()) {
+            vec2 tangent_uv = sphere_uv(normalize(origin_km + ray * t_closest));
+            limb_albedo = mix(GROUND_HAZE_ALBEDO, 0.7, clamp(textureLod(cloud_terrain_height, tangent_uv, 6.0).r, 0.0, 1.0));
+        }
+        march(origin_km, ray, t_entry, t_exit, t_closest, 32, sun_light, moon_light, with_moon, limb_albedo,
             radiance, transmittance);
         coverage = 1.0 - dot(transmittance, vec3(0.2126, 0.7152, 0.0722));
         if (METER_MODE == 2) {

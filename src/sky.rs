@@ -280,6 +280,10 @@ fn bilinear(table: &[[f32; 3]], width: usize, height: usize, u: f64, v: f64) -> 
 }
 
 fn multiscatter_texel(transmittance: &TransmittanceTable, r: f64, mu_s: f64) -> [f64; 3] {
+    multiscatter_texel_albedo(transmittance, r, mu_s, GROUND_ALBEDO)
+}
+
+fn multiscatter_texel_albedo(transmittance: &TransmittanceTable, r: f64, mu_s: f64, ground_albedo: f64) -> [f64; 3] {
     // Hillaire 2020, section 5.5: second-order isotropic radiance L2 and the
     // transfer factor f_ms from 64 directions; Psi = L2 / (1 - f_ms).
     const SQRT_SAMPLES: usize = 8;
@@ -324,7 +328,7 @@ fn multiscatter_texel(transmittance: &TransmittanceTable, r: f64, mu_s: f64) -> 
                 let mu_sg = (p[0] * sun[0] + p[2] * sun[2]) / rp;
                 let sun_t = transmittance.sun(rp, mu_sg);
                 for c in 0..3 {
-                    l[c] += throughput[c] * sun_t[c] * mu_sg.max(0.0) * GROUND_ALBEDO / PI;
+                    l[c] += throughput[c] * sun_t[c] * mu_sg.max(0.0) * ground_albedo / PI;
                 }
             }
             for c in 0..3 {
@@ -520,6 +524,27 @@ pub fn rgba16f_bytes(table: &[[f32; 3]]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How much brighter the air's multiple scattering is over a bright deck
+    /// (albedo 0.7) than over the table's 0.12 ground:
+    /// cargo test --release multiscatter_over_cloud -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn multiscatter_over_cloud() {
+        let transmittance: Vec<[f32; 3]> = (0..TRANSMITTANCE_WIDTH * TRANSMITTANCE_HEIGHT).map(|index| {
+            let (x, y) = (index % TRANSMITTANCE_WIDTH, index / TRANSMITTANCE_WIDTH);
+            let (r, mu) = transmittance_r_mu((x as f64 + 0.5) / TRANSMITTANCE_WIDTH as f64, (y as f64 + 0.5) / TRANSMITTANCE_HEIGHT as f64);
+            integrate_transmittance(r, mu).map(|v| v as f32)
+        }).collect();
+        let table = TransmittanceTable(&transmittance);
+        for h in [0.5, 3.0, 8.0, 15.0] {
+            for mu_s in [0.2, 0.5, 0.8] {
+                let a = multiscatter_texel_albedo(&table, GROUND_KM + h, mu_s, GROUND_ALBEDO);
+                let b = multiscatter_texel_albedo(&table, GROUND_KM + h, mu_s, 0.7);
+                println!("h {h:4.1} km mu_s {mu_s:.1}: ratio R {:.2} G {:.2} B {:.2}", b[0] / a[0], b[1] / a[1], b[2] / a[2]);
+            }
+        }
+    }
 
     #[test]
     fn vertical_optical_depths_match_the_published_constituents() {
