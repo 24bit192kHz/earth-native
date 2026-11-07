@@ -339,6 +339,21 @@ vec3 live_cloud(vec2 map_uv, vec3 n, float slant, vec4 props) {
     // rather than turrets. Nearer to a pixel they would shade as salt.
     float relief = max(mix(field.z, field.x, smoothstep(3.0, 8.0, 0.287 / footprint)) - threshold, 0.0) / 0.15;
     vec3 near = vec3(opacity, mix(0.62, 0.93, smoothstep(0.0, 1.1, rise)), relief / (relief + 2.5));
+    // A low, warm, nearly overcast deck is stratocumulus: closed cells a few
+    // to ~20 km across, each a smooth dome with a bright top, the lanes
+    // between them thinner and grey (Sen's live ISS camera off Namibia,
+    // where ours was a flat white sheet with a sandy grain). The noise's
+    // cells, 8x their cumulus size, are the domes; they take over the tops'
+    // relief from the sub-km cells, which on such a deck read as sand.
+    float sc_deck = smoothstep(0.55, 0.9, c.cover) * (1.0 - smoothstep(2.5, 4.5, props.x)) * (1.0 - props.z)
+                  * (1.0 - smoothstep(4.0, 12.0, c.extent));
+    if (sc_deck > 0.01) {
+        float dome = (cloud_noise4(n, 8.0 * CLOUD_TILE_KM / noise_scale(), vec2(0.21, 0.57), 1.5).g - 0.5) / 0.15;
+        float top = smoothstep(-2.6, 0.6, dome);
+        near.x *= mix(1.0, mix(0.88, 1.0, smoothstep(-2.6, -0.4, dome)), sc_deck);
+        near.y *= mix(1.0, mix(0.78, 1.0, top), sc_deck);
+        near.z = mix(near.z, 0.15 + 0.7 * top, sc_deck);
+    }
     // From afar, thin cover greyer and the (low-passed) field as texture.
     float far = smoothstep(4.0, 16.0, c.extent);
     vec3 wide = vec3(opacity, mix(0.55, 0.9, smoothstep(0.3, 0.95, c.cover)), opacity);
