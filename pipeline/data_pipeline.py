@@ -1650,31 +1650,57 @@ def weather():
                         "channels": {"r": "cloud fraction * (1-exp(-75 * column cloud water kg/m2))", "g": "CAPE / 4000 J/kg", "b": "log1p(precipitation mm/h) / log(51)", "a": "OVATION aurora probability / 100 percent"},
                         **clouds_meta}
             atomic_json(existing_path, metadata)
-            snapshots = sorted(path for path in existing_path.parent.iterdir()
-                               if path.is_dir() and re.fullmatch(r"\d{8}T\d{2}-\d{10}", path.name))
-            owned = {"fields.bgra", "fields.bgra.json", "clouds.bgra", "clouds.bgra.json",
-                     "clouds-props.bgra", "clouds-props.bgra.json", "clouds-detail.bc4", "clouds-detail.bc4.json",
-                     "clouds-snow.bgra", "clouds-snow.bgra.json"}
-            # One previous generation covers a reload in progress. A cloud
-            # observation retained after fetch failures may live in an older
-            # generation; protect that one until replaced or a day old.
-            retained_generation = Path(clouds_meta["clouds_texture"]).parent if clouds_meta else None
-            previews = [path for path in existing_path.parent.iterdir()
-                        if path.is_dir() and re.fullmatch(r"preview-kp[\d.]+-\d{10}", path.name)]
-            for obsolete in snapshots[:-2] + previews:
-                if obsolete == retained_generation:
-                    continue
-                names = {path.name for path in obsolete.iterdir()}
-                if {"fields.bgra", "fields.bgra.json"} <= names <= owned:
-                    for name in names:
-                        (obsolete / name).unlink()
-                    obsolete.rmdir()
+            # Never removed: this generation, the one current.json's fields
+            # point at, and a cloud observation retained after fetch failures
+            # (it may live in an older generation).
+            protected = {generation, Path(metadata["texture"]).parent}
+            if clouds_meta:
+                protected.add(Path(clouds_meta["clouds_texture"]).parent)
+            prune_generations(existing_path.parent, protected)
             print(f"Weather ready: NOAA GFS {candidate.isoformat()}", flush=True)
             return metadata
         except (HTTPError, OSError, ValueError) as error:
             last_error = error
             print(f"GFS {candidate:%Y-%m-%d %H}: {error}", file=sys.stderr, flush=True)
     raise RuntimeError(f"No complete recent GFS cycle; retaining last good data: {last_error}")
+
+
+GENERATION_FILES = {"fields.bgra", "fields.bgra.json", "clouds.bgra", "clouds.bgra.json",
+                    "clouds-props.bgra", "clouds-props.bgra.json", "clouds-detail.bc4", "clouds-detail.bc4.json",
+                    "clouds-snow.bgra", "clouds-snow.bgra.json"}
+
+
+def prune_generations(weather_dir, keep, now=None, settle_seconds=3600):
+    """Delete superseded weather generations: all but the two newest
+    snapshot directories (one covers a reload in progress) and every
+    preview, except those in `keep`. Only directories holding nothing but
+    the pipeline's own files go, including cloud-only ones a failed run
+    left behind (they were kept forever before). An incomplete one touched
+    within `settle_seconds` may be a run still writing and is left alone."""
+    now = time.time() if now is None else now
+    # Oldest first by creation time (the unix suffix), not by name: after a
+    # fallback to an older cycle the generation just written sorts before
+    # the newer cycle's by name.
+    snapshots = sorted((path for path in weather_dir.iterdir()
+                        if path.is_dir() and re.fullmatch(r"\d{8}T\d{2}-\d{10}", path.name)),
+                       key=lambda path: (int(path.name.rsplit("-", 1)[1]), path.name))
+    previews = [path for path in weather_dir.iterdir()
+                if path.is_dir() and re.fullmatch(r"preview-kp[\d.]+-\d{10}", path.name)]
+    keep = {Path(path).resolve() for path in keep if path is not None}
+    removed = []
+    for obsolete in snapshots[:-2] + previews:
+        if obsolete.resolve() in keep:
+            continue
+        names = {path.name for path in obsolete.iterdir()}
+        complete = {"fields.bgra", "fields.bgra.json"} <= names
+        if not complete and now - obsolete.stat().st_mtime < settle_seconds:
+            continue
+        if names <= GENERATION_FILES:
+            for name in names:
+                (obsolete / name).unlink()
+            obsolete.rmdir()
+            removed.append(obsolete.name)
+    return removed
 
 
 def notify_renderer():

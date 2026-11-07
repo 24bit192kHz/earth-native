@@ -2,6 +2,7 @@ import io
 import json
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -861,3 +862,30 @@ class CloudDetailTests(unittest.TestCase):
         self.assertEqual(int(grey[0, 0]), 120)
         self.assertEqual(int(grey[0, 1]), 255)
 
+
+
+class PruneGenerationsTest(unittest.TestCase):
+    def test_cloud_only_leftovers_go_and_kept_or_fresh_ones_stay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            weather = Path(tmp)
+            old = time.time() - 7200
+            def generation(name, files, mtime=old):
+                path = weather / name
+                path.mkdir()
+                for f in files:
+                    (path / f).write_bytes(b"x")
+                os.utime(path, (mtime, mtime))
+                return path
+            cloud_only = [generation(f"20261106T06-179396347{i}", ["clouds.bgra", "clouds.bgra.json"]) for i in range(3)]
+            full_old = generation("20261106T12-1793990000", ["fields.bgra", "fields.bgra.json", "clouds.bgra"])
+            retained = generation("20261106T18-1794000000", ["clouds.bgra", "clouds.bgra.json"])
+            foreign = generation("20261106T19-1794001000", ["clouds.bgra", "notes.txt"])
+            writing = generation("20261107T00-1794010000", ["clouds.bgra"], mtime=time.time())
+            newest = [generation(f"20261107T0{i}-179405000{i}", ["fields.bgra", "fields.bgra.json"]) for i in (6, 7)]
+            preview = generation("preview-kp3-1794000000", ["fields.bgra", "fields.bgra.json"])
+            removed = pipeline.prune_generations(weather, {retained})
+            for path in cloud_only + [full_old, preview]:
+                self.assertFalse(path.exists(), path.name)
+            for path in [retained, foreign, writing] + newest:
+                self.assertTrue(path.exists(), path.name)
+            self.assertEqual(len(removed), 5)
