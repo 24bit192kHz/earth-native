@@ -434,6 +434,9 @@ const ANALOG_CYCLE_DAYS: f64 = 4.0;
 
 impl ClimateClouds {
     pub fn load() -> Self {
+        // EARTH_NATIVE_TYPICAL_CLOUDS=0: always the observed clouds (test
+        // harnesses replaying a past scene with that scene's own weather).
+        let off = std::env::var("EARTH_NATIVE_TYPICAL_CLOUDS").is_ok_and(|v| matches!(v.as_str(), "0" | "off" | "false"));
         let dir = user_data_dir().join("climate");
         let meta = std::fs::read_to_string(dir.join("clouds-monthly.json")).ok()
             .and_then(|t| serde_json::from_str::<Value>(&t).ok());
@@ -441,7 +444,7 @@ impl ClimateClouds {
             .map(|m| (m["width"].as_u64().unwrap_or(720) as usize, m["height"].as_u64().unwrap_or(360) as usize))
             .unwrap_or((720, 360));
         let months = std::fs::read(dir.join("clouds-monthly.u8")).ok()
-            .filter(|b| width > 1 && height > 1 && b.len() == 12 * width * height)
+            .filter(|b| !off && width > 1 && height > 1 && b.len() == 12 * width * height)
             .map(Arc::new);
         Self { months, width, height, worker: None, last_key: None, last_check: None, last_upload: None, active: false, shown: None, failures: 0 }
     }
