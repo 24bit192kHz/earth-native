@@ -233,8 +233,14 @@ void main() {
     if (sen_look > 0.0 && share > 0.0) {
         vec3 lifted = (srgb - SEN_BLACK) / (1.0 - SEN_BLACK);
         float lifted_luma = dot(lifted, vec3(0.2126, 0.7152, 0.0722));
-        srgb = mix(srgb, clamp(SEN_GAIN * (lifted_luma + SEN_SATURATION * (lifted - lifted_luma)), 0.0, 1.0),
-                   share * (1.0 - smoothstep(0.0, 0.5, night_grade)));
+        vec3 sen = clamp(SEN_GAIN * (lifted_luma + SEN_SATURATION * (lifted - lifted_luma)), 0.0, 1.0);
+        // Its red has a toe: dark reds fall to 0 (the open sea, haze over
+        // dark land) while bright ones (sand, cloud) keep theirs. On Brazil
+        // from its nadir camera (10:31 UTC) the land's dark-to-mid red read
+        // 0.03-0.07 against our 0.09-0.12; with the toe, colour error there
+        // fell from 3.6-4.6 to 2.4-3.9 (fitted on two ocean frames).
+        sen.r *= smoothstep(0.04, 0.15, sen.r);
+        srgb = mix(srgb, sen, share * (1.0 - smoothstep(0.0, 0.5, night_grade)));
     }
     vec3 seed = vec3(gl_FragCoord.xy, post.tone.z);
     float n1 = hash13(seed);
