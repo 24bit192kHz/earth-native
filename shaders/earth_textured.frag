@@ -1598,7 +1598,18 @@ void main() {
             // Mip 2 of the 256 texel fractal: four levels down in the 1024
             // texture that stretches it (two in the old one).
             const float calm_lod = 4.0;                      // log2(1024 / 64)
-            calm = clamp(1.0 + 1.5 * (textureLod(tiling_noise, map_uv * vec2(80.0, 160.0) * noise_scale(), calm_lod).r
+            // A slow warp moves each ~500 x 125 km repeat against its
+            // neighbours (as cloud_noise4 does): read straight, the repeats
+            // lined up into a diamond mesh over the glint in the globe view
+            // (Arabian Sea, 07 Nov), several hundred km of it at a time.
+            vec2 calm_uv = map_uv * vec2(80.0, 160.0) * noise_scale();
+            calm_uv += 0.35 * vec2(sin(calm_uv.y * 1.37 + 1.7) + sin(calm_uv.x * 0.71 + 4.1),
+                                   sin(calm_uv.x * 1.13 + 2.9) + sin(calm_uv.y * 0.83 + 0.6));
+            // At least four levels down, coarser once a pixel spans more
+            // (the globe: its ~2 km texels at mip 4 grained the glint).
+            vec2 calm_texels = vec2(80.0, 160.0) * noise_scale() * vec2(textureSize(tiling_noise, 0));
+            float footprint_lod = log2(max(max(length(map_dx * calm_texels), length(map_dy * calm_texels)), 1.0));
+            calm = clamp(1.0 + 1.5 * (textureLod(tiling_noise, calm_uv, max(calm_lod, footprint_lod)).r
                 - textureLod(tiling_noise, vec2(0.5), 16.0).r), 0.55, 1.45);
         }
         // Light scattered through a cloud makes no glint: the cloud's shadow
