@@ -984,8 +984,11 @@ impl ExposureController {
                 _ => (reading.log2_luminance, reading.sunlit, reading.city),
             };
             self.target_ev = if let Some(sunlight) = self.planet {
+                // The Earth's floor (MIN_EV) is not a planet's: at Mercury
+                // (10x the sunlight, sunny 16 at -3.4) it held the camera
+                // 0.4 stop over its own cap.
                 let sunny_16 = -sunlight.max(1.0e-6).log2();
-                (Self::DAY_LUMINANCE_LOG2 - reading.log2_luminance).clamp(sunny_16, sunny_16 + 1.5).clamp(Self::MIN_EV, Self::MAX_EV)
+                (Self::DAY_LUMINANCE_LOG2 - reading.log2_luminance).clamp(sunny_16, sunny_16 + 1.5).min(Self::MAX_EV)
             } else {
                 Self::target_for(log2_luminance, sunlit, city)
             };
@@ -9355,6 +9358,30 @@ mod tests {
         // A Moon that is a sliver of the subject leaves the Earth's key alone.
         let earth = settle(None);
         assert!((settle(Some((-5.2, 0.1))) - earth).abs() < 0.05);
+    }
+
+    /// A planet is shot at sunny 16 for its own sunlight, a dark one up to
+    /// 1.5 stops over: Venus's clouds (0.72 AU) at its sunny 16, dark
+    /// Mercury near perihelion (0.31 AU) at -3.37 + 1.5, below the Earth's
+    /// floor, and dim Neptune (29.9 AU) at its sunny 16.
+    #[test]
+    fn a_planet_is_exposed_for_its_own_sunlight() {
+        let settle = |au: f32, log2_luminance: f32| {
+            let mut controller = ExposureController::new();
+            controller.planet = Some(1.0 / (au * au));
+            let reading = post::MeterReading { log2_luminance, coverage: 0.3, sunlit: 1.0, ..Default::default() };
+            let start = Instant::now();
+            for frame in 0..400 {
+                controller.update(Some(reading), None, false, start + Duration::from_millis(50 * frame));
+            }
+            controller.ev
+        };
+        let sunny_16 = |au: f32| 2.0 * au.log2();
+        assert!((settle(0.722, 2.0) - sunny_16(0.722)).abs() < 0.05);
+        let mercury = settle(0.311, -6.0);
+        assert!((mercury - (sunny_16(0.311) + 1.5)).abs() < 0.05, "{mercury}");
+        assert!(mercury < ExposureController::MIN_EV);
+        assert!((settle(29.878, -8.0) - sunny_16(29.878)).abs() < 0.05);
     }
 }
 

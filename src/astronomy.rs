@@ -595,7 +595,7 @@ mod tests {
     }
     #[test]
     fn planets_sit_where_horizons_puts_them() {
-        // JPL Horizons, 2026-11-07 23:20 UTC (unix 1794000000), geocentric
+        // JPL Horizons, 2026-11-06 21:20 UTC (unix 1794000000), geocentric
         // range (AU): Jupiter 5.4096, Saturn 8.6001, Neptune 29.1393. The
         // engine's positions differ by its light-time handling (< 0.02 %).
         let state = celestial_state(1_794_000_000).unwrap();
