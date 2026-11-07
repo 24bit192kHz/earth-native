@@ -35,6 +35,9 @@ use crate::{
 
 mod cloud_layer;
 mod post;
+mod body_points;
+pub use body_points::{BodyPoint, MAX_BODY_POINTS};
+use body_points::{BodyPointsBuffer, BodyPointsShared};
 mod shader_stats;
 
 use cloud_layer::{CloudLayer, CloudLayerShared, CLOUD_BAKE_FORMAT, CLOUD_LAYER_FORMATS};
@@ -101,7 +104,7 @@ const REFERENCE_SURFACE_RADIUS: f32 = SCENE_EARTH_RADIUS;
 const REFERENCE_ATMOSPHERE_RADIUS: f32 = crate::atmosphere::normalized_top_radius(SCENE_EARTH_RADIUS);
 const REFERENCE_GLOW_RADIUS: f32 = REFERENCE_ATMOSPHERE_RADIUS;
 // NASA A-ring outer edge, conservatively bounded for any axial orientation.
-const REFERENCE_RING_RADIUS: f32 = SCENE_EARTH_RADIUS * (136_775.0 / 60_268.0) + 0.002;
+const REFERENCE_RING_RADIUS: f32 = SCENE_EARTH_RADIUS * (140_600.0 / 60_268.0) + 0.002;
 // Unreal's raw export preserves its native BGRA8 byte order. This sRGB format
 // interprets those bytes directly and returns linear RGB from texture().
 const STAR_PANORAMA_FORMAT: vk::Format = vk::Format::B8G8R8A8_SRGB;
@@ -253,6 +256,9 @@ pub struct FrameUniforms {
     pub star_eqj_to_world: [[f32; 3]; 3],
     /// Earth's barycentric velocity / c in J2000, for annual aberration.
     pub star_aberration: [f32; 3],
+    /// Bodies seen but not drawn by the body pass (body_points.rs).
+    pub body_points: [BodyPoint; MAX_BODY_POINTS],
+    pub body_point_count: u32,
 }
 
 impl Default for FrameUniforms {
@@ -298,6 +304,8 @@ impl Default for FrameUniforms {
             focus_y: 0.5,
             star_eqj_to_world: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             star_aberration: [0.0; 3],
+            body_points: [BodyPoint::default(); MAX_BODY_POINTS],
+            body_point_count: 0,
         }
     }
 }
@@ -387,8 +395,14 @@ fn moon_scene_sphere(uniforms: &FrameUniforms) -> ([f32; 3], f32) {
 impl StarFrame {
     fn from_uniforms(uniforms: FrameUniforms, viewport: LogicalRect, physical_width: u32, scene_width: u32, body_selector: f32, preexposure: f32) -> Self {
         // world = M * eqj, so a world-space basis vector b is M^T b in J2000.
+        // The scene's vectors are longitude-mirrored (Y negated): unmirror
+        // them first. Without that the catalogue was the mirror image of the
+        // sky about the Greenwich meridian plane, right only when the view
+        // lay near it (Regulus 156.7 degrees from the Sun six hours after
+        // their 2026-08-23 conjunction).
         let m = uniforms.star_eqj_to_world;
         let to_eqj = |b: [f32; 3]| -> [f32; 3] {
+            let b = [b[0], -b[1], b[2]];
             [0, 1, 2].map(|column| (0..3).map(|row| m[row][column] * b[row]).sum())
         };
         let (right, up, forward) = (to_eqj(uniforms.right), to_eqj(uniforms.up), to_eqj(uniforms.forward));
@@ -396,11 +410,13 @@ impl StarFrame {
         let v = uniforms.star_aberration;
         let years = (uniforms.unix_seconds as f64 - crate::star_catalog::EPOCH_UNIX_SECONDS)
             / crate::star_catalog::SECONDS_PER_JULIAN_YEAR;
-        // Earth only: the other bodies keep their sky (no atmosphere to gate).
+        // Away from the Earth the camera's exposure alone gates the sky: a
+        // sunlit planet in view is shot fast and the stars beside it are
+        // black (Voyager, Cassini, Juno frames); a night exposure shows them.
         let gate = if body_selector == 0.0 {
             sky_gate(uniforms.camera_position, [uniforms.sun_direction[0], -uniforms.sun_direction[1], uniforms.sun_direction[2]], preexposure)
         } else {
-            1.0
+            smoothstep(6.0, 12.0, preexposure.max(1.0e-6).log2())
         };
         // The Moon hides the stars behind it (Earth only, as it is drawn).
         let moon = if body_selector == 0.0 {
@@ -487,22 +503,21 @@ impl ShaderFrame {
         // use this Y-mirrored vector so the terminator and the Sun stay on
         // the same side of the globe. Other bodies keep the un-mirrored
         // Earth-fixed direction from `body_sun_vector`.
-        let (sun_direction, moon_direction) = if body_selector == 0.0 {
-            (
-                mirror_earth_texture_longitude(uniforms.sun_direction),
-                mirror_earth_texture_longitude(uniforms.moon_direction),
-            )
-        } else {
-            (uniforms.sun_direction, uniforms.moon_direction)
-        };
+        // Every body's scene is the longitude-mirrored Earth-fixed frame
+        // (Y negated), the frame the camera's right = up x forward is
+        // screen-right in. Until 2026-11-08 the other planets used the
+        // unmirrored frame, which drew them (and their stars) mirrored.
+        let (sun_direction, moon_direction) = (
+            mirror_earth_texture_longitude(uniforms.sun_direction),
+            mirror_earth_texture_longitude(uniforms.moon_direction),
+        );
         let body = crate::body::Body::ALL[body_selector as usize];
         let scene_units_per_earth_radius = SCENE_EARTH_RADIUS
             * (crate::astronomy::EARTH_EQUATORIAL_RADIUS_KM / body.equatorial_radius_km()) as f32;
         let mut world_to_body = uniforms.moon_world_to_body;
-        if body == crate::body::Body::Earth {
-            // The Moon's surface normal shares the mirrored scene Y axis.
-            for row in &mut world_to_body { row[1] = -row[1]; }
-        }
+        // The body frame (the Moon's for the Earth, the planet's otherwise)
+        // reads the mirrored scene Y axis.
+        for row in &mut world_to_body { row[1] = -row[1]; }
         let (sun_direction_from_camera, sun_angular_radius, _sun_camera_distance) = camera_view(
             sun_direction,
             uniforms.sun_distance_earth_radii,
@@ -818,6 +833,15 @@ struct ExposureController {
     night_target_ev: f32,
     /// The sunrise arc as last classified (`sunrise_in_view` with hysteresis).
     sunrise: bool,
+    /// Another body than the Earth is the subject, under this much sunlight
+    /// (relative to 1 AU): exposed as a photographer would there, sunny 16
+    /// scaled by the sunlight (log2 of 1/irradiance stops: Jupiter +4.7,
+    /// Neptune +9.8) with up to 1.5 stops more for a dark subject. Metered
+    /// to the day key outright, dark Mercury came out white like Venus.
+    planet: Option<f32>,
+    /// Between bodies (a flight), with no subject in frame: the camera
+    /// opens up to the stars instead of holding the last exposure.
+    deep_space: bool,
 }
 
 impl ExposureController {
@@ -829,7 +853,7 @@ impl ExposureController {
 
     fn new() -> Self {
         Self { ev: 0.0, target_ev: 0.0, last_update: None, snap_frames: 4, stale_frames: 0, frame: 0, cut_settle_seconds: 2.0, steering_seconds: 0.0,
-            night_ev: Self::NIGHT_SERIES_EV, night_target_ev: Self::NIGHT_SERIES_EV, sunrise: false }
+            night_ev: Self::NIGHT_SERIES_EV, night_target_ev: Self::NIGHT_SERIES_EV, sunrise: false, planet: None, deep_space: false }
     }
 
     /// Daylight scenes, even dark ocean, are shot near the "sunny 16"
@@ -839,6 +863,9 @@ impl ExposureController {
     const DAY_LATITUDE_STOPS: f32 = 1.5;
     /// The Moon's exposure, a stop over the Earth's sunny-16 day key (EV 0).
     const MOON_EV: f32 = 1.0;
+    /// Nothing in frame between the planets: a star field exposure (the
+    /// sky gate opens from EV 6 to 12).
+    const DEEP_SPACE_EV: f32 = 13.0;
     /// Stops between the day key and the crew's Moon exposure at their key.
     const MOON_KEY_OFFSET: f32 = 2.88;
     const DAY_COMPENSATION: f32 = 0.6;
@@ -956,7 +983,12 @@ impl ExposureController {
                 Some(band) if sunrise_in_view => (band, 0.0, 0.0),
                 _ => (reading.log2_luminance, reading.sunlit, reading.city),
             };
-            self.target_ev = Self::target_for(log2_luminance, sunlit, city);
+            self.target_ev = if let Some(sunlight) = self.planet {
+                let sunny_16 = -sunlight.max(1.0e-6).log2();
+                (Self::DAY_LUMINANCE_LOG2 - reading.log2_luminance).clamp(sunny_16, sunny_16 + 1.5).clamp(Self::MIN_EV, Self::MAX_EV)
+            } else {
+                Self::target_for(log2_luminance, sunlit, city)
+            };
             // A near Moon is shot as the Artemis II crew shot it: 1/1000 s at
             // f/8, ISO 400 (EV100 14, a stop over sunny 16, "Looney 11"):
             // at their Earthset frames (Moon key 2^-5.2) exactly that, so the
@@ -973,6 +1005,9 @@ impl ExposureController {
             self.night_target_ev = reading.night_log2
                 .map_or(Self::NIGHT_SERIES_EV, |night| Self::target_for(night, 0.0, reading.night_city))
                 .min(Self::NIGHT_SERIES_EV);
+        }
+        if reading.is_none() && self.deep_space {
+            self.target_ev = Self::DEEP_SPACE_EV;
         }
         // A photographer never shoots a night exposure with the Sun in the
         // frame: its glare (added after metering) would white it out.
@@ -1100,6 +1135,18 @@ impl Renderer {
         self.current_body = body;
     }
 
+    /// Switch the drawn body without a cut: a flight hands over from one
+    /// body to the next while both are a pixel or less across.
+    pub fn set_body_in_flight(&mut self, body: crate::body::Body) {
+        self.current_body = body;
+    }
+
+    /// Between bodies, with no subject in frame, the camera opens up to the
+    /// stars (ExposureController::deep_space).
+    pub fn set_deep_space(&mut self, deep_space: bool) {
+        self.exposure.deep_space = deep_space;
+    }
+
     pub fn body(&self) -> crate::body::Body {
         self.current_body
     }
@@ -1182,6 +1229,8 @@ struct Pipeline {
     /// Set 2 of `layout` and the cloud pre-pass drawn before the scene
     /// (shaders/cloud_layer.frag) into each output's CloudLayer.
     cloud_shared: CloudLayerShared,
+    /// Set 3 of `layout`: the bodies the star pass draws (body_points.rs).
+    body_points_shared: BodyPointsShared,
     cloud_layer: vk::Pipeline,
     /// The pre-pass with the zoomed cloud volume (specialised in), drawn
     /// after its bake (shaders/cloud_bake.frag).
@@ -2091,6 +2140,8 @@ struct OutputTarget {
     hdr: Option<HdrTarget>,
     /// The cloud pre-pass's layer at the scene raster (rebuilt with it).
     cloud: Option<CloudLayer>,
+    /// The bodies the star pass draws this frame (set 3).
+    bodies: Option<BodyPointsBuffer>,
     /// Exposure metering of the last completed frame.
     last_meter: Option<post::MeterReading>,
     /// The failure last logged for this output, so a persistent error is
@@ -3120,6 +3171,10 @@ impl Renderer {
             sunrise_in_view(&uniforms)
         };
         self.exposure.sunrise = sunrise;
+        self.exposure.planet = (!earth).then(|| {
+            let solar_au = f64::from(uniforms.sun_distance_earth_radii) * crate::sky::GROUND_KM / 149_597_870.7;
+            (1.0 / (solar_au * solar_au).max(1.0e-6)) as f32
+        });
         self.exposure.update(reading, None, sunrise, Instant::now());
         needs_redraw |= self.exposure.converging();
         let camera = camera_settings(uniforms, body_selector, &self.exposure, earth);
@@ -3824,8 +3879,9 @@ fn camera_settings(uniforms: FrameUniforms, body_selector: f32, exposure: &Expos
     let distance_ratio = 60.27 / f64::from(uniforms.moon_distance_earth_radii).max(1.0);
     let moon_irradiance = 2.5e-6 * phase_law * distance_ratio * distance_ratio;
     let solar_au = f64::from(uniforms.sun_distance_earth_radii) * crate::sky::GROUND_KM / 149_597_870.7;
-    // Other bodies are in units of their own sunlight (earth.frag).
-    let sun_irradiance = if earth { 1.0 / (solar_au * solar_au).max(1.0e-6) } else { 1.0 };
+    // Every body is lit by the sunlight at its own distance (earth.frag), in
+    // the same units: 1 is a white Lambertian under a zenith Sun at 1 AU.
+    let sun_irradiance = 1.0 / (solar_au * solar_au).max(1.0e-6);
     let moon_irradiance = if earth { moon_irradiance } else { 0.0 };
     let noise = 0.003 + 0.022 * ((exposure.ev - 7.0) / 8.0).clamp(0.0, 1.0);
     CameraSettings {
@@ -4399,7 +4455,35 @@ impl Pipeline {
             .offset(0)
             .size(size_of::<ShaderFrame>() as u32)];
         let cloud_set_layout = cloud_shared.shared.as_ref().map_or(vk::DescriptorSetLayout::null(), |shared| shared.set_layout);
-        let set_layouts = [star_descriptor_set_layout, vt_descriptor_set_layout, cloud_set_layout];
+        let body_points_shared = match BodyPointsShared::create(device) {
+            Ok(shared) => shared,
+            Err(error) => {
+                unsafe {
+                    device.destroy_shader_module(vertex_module, None);
+                    device.destroy_shader_module(stars_procedural_module, None);
+                    device.destroy_shader_module(stars_textured_module, None);
+                    device.destroy_shader_module(earth_module, None);
+                    device.destroy_shader_module(earth_textured_module, None);
+                    device.destroy_descriptor_pool(vt_descriptor_pool, None);
+                    device.destroy_descriptor_set_layout(vt_descriptor_set_layout, None);
+                    device.destroy_descriptor_pool(star_descriptor_pool, None);
+                    device.destroy_descriptor_set_layout(star_descriptor_set_layout, None);
+                }
+                return Err(error);
+            }
+        };
+        // Released with the pipeline below, or here if it is never built.
+        struct BodyGuard<'a> { device: &'a Device, shared: Option<BodyPointsShared> }
+        impl Drop for BodyGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(shared) = self.shared.take() {
+                    unsafe { shared.destroy(self.device) };
+                }
+            }
+        }
+        let mut body_points_shared = BodyGuard { device, shared: Some(body_points_shared) };
+        let body_set_layout = body_points_shared.shared.as_ref().map_or(vk::DescriptorSetLayout::null(), |shared| shared.set_layout);
+        let set_layouts = [star_descriptor_set_layout, vt_descriptor_set_layout, cloud_set_layout, body_set_layout];
         let layout_info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&set_layouts)
             .push_constant_ranges(&push_constants);
@@ -4598,6 +4682,7 @@ impl Pipeline {
             earth_textured,
             meter,
             cloud_shared: cloud_shared.shared.take().expect("cloud layer set created above"),
+            body_points_shared: body_points_shared.shared.take().expect("body point set created above"),
             cloud_layer: vk::Pipeline::null(),
             cloud_layer_volume: vk::Pipeline::null(),
             cloud_bake: vk::Pipeline::null(),
@@ -4630,6 +4715,7 @@ impl Pipeline {
         device.destroy_pipeline(self.cloud_layer_volume, None);
         device.destroy_pipeline(self.cloud_bake, None);
         self.cloud_shared.destroy(device);
+        self.body_points_shared.destroy(device);
         device.destroy_pipeline(self.stars_procedural, None);
         device.destroy_pipeline(self.stars_textured, None);
         device.destroy_pipeline(self.earth_procedural, None);
@@ -7392,6 +7478,7 @@ impl OutputTarget {
             slow_waits: SlowWaitTracker::default(),
             hdr: None,
             cloud: None,
+            bodies: None,
             last_meter: None,
             failure: None,
             surface_lost: false,
@@ -7595,6 +7682,9 @@ impl OutputTarget {
                     old.destroy(&device.device);
                 }
                 self.cloud = Some(CloudLayer::create(&device.device, device.memory_properties, &pipeline.cloud_shared, self.scene_extent)?);
+            }
+            if self.bodies.is_none() {
+                self.bodies = Some(BodyPointsBuffer::create(&device.device, device.memory_properties, &pipeline.body_points_shared)?);
             }
             let hdr = self.hdr.as_ref().expect("HDR target created above");
             if self.slow_waits.take_self_heal() {
@@ -7806,6 +7896,19 @@ impl OutputTarget {
                     &[texture.descriptor_set],
                     &[],
                 );
+                // The other bodies in view (set 3), written after this
+                // output's fence: the GPU is done with last frame's.
+                if let Some(bodies) = self.bodies.as_ref() {
+                    bodies.write(&uniforms.body_points[..(uniforms.body_point_count as usize).min(MAX_BODY_POINTS)]);
+                    device.device.cmd_bind_descriptor_sets(
+                        command_buffer,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        pipeline.layout,
+                        3,
+                        &[bodies.descriptor_set],
+                        &[],
+                    );
+                }
                 pipeline.stars_textured
             } else {
                 pipeline.stars_procedural
@@ -8225,6 +8328,9 @@ impl OutputTarget {
         if let Some(cloud) = self.cloud.as_ref() {
             cloud.destroy(device);
         }
+        if let Some(bodies) = self.bodies.as_ref() {
+            bodies.destroy(device);
+        }
         device.destroy_fence(self.in_flight, None);
         device.destroy_semaphore(self.image_available, None);
         for semaphore in &self.render_finished {
@@ -8497,8 +8603,10 @@ mod tests {
         let earth = ShaderFrame::from_uniforms(uniforms, LogicalRect::default(), 0.0);
         assert_eq!(&earth.moon_body_x[..3], &[1.0, 0.0, 0.0]);
         assert_eq!(&earth.moon_body_y[..3], &[0.0, -1.0, 0.0]);
+        // The planets share the mirrored scene (2026-11-08: unmirrored, they
+        // were drawn east-west reversed).
         let planet = ShaderFrame::from_uniforms(uniforms, LogicalRect::default(), 1.0);
-        assert_eq!(&planet.moon_body_y[..3], &[0.0, 1.0, 0.0]);
+        assert_eq!(&planet.moon_body_y[..3], &[0.0, -1.0, 0.0]);
     }
 
     #[test]
@@ -8947,14 +9055,16 @@ mod tests {
         assert!((earth.sun_direction[0] - 0.6).abs() < 1.0e-6);
         assert!((earth.sun_direction[1] + 0.8).abs() < 1.0e-6);
         assert!((earth.sun_direction[3] - 0.0).abs() < 1.0e-6);
-        assert!((jupiter.sun_direction[1] - 0.8).abs() < 1.0e-6);
+        // Every body shares the mirrored frame (the planets' unmirrored
+        // one drew them east-west reversed).
+        assert!((jupiter.sun_direction[1] + 0.8).abs() < 1.0e-6);
         assert!((jupiter.sun_direction[3] - 1.0).abs() < 1.0e-6);
         // Distant Sun: camera-relative view tracks the mirrored ECEF vector.
         assert!(earth.celestial_sun_view[1] < -0.5);
-        assert!(jupiter.celestial_sun_view[1] > 0.5);
+        assert!(jupiter.celestial_sun_view[1] < -0.5);
         // New Moon stays next to the Sun: both get the same longitude mirror.
         assert!(earth.camera_right[3] < -0.5);
-        assert!(jupiter.camera_right[3] > 0.5);
+        assert!(jupiter.camera_right[3] < -0.5);
         let shader = include_str!("../shaders/earth_textured.frag");
         assert!(
             !shader.contains("vec3(sun_raw.x, -sun_raw.y, sun_raw.z)"),
@@ -9038,6 +9148,7 @@ mod tests {
             slow_waits: SlowWaitTracker::default(),
             hdr: None,
             cloud: None,
+            bodies: None,
             last_meter: None,
             failure: None,
             surface_lost: false,
@@ -9113,7 +9224,7 @@ mod tests {
         }
     }
 
-    fn looking_at(camera: [f32; 3], target: [f32; 3]) -> FrameUniforms {
+    pub(super) fn looking_at(camera: [f32; 3], target: [f32; 3]) -> FrameUniforms {
         let norm = |v: [f32; 3]| { let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt(); v.map(|c| c / l) };
         let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
         let forward = norm([target[0] - camera[0], target[1] - camera[1], target[2] - camera[2]]);
@@ -9244,5 +9355,48 @@ mod tests {
         // A Moon that is a sliver of the subject leaves the Earth's key alone.
         let earth = settle(None);
         assert!((settle(Some((-5.2, 0.1))) - earth).abs() < 0.05);
+    }
+}
+
+#[cfg(test)]
+mod sky_frame {
+    use super::*;
+
+    /// The catalogue and the Milky Way are where the sky is, at any hour:
+    /// Regulus beside the Sun at their 2026-08-23 conjunction (0.47-0.55
+    /// degrees apart). With the scene's mirror left in, Regulus landed 156.7
+    /// degrees away six hours later and right only near the Greenwich plane.
+    #[test]
+    fn the_sky_is_not_mirrored_at_any_hour() {
+        let (ra, dec) = (152.092_96_f32.to_radians(), 11.967_21_f32.to_radians());
+        let regulus = [dec.cos() * ra.cos(), dec.cos() * ra.sin(), dec.sin()];
+        for hours in [0, 4, 6, 9, 12, 18] {
+            let state = crate::astronomy::celestial_state(1_787_443_200 + hours * 3600).unwrap();
+            let m = state.eqj_to_world;
+            let sun = state.sun_direction;
+            let sun_eqj = [0, 1, 2].map(|c| (0..3).map(|row| m[row][c] * sun[row]).sum::<f32>());
+            let truth = (0..3).map(|c| sun_eqj[c] * regulus[c]).sum::<f32>().clamp(-1.0, 1.0).acos().to_degrees();
+            for body in [0.0, 3.0] {
+                // A camera at the scene origin looking at the Sun (scene frame).
+                let mut uniforms = super::tests::looking_at([0.0; 3], [sun[0], -sun[1], sun[2]]);
+                uniforms.star_eqj_to_world = m;
+                let frame = StarFrame::from_uniforms(uniforms, LogicalRect { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 }, 1920, 1920, body, 1.0);
+                let along = (0..3).map(|c| regulus[c] * frame.view_forward[c]).sum::<f32>();
+                let seen = along.clamp(-1.0, 1.0).acos().to_degrees();
+                assert!((seen - truth).abs() < 0.15, "{hours} h, body {body}: catalogue {seen:.2} vs {truth:.2}");
+            }
+            // The panorama: the unmirrored ray turned by the sidereal angle
+            // reads the Sun's right ascension (precession since J2000 aside).
+            let angle = m[0][1].atan2(m[0][0]);
+            let (sn, cs) = angle.sin_cos();
+            let ray = [sun[0], sun[1], sun[2]]; // unmirrored scene ray at the Sun
+            let inertial = [cs * ray[0] - sn * ray[1], sn * ray[0] + cs * ray[1]];
+            let looked_up = inertial[1].atan2(inertial[0]).to_degrees().rem_euclid(360.0);
+            let true_ra = sun_eqj[1].atan2(sun_eqj[0]).to_degrees().rem_euclid(360.0);
+            let error = (looked_up - true_ra + 540.0).rem_euclid(360.0) - 180.0;
+            assert!(error.abs() < 0.6, "{hours} h: panorama RA {looked_up:.2} vs {true_ra:.2}");
+            let shader = include_str!("../shaders/stars_textured.frag");
+            assert!(shader.contains("asset_to_equator_of_date(vec3(ray.x, -ray.y, ray.z))"));
+        }
     }
 }

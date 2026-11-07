@@ -54,8 +54,8 @@ const float civil_twilight_sine = -0.10452846326765347;
 
 float sphere_intersection(vec3 origin, vec3 direction, float radius) {
     float b = dot(origin, direction);
-    float c = dot(origin, origin) - radius * radius;
-    float discriminant = b * b - c;
+    vec3 miss = origin - direction * b;
+    float discriminant = radius * radius - dot(miss, miss);
     if (discriminant < 0.0) {
         return -1.0;
     }
@@ -114,16 +114,20 @@ float photometry(int body, float mu0, float mu, float phase_degrees) {
     return pow(mu0, k) * pow(mu, k - 1.0);
 }
 
+// The oblate globe as a unit sphere in stretched coordinates; the miss
+// distance form keeps it exact from far away (flights between planets).
 float planet_intersection(vec3 camera, vec3 ray, float ratio) {
     vec3 origin = world_to_body(camera) / vec3(1.0, 1.0, ratio);
     vec3 direction = world_to_body(ray) / vec3(1.0, 1.0, ratio);
-    float a = dot(direction, direction);
+    float stretch = length(direction);
+    direction /= stretch;
     float b = dot(origin, direction);
-    float c = dot(origin, origin) - surface_radius * surface_radius;
-    float discriminant = b * b - a * c;
+    vec3 miss = origin - direction * b;
+    float discriminant = surface_radius * surface_radius - dot(miss, miss);
     if (discriminant < 0.0) return -1.0;
-    float near_hit = (-b - sqrt(discriminant)) / a;
-    return near_hit > 0.0 ? near_hit : (-b + sqrt(discriminant)) / a;
+    float root = sqrt(discriminant);
+    float near_hit = (-b - root) / stretch;
+    return near_hit > 0.0 ? near_hit : (-b + root) / stretch;
 }
 
 vec3 planet_textured(vec3 normal, vec2 uv, vec2 planet_dx, vec2 planet_dy, vec3 sun, vec3 ray, int body) {
@@ -138,6 +142,34 @@ vec3 planet_textured(vec3 normal, vec2 uv, vec2 planet_dx, vec2 planet_dy, vec3 
     planet_dx *= soften;
     planet_dy *= soften;
     vec3 albedo = textureGrad(planet_texture, uv, planet_dx, planet_dy).rgb;
+    // The maps are display-stretched photographs (Mercury's averages twice
+    // its true reflectance): scale each to the body's real albedo, from
+    // its geometric albedo p (NASA) and its photometric law, A = p (2k + 1)
+    // / 2 for Minnaert's k (Lambert: 1.5 p), A = p for the Lommel-Seeliger
+    // regolith of Mercury (as the Moon's map is scaled, stars_textured.frag).
+    float map_mean = dot(textureLod(planet_texture, vec2(0.5), 12.0).rgb, vec3(0.2126, 0.7152, 0.0722));
+    float true_albedo = body == 1 ? 0.538 * 1.4 : body == 2 ? 0.142 : body == 3 ? 0.170 * 1.25
+        : body == 4 ? 0.499 * 1.4 : body == 5 ? 0.689 * 1.3 : body == 6 ? 0.488 * 1.35
+        : body == 7 ? 0.442 * 1.35 : 0.12;
+    albedo *= true_albedo / max(map_mean, 0.02);
+    if (body == 6 || body == 7) {
+        // The ice giants' true colours (Irwin et al. 2024, from Hubble STIS
+        // and MUSE spectra): both pale greenish-blue, Neptune a little
+        // bluer; Voyager's deep-blue Neptune was a contrast stretch. Keep
+        // half the map's banding about that colour.
+        vec3 mean = textureLod(planet_texture, uv, 12.0).rgb * (true_albedo / max(map_mean, 0.02));
+        float shade = dot(albedo, vec3(0.2126, 0.7152, 0.0722)) / max(dot(mean, vec3(0.2126, 0.7152, 0.0722)), 1.0e-3);
+        vec3 true_colour = body == 6 ? vec3(0.41, 0.63, 0.65) : vec3(0.31, 0.51, 0.67);
+        true_colour *= true_albedo / dot(true_colour, vec3(0.2126, 0.7152, 0.0722));
+        albedo = true_colour * mix(1.0, shade, 0.5);
+    }
+    if (body == 5) {
+        // Venus' cloud deck in visible light shows a percent or two of
+        // contrast (its markings are ultraviolet ones); the cloud map is
+        // contrast-stretched. Keep a fifth of its structure about its mean.
+        vec3 mean = textureLod(planet_texture, uv, 12.0).rgb * (true_albedo / max(map_mean, 0.02));
+        albedo = mix(mean, albedo, 0.2);
+    }
 
     // Solar response with a finite angular solar disk at the terminator.
     float sunlight = dot(normal, sun);
@@ -145,10 +177,11 @@ vec3 planet_textured(vec3 normal, vec2 uv, vec2 planet_dx, vec2 planet_dy, vec3 
     float day = smoothstep(-terminator_width, terminator_width, sunlight);
     float phase_degrees = degrees(acos(clamp(dot(sun, -ray), -1.0, 1.0)));
     float lit = photometry(body, sunlight, dot(normal, -ray), phase_degrees) * day;
-    // Unit: a white Lambertian surface under a zenith Sun at this body's
-    // distance is 1; the camera's exposure (metered, as for the Earth)
-    // adapts to it.
-    return albedo * lit;
+    // Unit: a white Lambertian surface under a zenith Sun at 1 AU is 1, as
+    // for the Earth: Jupiter gets 1/27 of it, Neptune 1/900. The camera's
+    // exposure (metered) adapts, as Voyager's and Cassini's did.
+    float solar_au = frame.celestial_distances.x * (6378.137 / 149597870.7);
+    return albedo * lit / max(solar_au * solar_au, 1.0e-6);
 }
 
 // The Saturn ring alpha/colour, sampled as a flat annulus in the planet's
@@ -157,8 +190,8 @@ vec3 planet_textured(vec3 normal, vec2 uv, vec2 planet_dx, vec2 planet_dy, vec3 
 vec4 saturn_ring_colour(vec3 ray, vec3 camera, float planet_distance) {
     ray = world_to_body(ray);
     camera = world_to_body(camera);
-    const float ring_inner = surface_radius * (74658.0 / 60268.0);
-    const float ring_outer = surface_radius * (136775.0 / 60268.0);
+    const float ring_inner = surface_radius * (74490.0 / 60268.0);
+    const float ring_outer = surface_radius * (140600.0 / 60268.0);
     // Saturn's main rings are only tens of metres thick. At orbital display
     // scales, a plane is both more accurate and cheaper than the former slab.
     // Sampling coordinate + gradients in uniform control flow: the range gates
@@ -183,18 +216,43 @@ vec4 saturn_ring_colour(vec3 ray, vec3 camera, float planet_distance) {
     float miss = length(scaled_point - scaled_sun * projection) - surface_radius;
     float penumbra = max(length(point) * frame.celestial_sun_view.w, 1.0e-5);
     float visibility = projection < 0.0 ? smoothstep(-penumbra, penumbra, miss) : 1.0;
-    float lighting = abs(sun.z) * visibility + 0.000002;
-    float opacity = 1.0 - pow(max(1.0 - ring.a, 0.0), 1.0 / max(abs(ray.z), 0.02));
+    // The texture (pipeline/saturn_rings.py): alpha the normal opacity from
+    // Voyager 2's PPS occultation, rgb the particles' albedo and colour.
+    // A layer of particles reflects like Lommel-Seeliger, mu0 / (mu0 + mu),
+    // on the Sun's side; seen from the other side only the light diffusing
+    // through it shows, mu0 / (mu - mu0) (e^-tau/mu - e^-tau/mu0): the thin
+    // C ring and Cassini Division glow and the dense B ring goes dark, as
+    // in Cassini's unlit-side views. Scaled so the B ring's I/F is ~0.55
+    // at low phase (Cassini ISS), with a sphere's phase law.
+    float mu0 = max(abs(sun.z), 1.0e-3);
+    float mu = max(abs(ray.z), 0.02);
+    float tau = -log(max(1.0 - ring.a, 0.005));
+    float phase = acos(clamp(dot(sun, -ray), -1.0, 1.0));
+    float phase_law = 0.85 * (sin(phase) + (3.14159265 - phase) * cos(phase)) / 3.14159265 + 0.15;
+    bool lit_side = (sun.z > 0.0) == (camera.z > 0.0);
+    float layer;
+    if (lit_side) {
+        layer = mu0 / (mu0 + mu) * (1.0 - exp(-tau * (1.0 / mu0 + 1.0 / mu)));
+    } else if (abs(mu - mu0) > 1.0e-3) {
+        layer = mu0 / (mu - mu0) * (exp(-tau / mu) - exp(-tau / mu0));
+    } else {
+        layer = tau / mu * exp(-tau / mu);
+    }
+    vec3 reflectance = ring.rgb * (1.83 * phase_law * max(layer, 0.0)) * visibility;
+    float opacity = 1.0 - exp(-tau / mu);
     float edge = smoothstep(ring_inner, ring_inner + 0.001, radius)
         * (1.0 - smoothstep(ring_outer - 0.001, ring_outer, radius));
-    return vec4(ring.rgb * lighting, opacity * edge);
+    float solar_au = frame.celestial_distances.x * (6378.137 / 149597870.7);
+    // Composited as mix(behind, colour, opacity): colour * opacity is the
+    // layer's own light.
+    return vec4(reflectance / max(opacity, 1.0e-3) / max(solar_au * solar_au, 1.0e-6), opacity * edge);
 }
 
 // Sunlight left at a point of Saturn's globe (body frame) after the rings:
 // the slant path through the ring plane toward the Sun.
 float ring_shadow(vec3 point) {
-    const float ring_inner = surface_radius * (74658.0 / 60268.0);
-    const float ring_outer = surface_radius * (136775.0 / 60268.0);
+    const float ring_inner = surface_radius * (74490.0 / 60268.0);
+    const float ring_outer = surface_radius * (140600.0 / 60268.0);
     vec3 sun = normalize(world_to_body(frame.sun_direction.xyz));
     if (abs(sun.z) < 1.0e-5) return 1.0;
     float t = -point.z / sun.z;

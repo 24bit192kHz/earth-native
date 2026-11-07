@@ -70,6 +70,41 @@ impl Body {
         }
     }
 
+    /// Geometric albedo in V (NASA planetary fact sheets).
+    pub const fn geometric_albedo(self) -> f32 {
+        match self {
+            Self::Earth => 0.434,
+            Self::Jupiter => 0.538,
+            Self::Mercury => 0.142,
+            Self::Mars => 0.170,
+            Self::Saturn => 0.499,
+            Self::Venus => 0.689,
+            Self::Uranus => 0.488,
+            Self::Neptune => 0.442,
+            Self::Moon => 0.12,
+        }
+    }
+
+    /// Mean disc colour relative to sunlight (linear RGB, luminance 1):
+    /// from the bodies' B-V colours and true-colour images (Mars 1.36,
+    /// Saturn 1.04, Mercury 0.93, Moon 0.92, Jupiter 0.83, Venus 0.82,
+    /// Uranus 0.56, Neptune 0.41, Earth ~0.2; the Sun 0.65).
+    pub fn colour(self) -> [f32; 3] {
+        let rgb: [f32; 3] = match self {
+            Self::Earth => [0.42, 0.53, 0.82],
+            Self::Jupiter => [0.92, 0.82, 0.68],
+            Self::Mercury => [0.70, 0.64, 0.58],
+            Self::Mars => [0.98, 0.56, 0.34],
+            Self::Saturn => [0.94, 0.83, 0.60],
+            Self::Venus => [0.98, 0.93, 0.78],
+            Self::Uranus => [0.62, 0.86, 0.92],
+            Self::Neptune => [0.45, 0.62, 0.98],
+            Self::Moon => [0.68, 0.63, 0.57],
+        };
+        let luminance = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+        rgb.map(|c| c / luminance)
+    }
+
     /// Parse a body name (case-insensitive).
     pub fn parse(value: &str) -> Option<Self> {
         let value = value.to_ascii_lowercase();

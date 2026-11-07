@@ -219,10 +219,13 @@ float night_sky_gate(vec3 camera, vec3 sun) {
 // sequences blue instead; the user chose this colour on 2026-11-06.
 const vec3 NIGHT_TINT = vec3(0.99, 0.90, 0.71);
 
+// The discriminant as r^2 less the squared miss distance (direction is a
+// unit vector): exact to far beyond the Moon, where b^2 - c lost the Earth
+// to rounding (two squares of ~1e9 for an 0.6 difference; flights).
 float sphere_intersection(vec3 origin, vec3 direction, float radius, out float discriminant) {
     float b = dot(origin, direction);
-    float c = dot(origin, origin) - radius * radius;
-    discriminant = b * b - c;
+    vec3 miss = origin - direction * b;
+    discriminant = radius * radius - dot(miss, miss);
     if (discriminant < 0.0) {
         return -1.0;
     }
@@ -239,8 +242,8 @@ float sphere_intersection(vec3 origin, vec3 direction, float radius) {
 // Near and far roots (either may be negative); false when missed.
 bool sphere_span(vec3 origin, vec3 direction, float radius, out float t0, out float t1) {
     float b = dot(origin, direction);
-    float c = dot(origin, origin) - radius * radius;
-    float discriminant = b * b - c;
+    vec3 miss = origin - direction * b;
+    float discriminant = radius * radius - dot(miss, miss);
     if (discriminant < 0.0) {
         t0 = -1.0;
         t1 = -1.0;

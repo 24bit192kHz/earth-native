@@ -12,6 +12,17 @@ layout(set = 0, binding = 10) uniform sampler2D moon_albedo;
 // moon_body.glsl); 1x1 flat / zero when not installed.
 layout(set = 0, binding = 21) uniform sampler2D moon_relief;
 layout(set = 0, binding = 22) uniform sampler2D moon_height;
+// The bodies seen but not drawn by the body pass (vulkan/body_points.rs):
+// the other planets, and away from the Earth the Earth and the Moon.
+struct BodyPoint {
+    vec4 direction_radius;  // from the camera (scene frame); angular radius
+    vec4 sun_direction;     // from the body to the Sun
+    vec4 radiance_flux;     // sunlit disc radiance at normal incidence; whole-disc irradiance
+};
+layout(set = 3, binding = 0, std140) uniform BodyPoints {
+    uvec4 count;
+    BodyPoint points[16];
+} bodies;
 
 layout(push_constant) uniform FrameData {
     vec4 camera_position_distance;
@@ -166,7 +177,10 @@ void main() {
     // derivative — folded explicit gradients below keep mip selection continuous);
     // CLAMP_TO_EDGE preserves the polar rows exactly as the raw top-left-origin export stored them.
     const float star_dome_yaw_turns = 0.0;
-    vec3 inertial_ray = asset_to_equator_of_date(ray);
+    // The scene is longitude-mirrored (Y negated): unmirror the ray before
+    // turning it to the sky's frame (until 2026-11-08 the mirrored ray made
+    // the Milky Way the mirror image of the sky about the Greenwich plane).
+    vec3 inertial_ray = asset_to_equator_of_date(vec3(ray.x, -ray.y, ray.z));
     float longitude = atan(inertial_ray.y, inertial_ray.x);
     float latitude = asin(clamp(inertial_ray.z, -1.0, 1.0));
     vec2 panorama_uv = vec2(
@@ -242,6 +256,9 @@ void main() {
     colour *= 18.0 * 1.0e-6 * 131072.0;
     if (body == 0) {
         colour *= sky_gate(camera, frame.sun_direction.xyz, exposure) * limb_transmission(camera, ray);
+    } else {
+        // No air: the exposure alone (vulkan.rs StarFrame mirrors it).
+        colour *= smoothstep(6.0, 12.0, log2(max(exposure, 1.0e-6)));
     }
     // The catalogue stars themselves are drawn next, one quad per star
     // (stars_points.vert/.frag).
@@ -283,6 +300,35 @@ void main() {
         float corona_r = sun_angle / max(sun_angular_radius, 1.0e-6);
         if (body == 0 && corona_r > 1.0 && corona_r < 14.0) {
             colour += vec3(0.93, 0.96, 1.0) * (mean_radiance * 1.2e-6 * pow(corona_r, -3.0) * exposure);
+        }
+    }
+    // The other bodies: each a point of light spread over the lens's blur
+    // (a Gaussian holding its whole flux), or once it spans a pixel a disc
+    // lit by the Sun, in the renderer's radiance units like the drawn body.
+    for (uint i = 0u; i < min(bodies.count.x, 16u); ++i) {
+        vec3 direction = bodies.points[i].direction_radius.xyz;
+        float radius = bodies.points[i].direction_radius.w;
+        float along = dot(ray, direction);
+        if (along <= 0.0) continue;
+        float angle = length(cross(ray, direction));
+        float sigma = 0.7 * pixel_angle;
+        if (angle > radius + 6.0 * pixel_angle) continue;
+        vec3 radiance = bodies.points[i].radiance_flux.rgb;
+        vec3 through_air = body == 0 ? limb_transmission(camera, direction) : vec3(1.0);
+        if (radius > 0.75 * pixel_angle) {
+            float coverage = clamp(0.5 - (angle - radius) / pixel_angle, 0.0, 1.0);
+            float rho = clamp(angle / radius, 0.0, 1.0);
+            vec3 tangent = ray - direction * along;
+            float tangent_length = length(tangent);
+            vec3 outward = tangent_length > 1.0e-9 ? tangent / tangent_length : stable_perpendicular(direction);
+            vec3 normal = normalize(-direction * sqrt(max(1.0 - rho * rho, 0.0)) + outward * rho);
+            float incidence = max(dot(normal, bodies.points[i].sun_direction.xyz), 0.0);
+            colour = mix(colour, radiance * incidence * through_air * exposure, coverage);
+        } else {
+            float luminance = max(dot(radiance, vec3(0.2126, 0.7152, 0.0722)), 1.0e-12);
+            float spread = 2.0 * sigma * sigma;
+            colour += radiance / luminance * through_air
+                * (bodies.points[i].radiance_flux.w / spread * exp(-angle * angle / spread) * exposure);
         }
     }
     // Behind the Earth's limb only the Moon's own edge shows.

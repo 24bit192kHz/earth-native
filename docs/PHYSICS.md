@@ -41,6 +41,59 @@ position angle of its north pole 343.70° (343.70°); phase angle 41.806°
 (41.806°); illuminated 87.270 % (87.270 %); distance 58.113 Earth radii
 (58.111).
 
+**The planets and the flights between them** (2026-11-08). Every body
+lives in one scene frame, the longitude-mirrored Earth-fixed frame the
+camera's right = up x forward is screen-right in. Until then only the Earth
+used it: the other planets were drawn east-west reversed (on Mars, Arsia
+appeared east of Ascraeus), and the star catalogue and Milky Way, built
+for the unmirrored frame, were the mirror image of the sky about the
+Greenwich meridian plane even from the Earth: right only when the view lay
+near that plane (Regulus 156.7 degrees from the Sun six hours after their
+2026-08-23 conjunction, where it is 0.47 degrees away; test
+`the_sky_is_not_mirrored_at_any_hour`).
+
+- Places: Astronomy Engine positions for every planet, the Moon and the
+  Sun (within 2e-4 of JPL Horizons' ranges), Jupiter's four big moons (E5
+  theory). Rotation: IAU (WGCCRE) poles and prime meridians; the sub-Earth
+  and sub-solar points of Mercury to Neptune and the Moon agree with
+  Horizons to 0.06 degrees once light time is applied as Horizons does
+  (the renderer shows each planet as it is, not as delayed light from the
+  Earth shows it: Jupiter's features at 45 minutes' light time differ by
+  27 degrees of rotation from a telescope's view). Maps: east-positive,
+  0 degrees at the centre (checked on Mars: Olympus Mons, Valles
+  Marineris, Syrtis Major, Hellas; Mercury: Kuiper, Caloris).
+- Light: every body is lit by the sunlight at its own distance (1/r^2:
+  Jupiter 1/27, Neptune 1/900), each map scaled to the body's true albedo
+  (A = p (2k + 1) / 2 for Minnaert's k, p for Mercury's regolith, from the
+  NASA geometric albedos; the maps are display-stretched, Mercury's twice
+  too bright). Venus keeps a fifth of its cloud map's contrast (visible
+  markings are a percent or two); Uranus and Neptune take their true pale
+  greenish-blue (Irwin et al. 2024; Voyager's deep-blue Neptune was a
+  stretch). The camera exposes each planet as a photographer would there:
+  sunny 16 scaled by the sunlight, up to 1.5 stops more for a dark
+  subject (Venus -0.9 EV, Mars +2.2, Jupiter +4.8, Saturn +6.5, Uranus
+  +8.6, Neptune +9.8). Stars show at a night exposure only.
+- Saturn's rings: normal optical depth from Voyager 2's PPS occultation of
+  delta Scorpii (NASA PDS, 10 km), particle albedo by region (C ring and
+  Cassini Division ~0.25-0.3, A and B ~0.55-0.6); lit face Lommel-Seeliger
+  mu0 / (mu0 + mu), unlit face by diffuse transmission, so the dense B ring
+  is dark from the unlit side; planet shadow on the rings, ring shadow on
+  the planet.
+- The other bodies in view (the planets, Jupiter's moons, from elsewhere
+  the Earth and the Moon) are drawn by the star pass: a point holding the
+  whole flux of a Lambert sphere of the body's albedo spread over the lens
+  blur, or once it spans a pixel a sunlit disc. Jupiter from the Earth
+  comes out at magnitude about -2.5, Ganymede about 4.6.
+- Flights: `body NAME` flies from wherever the camera is, along a curve
+  laid out in J2000 (the scene turns with the Earth; a distant planet
+  sweeps 44 000 km a second through it), leaving radially and arriving on
+  the target's sunlit side, at a speed proportional to the distance from
+  the nearer body (an exponential zoom out and in, a quick cruise; 4-10
+  s). The nearer body is the drawn one; they trade places mid-cruise,
+  where both are a pixel or less. With nothing in frame the camera opens
+  to the stars (EV 13). Planet views then orbit in the planet's own pole-
+  up axes, fixed against the stars.
+
 **The Moon as a body** (`shaders/moon_body.glsl`, drawn by the star pass):
 a sphere of 1737.4 km at its Astronomy Engine place, ray traced from the
 camera wherever it is, so it hides the Earth from beyond it and the Earth

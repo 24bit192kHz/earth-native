@@ -51,6 +51,7 @@ use crate::{
 
 pub mod x11;
 mod control;
+mod travel;
 
 const IDLE_FRAME_RATE: u32 = 15;
 // Riding the ISS the ground moves continuously (~16-39 px/s on a 3440 px
@@ -370,6 +371,10 @@ pub struct NativeApp {
     /// A camera flight or a globe turn in progress (control.rs).
     flight: Option<control::Flight>,
     globe_turn: Option<control::GlobeTurn>,
+    /// A flight from one body to another (travel.rs).
+    body_flight: Option<travel::BodyFlight>,
+    /// The last frame's camera pose (scene frame of the drawn body).
+    last_pose: Option<CameraPose>,
     /// Place names for search, fly-to and "what is here" (places.rs).
     gazetteer: Option<crate::places::Gazetteer>,
     /// The gazetteer while it loads on its own thread (0.3 s at start).
@@ -494,6 +499,8 @@ impl NativeApp {
             time: control::TimeControl::live(),
             flight: None,
             globe_turn: None,
+            body_flight: None,
+            last_pose: None,
             gazetteer: None,
             gazetteer_loading: Some(control::load_gazetteer_in_background()),
             weather_sample: None,
@@ -908,9 +915,17 @@ impl NativeApp {
             return Ok(());
         };
         let focus = cached.focus;
-        let pose = match self.space_pose(active_seconds, active_microseconds, &cached) {
-            Some(pose) => Some(pose),
-            None => self.onboard_pose(active_seconds, active_microseconds, &cached),
+        let pose = match self.advance_body_flight(now) {
+            Some(pose) => Some((pose, 1.0)),
+            None => match self.space_pose(active_seconds, active_microseconds, &cached) {
+                Some(pose) => Some(pose),
+                None => self.onboard_pose(active_seconds, active_microseconds, &cached),
+            },
+        };
+        let orbit_pose = if self.renderer.body() == crate::body::Body::Earth || self.debug_mode {
+            self.camera.pose()
+        } else {
+            self.planet_pose(self.camera.pose())
         };
         let view = match pose {
             Some((pose, zoom)) => ViewSample {
@@ -919,11 +934,12 @@ impl NativeApp {
                 tan_half_fov_y: cached.params.tan_half_fov_y * zoom,
             },
             None => ViewSample {
-                pose: self.camera.pose(),
+                pose: orbit_pose,
                 tan_half_fov_x: cached.params.tan_half_fov_x,
                 tan_half_fov_y: cached.params.tan_half_fov_y,
             },
         };
+        self.last_pose = Some(view.pose);
 
         // Motion-adaptive idle: continuous drift (easing, ISS, celestial) no
         // longer sets `dirty`, so present once its accumulated projection
@@ -1006,6 +1022,18 @@ impl NativeApp {
             )
         };
         let pose = view.pose;
+        // The other planets (and away from the Earth, the Earth and the
+        // Moon) where the camera sees them.
+        let (body_points, body_point_count) = if self.debug_mode {
+            ([crate::vulkan::BodyPoint::default(); crate::vulkan::MAX_BODY_POINTS], 0)
+        } else {
+            let pixel_angle = 2.0 * f64::from(view.tan_half_fov_x) / f64::from(bounds.size.x.max(1.0));
+            // The canvas reaches up to twice the lens tangents from the
+            // projection centre when the focus monitor is off-centre.
+            let half_diagonal = 1.0 / (1.0 + 4.0 * f64::from(view.tan_half_fov_x).powi(2) + 4.0 * f64::from(view.tan_half_fov_y).powi(2)).sqrt();
+            let forward = [f64::from(pose.forward.x), f64::from(pose.forward.y), f64::from(pose.forward.z)];
+            travel::body_points(&celestial, body, travel::camera_j2000_km(&celestial, body, pose.position), pixel_angle, (forward, half_diagonal))
+        };
         let projection = ProjectionParameters {
             tan_half_fov_x: view.tan_half_fov_x,
             tan_half_fov_y: view.tan_half_fov_y,
@@ -1071,6 +1099,8 @@ impl NativeApp {
             focus_y: focus.y,
             star_eqj_to_world: celestial.eqj_to_world,
             star_aberration: celestial.earth_velocity_over_c,
+            body_points,
+            body_point_count,
         };
         if self.is_interactive(Instant::now()) {
             self.renderer.steer_exposure();
@@ -1274,6 +1304,14 @@ impl NativeApp {
     }
 
     pub fn handle_socket_request(&mut self, request: ipc::Request) -> String {
+        // A camera command takes over from a flight between bodies.
+        if matches!(request, ipc::Request::Camera { .. } | ipc::Request::CameraLive | ipc::Request::CameraGlobe
+            | ipc::Request::CameraNext | ipc::Request::CameraReset | ipc::Request::CameraAurora
+            | ipc::Request::CameraIss { .. } | ipc::Request::CameraPov { .. } | ipc::Request::CameraMoon { .. }
+            | ipc::Request::CameraArtemis { .. }) && self.body_flight.take().is_some()
+        {
+            self.renderer.set_deep_space(false);
+        }
         match request {
             ipc::Request::Json(line) => match serde_json::from_str::<serde_json::Value>(&line) {
                 Ok(request) => self.handle_json(&request).to_string(),
@@ -1417,13 +1455,10 @@ impl NativeApp {
                 }
                 Err(error) => format!("error {error}"),
             },
-            ipc::Request::Body { body } => match crate::body::Body::parse(&body) {
-                Some(body) => {
-                    self.renderer.set_body(body);
-                    self.dirty = true;
-                    format!("ok body {}", body.name())
-                }
-                None => "error body must be earth, jupiter, mercury, mars, or saturn".to_owned(),
+            ipc::Request::Body { body, instant } => match crate::body::Body::parse(&body) {
+                Some(body) if instant || self.debug_mode => self.switch_body_now(body),
+                Some(body) => self.fly_to_body(body),
+                None => "error body must be earth, moon, mercury, venus, mars, jupiter, saturn, uranus, or neptune".to_owned(),
             },
             ipc::Request::CelestialShow => self.celestial_status(),
             ipc::Request::CelestialFreeze => match unix_utc_timestamp(SystemTime::now()) {
@@ -2575,7 +2610,7 @@ impl NativeApp {
             } else {
                 (current_index + bodies.len() - 1) % bodies.len()
             };
-            self.renderer.set_body(bodies[next_index]);
+            self.fly_to_body(bodies[next_index]);
             self.dirty = true;
             self.mark_interactive();
             return;

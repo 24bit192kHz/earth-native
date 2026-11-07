@@ -135,7 +135,8 @@ or build it yourself: see [docs/DATA.md](docs/DATA.md).
 
 ```sh
 earth-native status                  # one-line state: outputs, fps, GPU time, data ages
-earth-native body saturn             # earth moon mercury venus mars jupiter saturn uranus neptune
+earth-native body saturn             # fly there: earth moon mercury venus mars jupiter saturn uranus neptune
+earth-native body saturn instant     # switch at once (scripts and tests)
 earth-native control                 # take the monitor under the cursor for interaction
 earth-native time unix 1712600280    # jump to a moment (here: the 2024 eclipse); `time live` to return
 earth-native camera live             # ride the ISS: the view from its window (default)
@@ -160,7 +161,7 @@ orbit the globe, **W/A/S/D** to fly over the Earth (from the window; on the
 globe they orbit faster) for as long as they are held, **Shift** for 4× the
 speed, scroll or Q/E to zoom, **C** to switch ISS window/globe (and to ride
 the ISS again after flying), **R** to reset the look, **Ctrl+←/→** to tour
-the planets, Esc to hand the desktop back. In the Moon view drag orbits the
+the planets (each a flight there), Esc to hand the desktop back. In the Moon view drag orbits the
 Moon and scroll zooms (139 km to 139 000 km up); aboard Orion drag looks
 around and scroll changes the lens. `camera live` or `camera globe` leaves
 them (and, after `camera artemis` moved the clock to the flyby, returns to

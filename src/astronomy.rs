@@ -60,6 +60,17 @@ pub struct CelestialState {
     pub eqj_to_world: [[f32; 3]; 3],
     /// Earth's barycentric velocity over c, in J2000 (annual aberration).
     pub earth_velocity_over_c: [f32; 3],
+    /// Each switchable body's centre relative to the Earth's (index = body
+    /// id; [0] is zero), km, in the Earth-fixed asset frame of
+    /// `sun_direction`: where everything is for a camera anywhere in the
+    /// solar system (flights between bodies, the planets in the sky).
+    pub body_positions_km: [[f64; 3]; crate::body::Body::COUNT],
+    /// The Sun's centre relative to the Earth's, km, same frame.
+    pub sun_position_km: [f64; 3],
+    /// Io, Europa, Ganymede and Callisto relative to Jupiter's centre, km,
+    /// in J2000 axes (Astronomy Engine's E5 theory, as seen without light
+    /// time; within a few hundred km).
+    pub jupiter_moons_j2000_km: [[f64; 3]; 4],
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -205,6 +216,28 @@ pub fn celestial_state(unix_seconds: i64) -> Result<CelestialState, AstronomyErr
         "Earth velocity",
     )?;
 
+    let mut body_positions_km = [[0.0_f64; 3]; COUNT];
+    for (slot, body, name) in [
+        (1, ffi::astro_body_t_BODY_JUPITER, "Jupiter"),
+        (2, ffi::astro_body_t_BODY_MERCURY, "Mercury"),
+        (3, ffi::astro_body_t_BODY_MARS, "Mars"),
+        (4, ffi::astro_body_t_BODY_SATURN, "Saturn"),
+        (5, ffi::astro_body_t_BODY_VENUS, "Venus"),
+        (6, ffi::astro_body_t_BODY_URANUS, "Uranus"),
+        (7, ffi::astro_body_t_BODY_NEPTUNE, "Neptune"),
+    ] {
+        let vector = geocentric_asset_vector(body, name, time, rotation, sidereal_radians)?;
+        body_positions_km[slot] = vector.direction.map(|c| c * vector.distance_au * ASTRONOMICAL_UNIT_KM);
+    }
+    body_positions_km[8] = moon.direction.map(|c| c * moon.distance_au * ASTRONOMICAL_UNIT_KM);
+    let sun_position_km = sun.direction.map(|c| c * sun.distance_au * ASTRONOMICAL_UNIT_KM);
+    let moons = unsafe { ffi::Astronomy_JupiterMoons(time) };
+    let mut jupiter_moons_j2000_km = [[0.0_f64; 3]; 4];
+    for (slot, moon) in [moons.io, moons.europa, moons.ganymede, moons.callisto].into_iter().enumerate() {
+        check_status("Astronomy_JupiterMoons", moon.status)?;
+        jupiter_moons_j2000_km[slot] = [moon.x, moon.y, moon.z].map(|c| c * ASTRONOMICAL_UNIT_KM);
+    }
+
     let sun_radius = angular_radius(SUN_RADIUS_KM, sun.distance_au, "Sun angular radius")?;
     let moon_radius = angular_radius(MOON_RADIUS_KM, moon.distance_au, "Moon angular radius")?;
 
@@ -240,6 +273,9 @@ pub fn celestial_state(unix_seconds: i64) -> Result<CelestialState, AstronomyErr
         moon_angular_radius_radians: to_f32(moon_radius, "Moon angular radius")?,
         eqj_to_world,
         earth_velocity_over_c,
+        body_positions_km,
+        sun_position_km,
+        jupiter_moons_j2000_km,
     })
 }
 
@@ -558,6 +594,31 @@ mod tests {
         assert!((25.0..40.0).contains(&motion(4)), "Saturn: {}", motion(4));
     }
     #[test]
+    fn planets_sit_where_horizons_puts_them() {
+        // JPL Horizons, 2026-11-07 23:20 UTC (unix 1794000000), geocentric
+        // range (AU): Jupiter 5.4096, Saturn 8.6001, Neptune 29.1393. The
+        // engine's positions differ by its light-time handling (< 0.02 %).
+        let state = celestial_state(1_794_000_000).unwrap();
+        let au = |slot: usize| {
+            let p = state.body_positions_km[slot];
+            (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt() / ASTRONOMICAL_UNIT_KM
+        };
+        for (slot, horizons) in [(1, 5.409_621), (4, 8.600_147), (7, 29.139_292), (3, 1.384_145), (2, 0.689_045), (5, 0.295_910)] {
+            assert!((au(slot) - horizons).abs() / horizons < 2.0e-4, "body {slot}: {} vs {horizons}", au(slot));
+        }
+        // Each planet's Sun direction is the Sun's place less the planet's.
+        for slot in 1..8 {
+            let p = state.body_positions_km[slot];
+            let to_sun = [0, 1, 2].map(|c| state.sun_position_km[c] - p[c]);
+            let length = (to_sun[0] * to_sun[0] + to_sun[1] * to_sun[1] + to_sun[2] * to_sun[2]).sqrt();
+            let d = state.body_sun_directions[slot];
+            let cosine = (0..3).map(|c| to_sun[c] / length * f64::from(d[c])).sum::<f64>();
+            assert!(cosine > 0.999_999, "body {slot}: {cosine}");
+        }
+        assert_eq!(state.body_positions_km[0], [0.0; 3]);
+    }
+
+    #[test]
     fn known_2024_lunar_phases_have_expected_illumination() {
         let full = celestial_state(1_711_348_400).unwrap(); // 2024-03-25 07:00 UTC
         let quarter = celestial_state(1_713_186_000).unwrap(); // 2024-04-15 13:00 UTC
@@ -662,3 +723,4 @@ mod tests {
         assert!(body_near_side[2].abs() < 0.2);
     }
 }
+

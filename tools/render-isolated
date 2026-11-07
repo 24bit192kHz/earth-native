@@ -389,7 +389,7 @@ def parse_args():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--label", required=True)
     parser.add_argument("--scenes", help="Comma-separated names; default: all fixed stock scenes")
-    parser.add_argument("--scene-file", type=Path, help='JSON name -> {"unix": seconds, "camera": [...]} (or [seconds, [...]])')
+    parser.add_argument("--scene-file", type=Path, help='JSON name -> {"unix": seconds, "camera": [...], "body": "earth"} (or [seconds, [...]])')
     parser.add_argument("--size", default="1920x1080", help="Private output WIDTHxHEIGHT (default: %(default)s)")
     parser.add_argument("--backend", choices=("headless-gamescope", "xvfb"), default="headless-gamescope",
                         help="Private compositor (default: %(default)s); no automatic fallback")
@@ -417,11 +417,14 @@ def main():
     if not shutil.which(required):
         raise RuntimeError(f"{required} is required for selected backend; no package installation is attempted")
     scenes = dict(SCENES)
+    extras = {}
     if args.scene_file:
         for name, spec in json.loads(args.scene_file.read_text()).items():
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
                 raise ValueError(f"Unsafe scene name: {name!r}")
-            scenes[name] = (spec["unix"], spec["camera"]) if isinstance(spec, dict) else spec
+            scenes[name] = (spec["unix"], spec["camera"], spec.get("body", "earth")) if isinstance(spec, dict) else (*spec, "earth")
+            if isinstance(spec, dict):
+                extras[name] = (spec.get("after", []), spec.get("settle"))
     selected = args.scenes.split(",") if args.scenes else (
         list(json.loads(args.scene_file.read_text())) if args.scene_file else [name for name in scenes if name != "live"])
     for name in selected:
@@ -505,12 +508,23 @@ def main():
                     if time.monotonic() >= deadline:
                         raise TimeoutError(f"Private renderer did not become ready; see {log_path}")
                     time.sleep(0.1)
-            cli("body", "earth")
             for name in selected:
-                unix, camera = scenes[name]
+                unix, camera, body = scenes[name] if len(scenes[name]) == 3 else (*scenes[name], "earth")
+                # Switch at once (newer builds fly between bodies on a plain
+                # `body`); older builds do not know `instant`.
+                try:
+                    cli("body", body, "instant")
+                except subprocess.CalledProcessError:
+                    cli("body", body)
                 cli("time", "live") if unix is None else cli("time", "unix", unix)
-                cli("camera", *camera)
-                time.sleep(args.settle)
+                if camera:
+                    cli("camera", *camera)
+                after, settle = extras.get(name, ([], None))
+                if after:
+                    time.sleep(0.5)  # a frame of the new view first (flights start from it)
+                for command in after:
+                    cli(*command)
+                time.sleep(args.settle if settle is None else float(settle))
                 pmon_path = dest / f"{name}-pmon.txt"
                 if args.measure > 0 and shutil.which("nvidia-smi"):
                     pmon_log = pmon_path.open("w")

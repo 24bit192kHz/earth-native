@@ -51,7 +51,8 @@ pub enum Request {
     CameraArtemis { earth: bool, look: Option<[String; 3]> },
     Stop,
     Control { monitor: String },
-    Body { body: String },
+    /// Switch body: fly there (`instant`: at once, for scripts and tests).
+    Body { body: String, instant: bool },
     CelestialShow,
     CelestialFreeze,
     CelestialSun { yaw: String, pitch: String },
@@ -85,7 +86,7 @@ impl Request {
                 look.as_ref().map_or_else(String::new, |[heading, pitch, fov]| format!(" {heading} {pitch} {fov}"))),
             Self::Stop => "stop\n".to_owned(),
             Self::Control { monitor } => format!("control {monitor}\n"),
-            Self::Body { body } => format!("body {body}\n"),
+            Self::Body { body, instant } => format!("body {body}{}\n", if *instant { " instant" } else { "" }),
             Self::CelestialShow => "celestial show\n".to_owned(),
             Self::CelestialFreeze => "celestial freeze\n".to_owned(),
             Self::CelestialSun { yaw, pitch } => format!("celestial sun {yaw} {pitch}\n"),
@@ -143,6 +144,11 @@ impl Request {
             }),
             ["body", name] => Ok(Self::Body {
                 body: (*name).to_owned(),
+                instant: false,
+            }),
+            ["body", name, "instant"] => Ok(Self::Body {
+                body: (*name).to_owned(),
+                instant: true,
             }),
             ["celestial", "show"] => Ok(Self::CelestialShow),
             ["celestial", "freeze"] => Ok(Self::CelestialFreeze),
@@ -160,7 +166,7 @@ impl Request {
                 seconds: seconds.parse().map_err(|_| "Unix seconds must be an i64")?,
             }),
             ["time", "live"] => Ok(Self::TimeLive),
-            _ => Err("expected: status | stop | capture_frame | camera {live|globe|next|aurora|zoom in|zoom out|reset|iss HEADING PITCH FOV|pov LAT LON ALT_KM HEADING PITCH FOV|moon [YAW PITCH MOON_RADII]|artemis [earth] [HEADING PITCH FOV]|YAW PITCH DISTANCE} | control <monitor> | body {earth|moon|mercury|venus|mars|jupiter|saturn|uranus|neptune} | celestial {show|freeze|sun|moon|live} | time {show|unix SECONDS|live}"),
+            _ => Err("expected: status | stop | capture_frame | camera {live|globe|next|aurora|zoom in|zoom out|reset|iss HEADING PITCH FOV|pov LAT LON ALT_KM HEADING PITCH FOV|moon [YAW PITCH MOON_RADII]|artemis [earth] [HEADING PITCH FOV]|YAW PITCH DISTANCE} | control <monitor> | body {earth|moon|mercury|venus|mars|jupiter|saturn|uranus|neptune} [instant] | celestial {show|freeze|sun|moon|live} | time {show|unix SECONDS|live}"),
         }
     }
 }

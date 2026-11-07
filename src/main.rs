@@ -140,7 +140,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "body" => {
             let name = args
                 .next()
-                .ok_or("usage: earth-native body {earth|moon|mercury|venus|mars|jupiter|saturn|uranus|neptune}")?;
+                .ok_or("usage: earth-native body {earth|moon|mercury|venus|mars|jupiter|saturn|uranus|neptune} [instant]")?;
+            let instant = match args.next().as_deref() {
+                None => false,
+                Some("instant") => true,
+                Some(_) => return usage(),
+            };
             if args.next().is_some() {
                 return usage();
             }
@@ -150,7 +155,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!(
                 "{}",
                 ipc::request(Request::Body {
-                    body: name.to_ascii_lowercase()
+                    body: name.to_ascii_lowercase(),
+                    instant,
                 })?
             );
             Ok(())
@@ -218,7 +224,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn usage() -> Result<(), Box<dyn std::error::Error>> {
-    Err("usage: earth-native {start [--debug]|stop|restart [--debug]|control [MONITOR]|body {earth|moon|mercury|venus|mars|jupiter|saturn|uranus|neptune}|status|capture_frame|camera {live|globe|next|aurora|reset|zoom {in|out}|iss HEADING PITCH FOV|pov LAT LON ALT_KM HEADING PITCH|moon [YAW PITCH MOON_RADII]|artemis [earth] [HEADING PITCH FOV]|YAW PITCH DISTANCE}|validate-bundle MANIFEST.json|celestial {show|freeze|sun YAW PITCH|moon YAW PITCH|live}|time {show|unix SECONDS|live}|serve [--debug]}".into())
+    Err("usage: earth-native {start [--debug]|stop|restart [--debug]|control [MONITOR]|body {earth|moon|mercury|venus|mars|jupiter|saturn|uranus|neptune} [instant]|status|capture_frame|camera {live|globe|next|aurora|reset|zoom {in|out}|iss HEADING PITCH FOV|pov LAT LON ALT_KM HEADING PITCH|moon [YAW PITCH MOON_RADII]|artemis [earth] [HEADING PITCH FOV]|YAW PITCH DISTANCE}|validate-bundle MANIFEST.json|celestial {show|freeze|sun YAW PITCH|moon YAW PITCH|live}|time {show|unix SECONDS|live}|serve [--debug]}".into())
 }
 
 fn parse_debug_flag(

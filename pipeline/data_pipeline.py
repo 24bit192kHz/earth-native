@@ -632,14 +632,12 @@ def build(width):
     noise_rgb, noise_alpha = cloud_noise_texture()
     assets["tiling-noise"] = preview(directory, "tiling-noise", noise_rgb, "srgb", noise_alpha)
     assets["cloud-empty"] = preview(directory, "cloud-empty", np.zeros((4, 4), dtype=np.uint8), alpha=np.zeros((4, 4), dtype=np.uint8))
-    # NASA/JPL main-ring boundaries; a modeled optical-depth strip, not a photograph.
-    radius = np.linspace(74658, 136775, 4096)
-    tau = np.where(radius < 92000, 0.12, np.where(radius < 117580, 1.2, np.where(radius < 122170, 0.035, 0.5)))
-    tau *= 0.85 + 0.15 * np.sin(radius / 95) * np.sin(radius / 37)
-    tau[(radius > 133410) & (radius < 133740)] = 0.001
-    tau[(radius > 136480) & (radius < 136520)] = 0.001
-    ring_rgb = np.broadcast_to(np.array([218, 211, 195], dtype=np.uint8), (1, 4096, 3))
-    assets["saturn-ring"] = preview(directory, "saturn-ring", ring_rgb, "srgb", np.round((1 - np.exp(-tau))[None, :] * 255).astype(np.uint8))
+    # Saturn's rings from the Voyager 2 PPS occultation (saturn_rings.py,
+    # NASA PDS), 74 490-140 600 km; the shader's ring span matches it.
+    import saturn_rings
+    ring_radius, ring_tau = saturn_rings.profile(None)
+    _, _, ring_rgb, ring_alpha = saturn_rings.strip(ring_radius, ring_tau)
+    assets["saturn-ring"] = preview(directory, "saturn-ring", ring_rgb, "srgb", ring_alpha)
     assets["stars"] = star_panorama(directory, RAW / "stars")
     provenance = {"schema_version": 1, "source": "NASA", "assets": assets,
                   "sources": {name: json.loads((RAW / name).with_suffix(".json").read_text()) for name in SOURCES},
