@@ -25,6 +25,8 @@ const MAPS: &[(&str, &str, &[&str])] = &[
     ("EARTH_NATIVE_HEIGHT", "height", &["bc4", "bgra"]),
     ("EARTH_NATIVE_RELIEF", "relief", &["bc5"]),
     ("EARTH_NATIVE_MOON", "moon", &["bc1", "bgra"]),
+    ("EARTH_NATIVE_MOON_RELIEF", "moon-relief", &["bc5"]),
+    ("EARTH_NATIVE_MOON_HEIGHT", "moon-height", &["bc4"]),
     ("EARTH_NATIVE_MERCURY", "mercury", &["bc1", "bgra"]),
     ("EARTH_NATIVE_VENUS", "venus", &["bc1", "bgra"]),
     ("EARTH_NATIVE_MARS", "mars", &["bc1", "bgra"]),

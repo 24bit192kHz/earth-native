@@ -8,6 +8,10 @@ layout(location = 0) out vec4 out_color;
 // when the optional production panorama is absent.
 layout(set = 0, binding = 0) uniform sampler2D star_panorama;
 layout(set = 0, binding = 10) uniform sampler2D moon_albedo;
+// LOLA unit normals (east, north as 0.5 + 0.5 n; BC5) and heights (BC4,
+// moon_body.glsl); 1x1 flat / zero when not installed.
+layout(set = 0, binding = 21) uniform sampler2D moon_relief;
+layout(set = 0, binding = 22) uniform sampler2D moon_height;
 
 layout(push_constant) uniform FrameData {
     vec4 camera_position_distance;
@@ -34,6 +38,8 @@ layout(push_constant) uniform FrameData {
 const float inv_two_pi = 0.15915494309189535;
 const float inv_pi = 0.3183098861837907;
 const float scene_earth_radius = 0.78;
+
+#include "moon_body.glsl"
 
 vec2 spherical_uv(vec3 direction) {
     return vec2(
@@ -78,6 +84,48 @@ vec3 limb_transmission(vec3 camera, vec3 ray) {
     float altitude_km = (impact - scene_earth_radius) / scene_earth_radius * 6371.0;
     float column = 34.3 * exp(-altitude_km / 8.5);
     return exp(-vec3(0.050, 0.097, 0.216) * column);
+}
+
+// Far from the Earth the sky is not gated by the ground's daylight but by
+// the exposure itself: the camera records stars only at a night exposure
+// (EV 6-12 and up, vulkan.rs mirrors it for the catalogue stars), so the
+// sky beside a sunlit Moon is black, as in every Artemis II frame.
+float sky_gate(vec3 camera, vec3 sun, float exposure) {
+    float near_earth = sky_daylight_gate(camera, sun);
+    float by_exposure = smoothstep(6.0, 12.0, log2(max(exposure, 1.0e-6)));
+    float away = smoothstep(3.0, 6.0, length(camera) / scene_earth_radius);
+    return mix(near_earth, by_exposure, away);
+}
+
+float moon_height_km(vec2 uv, float lod) {
+    return textureLod(moon_height, uv, lod).r * MOON_HEIGHT_RANGE_KM + MOON_HEIGHT_BASE_KM;
+}
+
+// Share of the Sun's disc a point of the Moon sees over the terrain toward
+// the Sun's azimuth: the steepest rise of the LOLA heights (less the
+// sphere's fall, d^2 / 2R) against the Sun's elevation, soft over the disc.
+// `base_lod`: the mip the pixel itself samples; nearer terrain than its
+// footprint is not resolved and not marched.
+float moon_sun_visibility(vec3 body_normal, vec3 body_sun, vec2 uv, float texel_km, float base_lod) {
+    float sun_sine = dot(body_normal, body_sun);
+    vec3 toward = body_sun - body_normal * sun_sine;
+    float toward_length = length(toward);
+    if (toward_length < 1.0e-4) return 1.0;
+    toward /= toward_length;
+    float sun_tangent = sun_sine / max(sqrt(max(1.0 - sun_sine * sun_sine, 0.0)), 1.0e-3);
+    float h0 = moon_height_km(uv, base_lod);
+    float steepest = -1.0e9;
+    float distance_km = 0.7 * texel_km * exp2(base_lod);
+    for (int i = 0; i < 14 && distance_km < 420.0; ++i) {
+        vec3 p = normalize(body_normal + toward * (distance_km / MOON_RADIUS_KM));
+        float lod = max(base_lod, log2(max(distance_km / (3.0 * texel_km), 1.0)));
+        float rise = (moon_height_km(moon_map_uv(p), lod) - h0
+            - distance_km * distance_km / (2.0 * MOON_RADIUS_KM)) / distance_km;
+        steepest = max(steepest, rise);
+        distance_km *= 1.5;
+    }
+    // The Sun's disc is 0.53 degrees across (tangent 0.0047 either side).
+    return smoothstep(-0.0047, 0.0047, sun_tangent - steepest);
 }
 
 float celestial_disc(float cosine_angle, float angular_radius, float edge) {
@@ -131,42 +179,38 @@ void main() {
     // panorama_uv + gradients are computed above this occluded-pixel branch on
     // purpose: it diverges at the planet silhouette, where fresh derivatives
     // would be undefined. textureGrad itself stays valid inside the branch.
-    // Same precompute for the Moon: camera-relative direction and apparent
-    // radius. Scene-space positions are only needed by the eclipse math and
-    // are derived inside the tiny moon-disc branch below. The Moon only
-    // belongs to Earth; every other body hides it (`sun_direction.w` carries
-    // the body id: 0 = Earth).
+    // The Moon, a sphere at its real place (moon_body.glsl), ray traced from
+    // the camera: a 0.5 degree disc from the ISS, a globe from Orion. Its
+    // geometry and wrap-folded map gradients sit in uniform control flow,
+    // above the occlusion early-out and the shading branch, which both
+    // diverge. The Moon only belongs to Earth; every other body hides it
+    // (`sun_direction.w` carries the body id: 0 = Earth).
     int body = int(frame.sun_direction.w + 0.5);
-    vec3 moon_direction = frame.celestial_moon_view.xyz;
-    float moon_reference_radius = frame.celestial_moon_view.w;
-    float moon_cosine = dot(ray, moon_direction);
-    float moon_alpha = smoothstep(frame.celestial_state.x, frame.material_state.w, moon_cosine);
-    // Disc geometry + wrap-folded gradients in uniform control flow. This sits
-    // above both the planet-occlusion early-out and the fetch branch below:
-    // both diverge (silhouette quads, varying moon_alpha), where fresh
-    // derivatives would be undefined. textureGrad itself stays valid.
-    float sin_theta = sqrt(max(1.0 - moon_cosine * moon_cosine, 0.0));
-    float radial = clamp(sin_theta / sin(moon_reference_radius), 0.0, 1.0);
-    vec3 tangent = ray - moon_direction * moon_cosine;
-    float tangent_length = length(tangent);
-    vec3 tangent_direction = tangent_length > 1.0e-6
-        ? tangent / tangent_length
-        : stable_perpendicular(moon_direction);
-    vec3 surface_normal = normalize(
-        -moon_direction * sqrt(max(1.0 - radial * radial, 0.0))
-        + tangent_direction * radial);
-    vec3 body_normal = normalize(vec3(
-        dot(frame.moon_body_x.xyz, surface_normal),
-        dot(frame.moon_body_y.xyz, surface_normal),
-        dot(frame.moon_body_z.xyz, surface_normal)));
-    vec2 moon_uv = spherical_uv(body_normal);
-    // Same antimeridian treatment as the planet branch: fract() wraps the
-    // value but not its screen derivative across the cut.
+    vec3 moon_from_earth = normalize(vec3(
+        frame.camera_forward.w,
+        frame.camera_right.w,
+        frame.camera_up.w));
+    vec3 moon_centre = moon_from_earth * (max(frame.celestial_distances.y, 1.0) * scene_earth_radius);
+    float moon_radius = max(frame.celestial_distances.w, 1.0e-4) * scene_earth_radius;
+    float pixel_angle = max(length(dFdx(ray)), length(dFdy(ray)));
+    MoonHit moon = moon_hit(moon_centre - camera, moon_radius, ray, pixel_angle);
+    vec3 moon_body_normal = normalize(vec3(
+        dot(frame.moon_body_x.xyz, moon.normal),
+        dot(frame.moon_body_y.xyz, moon.normal),
+        dot(frame.moon_body_z.xyz, moon.normal)));
+    vec2 moon_uv = moon_map_uv(moon_body_normal);
+    // fract() wraps the value but not its screen derivative across the cut.
     vec2 moon_dx = dFdx(moon_uv);
     vec2 moon_dy = dFdy(moon_uv);
     moon_dx.x -= floor(moon_dx.x + 0.5);
     moon_dy.x -= floor(moon_dy.x + 0.5);
-    if (closest < 0.0 && hidden > 0.0) {
+    // Whichever globe is nearer along the ray hides the other: seen from
+    // beyond the Moon, its limb covers the Earth (the Artemis II Earthset).
+    bool earth_hit = closest < 0.0 && hidden > 0.0;
+    float earth_t = earth_hit ? -closest - sqrt(hidden) : 1.0e30;
+    bool moon_shown = body == 0 && moon.coverage > 0.0
+        && (moon.t > 0.0 ? moon.t : moon.along) < earth_t;
+    if (earth_hit && !moon_shown) {
         out_color = vec4(0.0);
         return;
     }
@@ -197,7 +241,7 @@ void main() {
     // between the stars; the gentler 1.3 power keeps empty sky black.
     colour *= 18.0 * 1.0e-6 * 131072.0;
     if (body == 0) {
-        colour *= sky_daylight_gate(camera, frame.sun_direction.xyz) * limb_transmission(camera, ray);
+        colour *= sky_gate(camera, frame.sun_direction.xyz, exposure) * limb_transmission(camera, ray);
     }
     // The catalogue stars themselves are drawn next, one quad per star
     // (stars_points.vert/.frag).
@@ -241,39 +285,63 @@ void main() {
             colour += vec3(0.93, 0.96, 1.0) * (mean_radiance * 1.2e-6 * pow(corona_r, -3.0) * exposure);
         }
     }
-    if (body == 0 && moon_alpha > 0.0) {
+    // Behind the Earth's limb only the Moon's own edge shows.
+    if (earth_hit) {
+        colour = vec3(0.0);
+    }
+    if (moon_shown) {
         vec3 albedo = textureGrad(moon_albedo, moon_uv, moon_dx, moon_dy).rgb;
-        // Scene-space body positions for the eclipse geometry, reconstructed
-        // from the Earth-fixed directions only inside this small disc branch.
         vec3 sun_from_earth = normalize(frame.sun_direction.xyz);
         vec3 sun_position = sun_from_earth
             * (max(frame.celestial_distances.x, 1.0) * scene_earth_radius);
-        vec3 moon_from_earth = normalize(vec3(
-            frame.camera_forward.w,
-            frame.camera_right.w,
-            frame.camera_up.w));
-        vec3 moon_position = moon_from_earth
-            * (max(frame.celestial_distances.y, 1.0) * scene_earth_radius);
-        vec3 sun_from_moon = normalize(sun_position - moon_position);
+        vec3 sun_from_moon = normalize(sun_position - moon_centre);
+        vec3 earth_from_moon = normalize(-moon_centre);
+        vec3 body_sun = normalize(vec3(
+            dot(frame.moon_body_x.xyz, sun_from_moon),
+            dot(frame.moon_body_y.xyz, sun_from_moon),
+            dot(frame.moon_body_z.xyz, sun_from_moon)));
+        // Relief: the LOLA normal in the local east/north/up frame.
+        vec3 east, north;
+        moon_tangents(moon_body_normal, east, north);
+        vec2 slope = textureGrad(moon_relief, moon_uv, moon_dx, moon_dy).rg * 2.0 - 1.0;
+        vec3 relief_body = normalize(east * slope.x + north * slope.y
+            + moon_body_normal * sqrt(max(1.0 - dot(slope, slope), 0.04)));
+        vec3 surface_normal = normalize(frame.moon_body_x.xyz * relief_body.x
+            + frame.moon_body_y.xyz * relief_body.y + frame.moon_body_z.xyz * relief_body.z);
         float incidence = max(dot(surface_normal, sun_from_moon), 0.0);
-        // Lunar-Lambert photometry (McEwen): regolith scatters mostly by the
-        // Lommel-Seeliger law 2 mu0 / (mu0 + mu), so the full Moon stays
-        // bright to the limb instead of darkening like a matte ball.
-        float emission = max(dot(surface_normal, normalize(-moon_position)), 1.0e-3);
-        float lighting = mix(incidence, 2.0 * incidence / (incidence + emission), 0.85);
-        // Opposition surge: lunar regolith backscatters, so the full Moon is
-        // ~40% brighter near zero phase than a Lambert surface predicts
-        // (Hapke-style coherent backscatter; phase angle in celestial_state.z).
-        float phase_surge = 1.0 + 0.4 * exp(-abs(frame.celestial_state.z) / 0.12);
-        vec3 earth_from_moon = normalize(-moon_position);
+        float emission = max(dot(surface_normal, -ray), 0.02);
+        // Lunar-Lambert photometry (McEwen): near full Moon the regolith
+        // scatters by the Lommel-Seeliger law 2 mu0 / (mu0 + mu), bright to
+        // the limb; at high phase it shades like a matte ball.
+        float phase_degrees = degrees(acos(clamp(dot(sun_from_moon, -ray), -1.0, 1.0)));
+        float lighting = incidence * mix(1.0, 2.0 / (incidence + emission),
+            moon_lunar_lambert_weight(phase_degrees));
+        float phase = moon_phase_function(phase_degrees);
+        // Shadows near the terminator: crater rims and mountains cast them
+        // across the floors, and peaks past the terminator still catch the
+        // Sun (march along the Sun's azimuth over the LOLA heights).
+        float sun_sine = dot(moon_body_normal, body_sun);
+        float sunlit = 1.0;
+        vec2 height_size = vec2(textureSize(moon_height, 0));
+        if (height_size.x > 1.0) {
+            if (sun_sine <= -0.2) {
+                // 11.5 degrees past the terminator nothing reaches the Sun.
+                sunlit = 0.0;
+            } else if (sun_sine < 0.35) {
+                float texel_km = 6.2831853 * MOON_RADIUS_KM / height_size.x;
+                float footprint = max(length(moon_dx * height_size), length(moon_dy * height_size));
+                float base_lod = max(log2(max(footprint, 1.0)), 0.0);
+                sunlit = moon_sun_visibility(moon_body_normal, body_sun, moon_uv, texel_km, base_lod);
+            }
+        }
         float shadow_separation = acos(clamp(dot(earth_from_moon, sun_from_moon), -1.0, 1.0));
         float earth_angular_radius = asin(clamp(
-            scene_earth_radius / max(length(moon_position), scene_earth_radius),
+            scene_earth_radius / max(length(moon_centre), scene_earth_radius),
             0.0,
             0.999999));
         float sun_from_moon_radius = asin(clamp(
             frame.celestial_distances.z * scene_earth_radius
-                / max(length(sun_position - moon_position), 1.0e-5),
+                / max(length(sun_position - moon_centre), 1.0e-5),
             0.0,
             0.999999));
         float eclipse_visibility = smoothstep(
@@ -291,12 +359,16 @@ void main() {
         // the Moon's Earth-facing hemisphere, bluish and phase-dependent.
         float earth_facing = max(dot(surface_normal, earth_from_moon), 0.0);
         // Physically the full Earth lights the Moon with ~8e-5 of sunlight
-        // (albedo 0.3 x (R/d)^2); the old display scale is kept off-Earth.
+        // (albedo 0.3 x (R/d)^2).
         const float earthshine_scale = 8.3e-5;
         vec3 earthshine = vec3(0.55, 0.62, 0.85)
             * (earthshine_scale * earth_facing * (1.0 - clamp(frame.celestial_state.y, 0.0, 1.0)));
-        vec3 moon_colour = albedo
-            * (earthshine + lighting * phase_surge * (vec3(eclipse_visibility) + vec3(1.0, 0.36, 0.13) * umbral_light));
+        // Shadowed floors are not black: sunlit walls and rims around
+        // them light them (~6 % of the sunlit level in the crew's frames,
+        // art002e021219), on the day side only.
+        sunlit = sun_sine > 0.0 ? mix(0.06, 1.0, sunlit) : sunlit;
+        vec3 moon_colour = albedo * (earthshine + lighting * sunlit * phase
+            * (vec3(eclipse_visibility) + vec3(1.0, 0.36, 0.13) * umbral_light));
         {
             float solar_au = frame.celestial_distances.x * (6378.137 / 149597870.7);
             float moon_exposure = exposure / (solar_au * solar_au);
@@ -305,19 +377,23 @@ void main() {
             // of 0.12 (maria ~0.07, highlands ~0.15).
             float map_mean = dot(textureLod(moon_albedo, vec2(0.5), 12.0).rgb, vec3(0.2126, 0.7152, 0.0722));
             moon_colour *= 0.12 / max(map_mean, 0.02);
-            // Local adaptation, as the eye (or an HDR merge) sees it: one
-            // night exposure clips the Moon ~13 stops over, a flat white
+            // Local adaptation, as the eye (or an HDR merge) sees a small
+            // Moon: one night exposure clips it ~13 stops over, a flat white
             // disc. Compress the disc so average sunlit ground sits at 0.35
             // before the camera's contrast grade (highlands then just under
             // white, maria mid-grey). Its glare scales the same way (vulkan.rs).
             // Keyed to how lit the disc is: the eclipsed Moon stays a dim
             // red disc (0.35 x illumination^0.3: ~0.02 in totality) instead
-            // of the full Moon's compression leaving it black.
+            // of the full Moon's compression leaving it black. A Moon that
+            // fills the view is the subject the camera exposes for (the
+            // meter reads it, earth_textured.frag): no compression.
             float lit = max(eclipse_visibility + umbral_light, 1.0e-6);
-            moon_exposure *= min(1.0, 0.35 * pow(lit, 0.3) / (0.12 * moon_exposure * lit));
+            float apparent = asin(clamp(moon_radius / max(length(moon_centre - camera), moon_radius), 0.0, 1.0));
+            float adapt = 1.0 - smoothstep(0.02, 0.06, apparent);
+            moon_exposure *= mix(1.0, min(1.0, 0.35 * pow(lit, 0.3) / (0.12 * moon_exposure * lit)), adapt);
             moon_colour *= moon_exposure;
         }
-        colour = mix(colour, moon_colour, moon_alpha);
+        colour = mix(colour, moon_colour, moon.coverage);
     }
 
     out_color = vec4(min(colour, vec3(30000.0)), 0.0);

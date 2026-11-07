@@ -30,6 +30,8 @@ pub const HEIGHT_ENV: &str = "EARTH_NATIVE_HEIGHT";
 pub const SURFACE_NORMAL_EAST_ENV: &str = "EARTH_NATIVE_SURFACE_NORMAL_EAST";
 pub const SURFACE_NORMAL_WEST_ENV: &str = "EARTH_NATIVE_SURFACE_NORMAL_WEST";
 pub const MOON_ENV: &str = "EARTH_NATIVE_MOON";
+pub const MOON_RELIEF_ENV: &str = "EARTH_NATIVE_MOON_RELIEF";
+pub const MOON_HEIGHT_ENV: &str = "EARTH_NATIVE_MOON_HEIGHT";
 pub const JUPITER_ENV: &str = "EARTH_NATIVE_JUPITER";
 pub const MERCURY_ENV: &str = "EARTH_NATIVE_MERCURY";
 pub const MARS_ENV: &str = "EARTH_NATIVE_MARS";
@@ -156,11 +158,23 @@ impl HeightPreview {
 /// display-ready equirectangular texture used only by the far-away Moon pass.
 pub struct MoonPreview {
     texture: PreviewTexture,
+    /// LOLA unit normals (east, north) as BC5, when installed.
+    relief: Option<PreviewTexture>,
+    /// LOLA heights (BC4, (h + 9.5 km) / 21 km), when installed.
+    height: Option<PreviewTexture>,
 }
 
 impl MoonPreview {
     pub fn texture(&self) -> &PreviewTexture {
         &self.texture
+    }
+
+    pub fn relief(&self) -> Option<&PreviewTexture> {
+        self.relief.as_ref()
+    }
+
+    pub fn height(&self) -> Option<&PreviewTexture> {
+        self.height.as_ref()
     }
 }
 
@@ -552,7 +566,23 @@ pub fn load_optional_moon_preview() -> Result<Option<MoonPreview>, DayColorError
     if width != height.saturating_mul(2) {
         return Err(DayColorError::MoonNotTwoToOne { width, height });
     }
-    Ok(Some(MoonPreview { texture }))
+    // The relief maps are optional: without them the Moon is a smooth
+    // sphere. A broken one is reported and left out, never fatal.
+    let optional = |variable: &'static str| -> Option<PreviewTexture> {
+        let payload = env::var_os(variable)?;
+        match load_preview_texture(variable, payload, PreviewColorSpace::Linear) {
+            Ok(texture) if texture.extent().0 == texture.extent().1.saturating_mul(2) => Some(texture),
+            Ok(texture) => {
+                eprintln!("earth-native: {variable} is not 2:1 ({:?}); the Moon stays smooth", texture.extent());
+                None
+            }
+            Err(error) => {
+                eprintln!("earth-native: {variable} unavailable ({error}); the Moon stays smooth");
+                None
+            }
+        }
+    };
+    Ok(Some(MoonPreview { texture, relief: optional(MOON_RELIEF_ENV), height: optional(MOON_HEIGHT_ENV) }))
 }
 
 /// Load an authored planet albedo (2:1 equirectangular) when supplied.

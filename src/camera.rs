@@ -19,7 +19,9 @@ pub const CAMERA_REFERENCE_ASPECT_RATIO: f32 = 16.0 / 9.0;
 pub const SCENE_EARTH_RADIUS: f32 = 0.78;
 pub const INITIAL_DISTANCE_SCALE: f32 = 5.5;
 pub const MIN_DISTANCE_SCALE: f32 = 1.08;
-pub const MAX_DISTANCE_SCALE: f32 = 12.0;
+/// Far enough out to frame the Earth and the Moon together (the Moon is
+/// ~60 Earth radii away; Artemis II reached 64.8).
+pub const MAX_DISTANCE_SCALE: f32 = 80.0;
 pub const ZOOM_FACTOR_PER_STEP: f32 = 0.84;
 pub const ZOOM_SMOOTHING_RATE: f32 = 7.0;
 pub const MOUSE_ORBIT_DEGREES_PER_UNIT: f32 = 0.06;

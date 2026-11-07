@@ -706,6 +706,7 @@ bool live_clouds() {
 }
 
 #include "cloud_model.glsl"
+#include "moon_body.glsl"
 
 float sample_cloud_density(vec2 mesh_uv0, vec3 cloud_normal, vec4 props) {
     if (clouds_off()) return 0.0;
@@ -1421,6 +1422,23 @@ void main() {
     map_dy.x -= round(map_dy.x);
     float atmosphere_t0, atmosphere_t1;
     bool in_air = sphere_span(camera, ray, atmosphere_radius, atmosphere_t0, atmosphere_t1) && atmosphere_t1 > 0.0;
+    // The Moon in front of the Earth and its air (seen from beyond it: the
+    // Artemis II Earthset) is the star pass's: leave it, and at its
+    // anti-aliased limb draw only the uncovered share. The meter reads the
+    // Moon on the CPU (post.rs), so its draws skip this.
+    float moon_cover = 0.0;
+    if (METER_MODE == 0) {
+        float moon_pixel = max(length(dFdx(ray)), length(dFdy(ray)));
+        MoonHit moon_body = moon_hit(moon * (max(frame.celestial_distances.y, 1.0) * surface_radius) - camera,
+            max(frame.celestial_distances.w, 1.0e-4) * surface_radius, ray, moon_pixel);
+        float moon_t = moon_body.t > 0.0 ? moon_body.t : moon_body.along;
+        if (moon_body.coverage > 0.0 && (!in_air || moon_t < atmosphere_t0)) {
+            moon_cover = moon_body.coverage;
+        }
+        if (moon_cover >= 0.999) {
+            discard;
+        }
+    }
     if (!in_air && sphere_intersection(camera, ray, night_glow_top_radius) < 0.0) {
         discard;
     }
@@ -1883,7 +1901,9 @@ void main() {
         float luminance = dot(min(radiance, vec3(30000.0)), vec3(0.2126, 0.7152, 0.0722)) * meter_sunlit;
         out_color = vec4(luminance, luminance, METER_MODE == 1 ? min(meter_city, luminance) : 0.0, coverage);
     } else {
-        out_color = vec4(min(radiance * exposure, vec3(30000.0)), lit_ground ? coverage : -coverage);
+        out_color = vec4(min(radiance * exposure, vec3(30000.0)) * (1.0 - moon_cover), lit_ground ? coverage : -coverage);
     }
-    out_transmittance = vec4(transmittance, 1.0);
+    // Under the Moon's limb the star pass left the Moon's share alone (the
+    // stars behind an opaque Earth are already black): keep all of it.
+    out_transmittance = vec4(moon_cover > 0.0 && earth_distance > 0.0 ? vec3(1.0) : transmittance, 1.0);
 }

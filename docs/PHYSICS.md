@@ -41,6 +41,37 @@ position angle of its north pole 343.70° (343.70°); phase angle 41.806°
 (41.806°); illuminated 87.270 % (87.270 %); distance 58.113 Earth radii
 (58.111).
 
+**The Moon as a body** (`shaders/moon_body.glsl`, drawn by the star pass):
+a sphere of 1737.4 km at its Astronomy Engine place, ray traced from the
+camera wherever it is, so it hides the Earth from beyond it and the Earth
+hides it from here (the Earth pass leaves the pixels the Moon covers, with
+an anti-aliased limb). The LROC colour map is sampled east-to-the-right in
+the IAU body frame; until 2026-11-07 the sky Moon was drawn mirrored
+east-west (Crisium on the wrong limb). LOLA relief: unit normals at
+1.33 km and heights at 2.67 km a texel, shadows marched toward the Sun's
+azimuth near the terminator (14 steps out to 420 km, soft over the Sun's
+disc, peaks past the terminator lit), shadowed floors at 6 % of the sunlit
+level (bounce from sunlit walls). Photometry: Lunar-Lambert with McEwen's
+phase-dependent weight, an albedo fall of 0.008 mag per degree and a 40 %
+opposition surge, which integrated over the disc follows Allen's phase
+curve within 0.3 stops to 120° (90°: 0.089 of full, Allen 0.091).
+
+Cameras: `camera moon` orbits the Moon in a frame that keeps the Earth in
+place; `camera artemis` rides Orion's flown path (JPL Horizons -1024,
+Moon-centred ICRF states every 5 minutes, cubic Hermite, within 2 m of
+Horizons near the Moon; `assets/artemis2-orion.csv`). Against the crew's
+Nikon D5 frames of 2026-04-06 (art002e009284-021278, EXIF times, lenses),
+rendered at their time and lens and registered by roll and offset only
+(correlation 0.92-0.98): the Earth sits on the limb where it does in the
+photos, at 1.773° across (geometric 1.770°; the photos imply the zoom's
+"400 mm" is 384 mm at infinity). A Moon over ~1° across is metered by the
+CPU over the meter grid and exposed as the crew shot it, 1/1000 s at f/8,
+ISO 400 (EV100 14, a stop over sunny 16), at every phase: its 85th
+percentile is sRGB 0.289 and 0.271 where the photos read 0.297 and 0.239.
+Far from the Earth (20-40 radii) the ISS grade and the night series give
+way to the plain exposure, and stars are gated by the exposure, not by
+the ground's daylight.
+
 A pixel test at 2024-04-08 18:18 UTC puts the rendered equatorial terminator
 within one 0.94° sample of the Horizons prediction, and the total-eclipse
 lunar shadow falls over Mexico and Texas as in the DSCOVR/EPIC image of that day.

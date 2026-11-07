@@ -1,4 +1,5 @@
 mod asset_bundle;
+mod artemis;
 mod astronomy;
 mod atmosphere;
 mod body;
@@ -94,7 +95,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "camera" => {
             let rest = args.collect::<Vec<_>>();
             if rest.is_empty() {
-                return Err("usage: earth-native camera {live|globe|next|aurora|zoom in|zoom out|reset|iss HEADING PITCH|auto FOV|pov LAT LON ALT_KM HEADING PITCH|auto [FOV]|YAW PITCH DISTANCE}".into());
+                return Err("usage: earth-native camera {live|globe|next|aurora|zoom in|zoom out|reset|iss HEADING PITCH|auto FOV|pov LAT LON ALT_KM HEADING PITCH|auto [FOV]|moon [YAW PITCH MOON_RADII]|artemis [earth] [HEADING PITCH FOV]|YAW PITCH DISTANCE}".into());
             }
             let mut fields = rest.clone();
             // The field of view is optional on the command line.
@@ -217,7 +218,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn usage() -> Result<(), Box<dyn std::error::Error>> {
-    Err("usage: earth-native {start [--debug]|stop|restart [--debug]|control [MONITOR]|body {earth|moon|mercury|venus|mars|jupiter|saturn|uranus|neptune}|status|capture_frame|camera {live|globe|next|aurora|reset|zoom {in|out}|iss HEADING PITCH FOV|pov LAT LON ALT_KM HEADING PITCH|YAW PITCH DISTANCE}|validate-bundle MANIFEST.json|celestial {show|freeze|sun YAW PITCH|moon YAW PITCH|live}|time {show|unix SECONDS|live}|serve [--debug]}".into())
+    Err("usage: earth-native {start [--debug]|stop|restart [--debug]|control [MONITOR]|body {earth|moon|mercury|venus|mars|jupiter|saturn|uranus|neptune}|status|capture_frame|camera {live|globe|next|aurora|reset|zoom {in|out}|iss HEADING PITCH FOV|pov LAT LON ALT_KM HEADING PITCH|moon [YAW PITCH MOON_RADII]|artemis [earth] [HEADING PITCH FOV]|YAW PITCH DISTANCE}|validate-bundle MANIFEST.json|celestial {show|freeze|sun YAW PITCH|moon YAW PITCH|live}|time {show|unix SECONDS|live}|serve [--debug]}".into())
 }
 
 fn parse_debug_flag(

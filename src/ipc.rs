@@ -41,6 +41,14 @@ pub enum Request {
     /// Fixed onboard-style view over a point: latitude, longitude, altitude
     /// km, heading from north, pitch ("auto" allowed), field of view.
     CameraPov { latitude: String, longitude: String, altitude: String, heading: String, pitch: String, fov: String },
+    /// Orbit the Moon: none for the Artemis II closest-approach view, or
+    /// yaw and pitch (degrees, yaw 0 on the far side facing the Earth) and
+    /// the distance from its centre in lunar radii.
+    CameraMoon { pose: Option<[String; 3]> },
+    /// Aboard Orion on Artemis II's flown path, looking at the Moon (or,
+    /// `earth`, at the Earth): optionally heading and pitch from it and the
+    /// horizontal field of view.
+    CameraArtemis { earth: bool, look: Option<[String; 3]> },
     Stop,
     Control { monitor: String },
     Body { body: String },
@@ -71,6 +79,10 @@ impl Request {
             Self::CameraIss { heading, pitch, fov } => format!("camera iss {heading} {pitch} {fov}\n"),
             Self::CameraPov { latitude, longitude, altitude, heading, pitch, fov } =>
                 format!("camera pov {latitude} {longitude} {altitude} {heading} {pitch} {fov}\n"),
+            Self::CameraMoon { pose: None } => "camera moon\n".to_owned(),
+            Self::CameraMoon { pose: Some([yaw, pitch, distance]) } => format!("camera moon {yaw} {pitch} {distance}\n"),
+            Self::CameraArtemis { earth, look } => format!("camera artemis{}{}\n", if *earth { " earth" } else { "" },
+                look.as_ref().map_or_else(String::new, |[heading, pitch, fov]| format!(" {heading} {pitch} {fov}"))),
             Self::Stop => "stop\n".to_owned(),
             Self::Control { monitor } => format!("control {monitor}\n"),
             Self::Body { body } => format!("body {body}\n"),
@@ -108,6 +120,20 @@ impl Request {
                 latitude: (*latitude).to_owned(), longitude: (*longitude).to_owned(), altitude: (*altitude).to_owned(),
                 heading: (*heading).to_owned(), pitch: (*pitch).to_owned(), fov: (*fov).to_owned(),
             }),
+            ["camera", "moon"] => Ok(Self::CameraMoon { pose: None }),
+            ["camera", "moon", yaw, pitch, distance] => Ok(Self::CameraMoon {
+                pose: Some([(*yaw).to_owned(), (*pitch).to_owned(), (*distance).to_owned()]),
+            }),
+            ["camera", "artemis"] => Ok(Self::CameraArtemis { earth: false, look: None }),
+            ["camera", "artemis", "earth"] => Ok(Self::CameraArtemis { earth: true, look: None }),
+            ["camera", "artemis", heading, pitch, fov] => Ok(Self::CameraArtemis {
+                earth: false,
+                look: Some([(*heading).to_owned(), (*pitch).to_owned(), (*fov).to_owned()]),
+            }),
+            ["camera", "artemis", "earth", heading, pitch, fov] => Ok(Self::CameraArtemis {
+                earth: true,
+                look: Some([(*heading).to_owned(), (*pitch).to_owned(), (*fov).to_owned()]),
+            }),
             ["camera", yaw, pitch, distance] => Ok(Self::Camera {
                 yaw: (*yaw).to_owned(), pitch: (*pitch).to_owned(), distance: (*distance).to_owned(),
             }),
@@ -134,7 +160,7 @@ impl Request {
                 seconds: seconds.parse().map_err(|_| "Unix seconds must be an i64")?,
             }),
             ["time", "live"] => Ok(Self::TimeLive),
-            _ => Err("expected: status | stop | capture_frame | camera {live|globe|next|aurora|zoom in|zoom out|reset|iss HEADING PITCH FOV|pov LAT LON ALT_KM HEADING PITCH FOV|YAW PITCH DISTANCE} | control <monitor> | body {earth|moon|mercury|venus|mars|jupiter|saturn|uranus|neptune} | celestial {show|freeze|sun|moon|live} | time {show|unix SECONDS|live}"),
+            _ => Err("expected: status | stop | capture_frame | camera {live|globe|next|aurora|zoom in|zoom out|reset|iss HEADING PITCH FOV|pov LAT LON ALT_KM HEADING PITCH FOV|moon [YAW PITCH MOON_RADII]|artemis [earth] [HEADING PITCH FOV]|YAW PITCH DISTANCE} | control <monitor> | body {earth|moon|mercury|venus|mars|jupiter|saturn|uranus|neptune} | celestial {show|freeze|sun|moon|live} | time {show|unix SECONDS|live}"),
         }
     }
 }
@@ -661,6 +687,12 @@ mod tests {
     #[test]
     fn time_requests_encode_canonically() {
         assert_eq!(Request::TimeShow.encode(), "time show\n");
+        for line in ["camera moon", "camera moon 13 4 4.77", "camera artemis", "camera artemis 10 -5 30", "camera artemis earth",
+            "camera artemis earth 1 2 5.2"] {
+            let request = Request::parse(line).unwrap();
+            assert_eq!(request.encode(), format!("{line}\n"));
+            assert_eq!(Request::parse(&request.encode()).unwrap(), request);
+        }
         assert_eq!(
             Request::TimeUnix { seconds: i64::MIN }.encode(),
             format!("time unix {}\n", i64::MIN)

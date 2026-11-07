@@ -1,4 +1,4 @@
-"""Small vectorized BC1/BC3/BC4 encoders and mip chains for NASA previews.
+"""Small vectorized BC1/BC3/BC4/BC5 encoders and mip chains for NASA previews.
 
 GPU block compression keeps the static Earth maps at 4-8 bits per texel
 instead of 32, with every mip precomputed so the renderer uploads blocks
@@ -129,6 +129,13 @@ def encode_bc3(rgba):
     return np.concatenate((alpha, colour), axis=1).tobytes()
 
 
+def encode_bc5(rg):
+    """rg: (H, W, 2) uint8 -> BC5 UNORM payload (a BC4 block per channel)."""
+    red = np.frombuffer(encode_bc4(np.ascontiguousarray(rg[..., 0])), dtype=np.uint8).reshape(-1, 8)
+    green = np.frombuffer(encode_bc4(np.ascontiguousarray(rg[..., 1])), dtype=np.uint8).reshape(-1, 8)
+    return np.concatenate((red, green), axis=1).tobytes()
+
+
 def decode_bc4(payload, width, height):
     """BC4 UNORM payload (or the 8-byte alpha blocks of BC3) -> (H, W) uint8."""
     block = np.frombuffer(payload, dtype=np.uint8).reshape(height // 4, width // 4, 8)
@@ -165,7 +172,7 @@ def bc3_alpha_mip(path, mip):
     return decode_bc4(raw.reshape(count, 16)[:, :8].tobytes(), width, height)
 
 
-ENCODERS = {"bc1": (encode_bc1, 3), "bc3": (encode_bc3, 4), "bc4": (encode_bc4, 1)}
+ENCODERS = {"bc1": (encode_bc1, 3), "bc3": (encode_bc3, 4), "bc4": (encode_bc4, 1), "bc5": (encode_bc5, 2)}
 
 
 def encode_mipped(image, pixel_format, srgb_channels):

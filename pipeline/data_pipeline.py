@@ -569,7 +569,7 @@ def compressed(directory, name, image, pixel_format, color_space="linear", srgb_
     atomic_bytes(path, payload)
     height, width = image.shape[:2]
     metadata = {"schema_version": 1, "asset": "earth_native_preview_texture", "width": width,
-                "height": height, "row_stride_bytes": (width // 4) * (8 if pixel_format != "bc3" else 16),
+                "height": height, "row_stride_bytes": (width // 4) * (16 if pixel_format in ("bc3", "bc5") else 8),
                 "payload_bytes": len(payload), "pixel_format": pixel_format, "color_space": color_space,
                 "origin": "top_left", "source_object_path": f"NASA/{name}", "source_width": width,
                 "source_height": height, "source_blocks": 1, "filter": "lanczos",

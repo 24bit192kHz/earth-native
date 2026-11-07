@@ -21,6 +21,9 @@ Card {
     readonly property var commands: [
         {"key": "iss", "label": "ISS view", "text": "camera live"},
         {"key": "globe", "label": "Globe view", "text": "camera globe"},
+        {"key": "moon", "label": "Moon view (Artemis II far side)", "text": "camera moon"},
+        {"key": "artemis", "label": "Artemis II: aboard Orion at Earthset", "text": "camera artemis"},
+        {"key": "earthset", "label": "Artemis II: Earthset, 400 mm", "text": "camera artemis earth 0 0 5.2"},
         {"key": "earth", "label": "Body: Earth", "text": "body earth"},
         {"key": "mars", "label": "Body: Mars", "text": "body mars"},
         {"key": "jupiter", "label": "Body: Jupiter", "text": "body jupiter"},

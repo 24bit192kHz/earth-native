@@ -23,6 +23,9 @@ layout(push_constant) uniform StarFrame {
     // Camera position in J2000 (scene units, Earth radius 0.78) for the limb
     // extinction of each star's line of sight.
     vec4 observer;
+    // The Moon from the camera in J2000 (direction, cosine of its apparent
+    // radius): the stars behind its disc are hidden (w > 1: no Moon).
+    vec4 moon;
 } frame;
 
 layout(location = 0) noperspective out vec2 out_offset_px;
@@ -83,6 +86,7 @@ void main() {
     direction += (east * pm.x + north * pm.y) * (mas_to_radians * frame.params.x);
     // Annual aberration (first order, <= 20.5 arcsec).
     direction = normalize(direction + vec3(frame.view_right.w, frame.view_up.w, frame.view_forward.w));
+    if (dot(direction, frame.moon.xyz) > frame.moon.w) { cull(); return; }
 
     vec3 view = vec3(dot(direction, frame.view_right.xyz),
         dot(direction, frame.view_up.xyz),

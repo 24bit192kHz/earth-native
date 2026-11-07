@@ -205,6 +205,11 @@ pub(super) struct MeterReading {
     /// (`night_gain` in earth_textured.frag) is held to it.
     pub night_log2: Option<f32>,
     pub night_city: f32,
+    /// log2 key of the sunlit Moon alone and its share of the metering
+    /// weight, when a near Moon is in frame (`MoonMeter`): the camera then
+    /// exposes for it as a photographer does ("Looney 11"), its lit
+    /// highlands where the Earth's day key would sit.
+    pub moon: Option<(f32, f32)>,
 }
 
 /// One meter texel of the Earth: its scene luminance, its weight (coverage,
@@ -280,6 +285,106 @@ pub(super) struct HdrTarget {
     /// Pre-exposure of the frame being recorded (becomes the meter's on
     /// completion).
     pub pending_preexposure: Option<f32>,
+    /// The Moon of the frame the meter buffer holds, and of the frame being
+    /// recorded (`MoonMeter`).
+    pub meter_moon: Option<MoonMeter>,
+    pub pending_moon: Option<MoonMeter>,
+    /// Least share of the frame the subject must weigh for a reading: 2 %
+    /// near the Earth (under that the exposure holds, with no flash when it
+    /// comes back), a tenth of a percent far out, where the Earth seen from
+    /// the Moon is 2 degrees across and is the subject.
+    pub meter_min_share: f32,
+    pub pending_min_share: f32,
+}
+
+/// The Moon as the exposure meter sees it, traced on the CPU from the
+/// frame's geometry over the meter grid (4x4 rays a texel): it is drawn by
+/// the star pass, outside the Earth's meter draws. Only a Moon over ~1
+/// degree across counts, fully from ~3.4 degrees (as stars_textured.frag
+/// stops compressing it): then it is the subject, and a view filled by it
+/// (Orion 8 282 km from its centre) is exposed for its sunlit ground. The
+/// small Moon seen from the Earth keeps out of the meter, as before.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MoonMeter {
+    pub camera: [f32; 3],
+    pub forward: [f32; 3],
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+    /// tan of the half field of view (x, y).
+    pub tan_half: [f32; 2],
+    /// Projection centre and canvas size (global canvas units).
+    pub focus: [f32; 2],
+    pub canvas: [f32; 2],
+    /// The output's viewport in global canvas units (x, y, width, height).
+    pub viewport: [f32; 4],
+    pub centre: [f32; 3],
+    pub radius: f32,
+    /// Unit vector from the Moon to the Sun.
+    pub sun: [f32; 3],
+    /// Sunlight at the Moon relative to 1 AU.
+    pub sun_irradiance: f32,
+    /// Share of a texel's Moon the meter takes (0-1, by apparent size).
+    pub weight: f32,
+}
+
+impl MoonMeter {
+    /// Moon-covered share of meter texel (x, y) of a `width` x `height`
+    /// grid, the sunlit part of that share, and the luminance there
+    /// premultiplied by the covered share, in the meter's units (white
+    /// Lambertian under a zenith Sun at 1 AU = 1).
+    pub fn texel(&self, x: usize, y: usize, width: usize, height: usize) -> (f32, f32, f32) {
+        const SUBSAMPLES: usize = 4;
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let (mut covered, mut lit, mut luminance) = (0.0_f32, 0.0_f32, 0.0_f32);
+        for sy in 0..SUBSAMPLES {
+            for sx in 0..SUBSAMPLES {
+                let u = (x as f32 + (sx as f32 + 0.5) / SUBSAMPLES as f32) / width as f32;
+                let v = (y as f32 + (sy as f32 + 0.5) / SUBSAMPLES as f32) / height as f32;
+                let global = [self.viewport[0] + u * self.viewport[2], self.viewport[1] + v * self.viewport[3]];
+                let ndc = [2.0 * (global[0] - self.focus[0]) / self.canvas[0], 2.0 * (self.focus[1] - global[1]) / self.canvas[1]];
+                let ray = [0, 1, 2].map(|c| self.forward[c] + self.right[c] * ndc[0] * self.tan_half[0] + self.up[c] * ndc[1] * self.tan_half[1]);
+                let length = dot(ray, ray).sqrt().max(1.0e-9);
+                let ray = ray.map(|c| c / length);
+                let to_centre = [0, 1, 2].map(|c| self.centre[c] - self.camera[c]);
+                let along = dot(to_centre, ray);
+                let perpendicular = [0, 1, 2].map(|c| to_centre[c] - ray[c] * along);
+                let miss_squared = dot(perpendicular, perpendicular);
+                if along <= 0.0 || miss_squared >= self.radius * self.radius {
+                    continue;
+                }
+                let t = along - (self.radius * self.radius - miss_squared).sqrt();
+                // The Earth (radius 0.78 at the origin) in front hides it.
+                let b = dot(self.camera, ray);
+                let disc = b * b - dot(self.camera, self.camera) + 0.78 * 0.78;
+                if disc > 0.0 && -b - disc.sqrt() > 0.0 && -b - disc.sqrt() < t {
+                    continue;
+                }
+                covered += 1.0;
+                let point = [0, 1, 2].map(|c| self.camera[c] + ray[c] * t - self.centre[c]);
+                let normal = point.map(|c| c / self.radius);
+                let incidence = dot(normal, self.sun);
+                if incidence <= 0.0 {
+                    continue;
+                }
+                lit += 1.0;
+                let emission = (-dot(normal, ray)).max(0.02);
+                let phase = (-dot(self.sun, ray)).clamp(-1.0, 1.0).acos().to_degrees();
+                luminance += 0.13 * self.sun_irradiance * moon_photometry(incidence, emission, phase);
+            }
+        }
+        let n = (SUBSAMPLES * SUBSAMPLES) as f32;
+        (covered / n, lit / n, luminance / n)
+    }
+}
+
+/// Lunar-Lambert reflectance factor with the regolith's phase function, as
+/// stars_textured.frag shades the Moon (moon_body.glsl).
+pub fn moon_photometry(incidence: f32, emission: f32, phase_degrees: f32) -> f32 {
+    let g = phase_degrees;
+    let lommel = (1.0 - 0.019 * g + 2.42e-4 * g * g - 1.46e-6 * g * g * g).clamp(0.0, 1.0);
+    let lighting = incidence * (1.0 + (2.0 / (incidence + emission) - 1.0) * lommel);
+    let phase = 10f32.powf(-0.4 * 0.008 * g) * (1.0 + 0.4 * (-g / 6.9).exp());
+    lighting * phase
 }
 
 fn full_mip_count(extent: vk::Extent2D) -> u32 {
@@ -452,6 +557,10 @@ impl HdrTarget {
                 meter_ptr,
                 meter_preexposure: None,
                 pending_preexposure: None,
+                meter_moon: None,
+                pending_moon: None,
+                meter_min_share: 0.02,
+                pending_min_share: 0.02,
                 bloom: BloomImage::empty(extent, 2),
                 coarse: BloomImage::empty(extent, 8),
             };
@@ -761,6 +870,7 @@ impl HdrTarget {
         let texels = unsafe { std::slice::from_raw_parts(self.meter_ptr, width * height * 4) };
         let mut samples: Vec<MeterSample> = Vec::with_capacity(width * height);
         let mut whole_frame: Vec<f32> = Vec::with_capacity(width * height);
+        let mut moon_samples: Vec<MeterSample> = Vec::new();
         let mut coverage = 0.0_f64;
         for (index, texel) in texels.chunks_exact(4).enumerate() {
             // Overflowed half floats are the brightest texels in frame, not
@@ -773,7 +883,30 @@ impl HdrTarget {
             if total.is_nan() || sunlit.is_nan() || city.is_nan() || a.is_nan() {
                 continue;
             }
-            let a = a.clamp(0.0, 1.0);
+            let mut a = a.clamp(0.0, 1.0);
+            let (mut total, mut sunlit, mut city) = (total, sunlit, city);
+            if let Some(moon) = self.meter_moon.as_ref() {
+                let (covered, lit, luminance) = moon.texel(index % width, index / width, width, height);
+                if covered > 0.0 {
+                    // The Moon hides what is behind it; its night side is no
+                    // subject (black as the sky beside it, as the Earth's
+                    // airless night side below): only its sunlit part counts.
+                    // Counted, a dark Moon filling the view opened the camera
+                    // to a night exposure and the Earth beside it bloomed white.
+                    let keep = 1.0 - covered * moon.weight;
+                    let moon_light = luminance * moon.weight;
+                    total = total * keep + moon_light;
+                    sunlit = sunlit * keep + moon_light;
+                    city *= keep;
+                    a = a * keep + lit * moon.weight;
+                    if lit > 0.0 && luminance > DAYLIGHT_FLOOR * lit {
+                        let x = ((index % width) as f32 + 0.5) / width as f32 - 0.5;
+                        let y = ((index / width) as f32 + 0.5) / height as f32 - 0.5;
+                        moon_samples.push(MeterSample { luminance: (luminance / lit).clamp(1.0e-12, 4.0),
+                            weight: lit * moon.weight * (1.0 - (x * x + y * y)), lit: 1.0, city: 0.0 });
+                    }
+                }
+            }
             coverage += f64::from(a);
             whole_frame.push(total.clamp(1.0e-12, 4.0));
             if a < 0.25 {
@@ -800,7 +933,13 @@ impl HdrTarget {
             .copied()
             .unwrap_or(0.0);
         let total: f32 = samples.iter().map(|s| s.weight).sum();
-        if total < 0.02 * (width * height) as f32 {
+        let moon_total: f32 = moon_samples.iter().map(|s| s.weight).sum();
+        let moon = (moon_total > 0.0 && total > 0.0).then(|| {
+            moon_samples.sort_by(|a, b| a.luminance.total_cmp(&b.luminance));
+            (windowed_key(&moon_samples, moon_total).0.log2(), (moon_total / total).clamp(0.0, 1.0))
+        });
+        // A near Moon in frame is a subject however little of it shows.
+        if total < self.meter_min_share * (width * height) as f32 && moon.is_none() {
             // No Earth in frame: the sky has a fixed brightness, so keep
             // the exposure (no flash when the Earth comes back into view).
             return None;
@@ -870,7 +1009,7 @@ impl HdrTarget {
         // the footage's night exposure keeps the aurora and lights bright.
         let band = if p995 > 1024.0 * band_reference { p995 } else { 0.0 };
         if std::env::var_os("EARTH_NATIVE_METER_DEBUG").is_some() {
-            eprintln!("meter: pre={preexposure:.3e} key={key:.3e} lit={key_lit:.2} p97={p97:.3e} highlight={highlight:.3e} p995={p995:.3e} band={band:.3e} lit_share={lit_share:.3} crescent={crescent:.3e} blend={blend:.2} earth_weight={total:.1} texels={}", width * height);
+            eprintln!("meter: moon={moon:?} pre={preexposure:.3e} key={key:.3e} lit={key_lit:.2} p97={p97:.3e} highlight={highlight:.3e} p995={p995:.3e} band={band:.3e} lit_share={lit_share:.3} crescent={crescent:.3e} blend={blend:.2} earth_weight={total:.1} texels={}", width * height);
         }
         let metered = key;
         // Log-space blend: a partial share closes down by part of the stops.
@@ -886,6 +1025,7 @@ impl HdrTarget {
             // metering weight; under that it is a sliver beside the day.
             night_log2: night_key.filter(|_| night_total > 0.1 * total).map(|(night, ..)| night.log2()),
             night_city: night_key.map_or(0.0, |(.., city)| city),
+            moon,
         })
     }
 }

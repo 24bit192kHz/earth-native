@@ -267,6 +267,37 @@ pub enum ViewMode {
     Globe,
     /// A fixed onboard-style viewpoint (tests and aimed captures).
     FixedPov { latitude: f32, longitude: f32, altitude_km: f32 },
+    /// Orbiting the Moon (drag, zoom), in a frame that keeps the Earth where
+    /// it is: by default on the far side 8 282 km from its centre, the Earth
+    /// setting behind its limb, as Artemis II saw it.
+    Moon,
+    /// Aboard Orion on Artemis II's flown path (April 2-10, 2026), looking
+    /// at the Moon; drag looks around, zoom changes the lens.
+    Artemis,
+}
+
+/// The Moon's radius in scene units (Earth 0.78).
+const MOON_SCENE_RADIUS: f32 = SCENE_EARTH_RADIUS * (1_737.4 / 6_378.137);
+/// The Moon camera's default: Orion's closest approach, 8 282 km from the
+/// centre (4.77 lunar radii), on the far side, the Earth just past the limb.
+const MOON_VIEW_DISTANCE_RADII: f32 = 8_282.0 / 1_737.4;
+const MOON_VIEW_YAW_DEGREES: f32 = 13.0;
+const MOON_VIEW_PITCH_DEGREES: f32 = 4.0;
+
+fn moon_orbit_camera() -> OrbitCamera {
+    let mut camera = OrbitCamera::new(MOON_SCENE_RADIUS);
+    camera.set_orbit_angles(MOON_VIEW_YAW_DEGREES, MOON_VIEW_PITCH_DEGREES);
+    camera.set_distance_scale_immediate(MOON_VIEW_DISTANCE_RADII);
+    camera
+}
+
+/// The crew's Nikon D5 with the 80-400 mm zoom spans 25 degrees down to
+/// 5.2 across: the Orion view's lens reaches 2 degrees.
+const ARTEMIS_MIN_FOV_DEGREES: f32 = 2.0;
+
+/// Orion's window lens: ~50 mm on full frame looks across ~40 degrees.
+fn artemis_default_look() -> PovLook {
+    PovLook { heading_degrees: 0.0, pitch_degrees: Some(0.0), fov_degrees: 46.0 }
 }
 
 /// Cached [`GlobalProjection::parameters`] output plus the resolved focus point.
@@ -303,6 +334,15 @@ pub struct NativeApp {
     outputs: BTreeMap<u32, OutputState>,
     layers: BTreeMap<u32, LayerState>,
     camera: OrbitCamera,
+    /// The Moon view's orbit (`ViewMode::Moon`), in lunar radii.
+    moon_camera: OrbitCamera,
+    /// Look offsets from the Moon (or the Earth) and lens aboard Orion
+    /// (`ViewMode::Artemis`).
+    artemis_look: PovLook,
+    artemis_at_earth: bool,
+    /// Entering the Artemis view moved the clock to the flyby: leaving it
+    /// returns to live time.
+    artemis_moved_time: bool,
     fixed_camera: bool,
     /// What the live view shows; `camera` over IPC switches it.
     view_mode: ViewMode,
@@ -419,6 +459,10 @@ impl NativeApp {
             outputs: BTreeMap::new(),
             layers: BTreeMap::new(),
             camera: OrbitCamera::new(SCENE_EARTH_RADIUS),
+            moon_camera: moon_orbit_camera(),
+            artemis_look: artemis_default_look(),
+            artemis_at_earth: false,
+            artemis_moved_time: false,
             fixed_camera: false,
             view_mode: ViewMode::Onboard,
             pov_look: PovLook::default(),
@@ -580,7 +624,7 @@ impl NativeApp {
                 );
                 (position, north, f64::from(altitude_km))
             }
-            ViewMode::Globe => return None,
+            ViewMode::Globe | ViewMode::Moon | ViewMode::Artemis => return None,
         };
         let zoom = self.pov_zoom(projection);
         let pitch = match self.pov_look.pitch_degrees {
@@ -593,6 +637,131 @@ impl NativeApp {
             }
         };
         Some((pov_pose(position, reference, self.pov_look.heading_degrees, pitch), zoom))
+    }
+
+    /// The Moon's centre (scene units) and the frame the Moon view orbits
+    /// in: x toward the Earth, z the Earth's north seen across, y = z x x.
+    /// The Earth then stays put in the view while the Moon goes round it
+    /// (and the stars turn by the Earth's rotation, as the frame does).
+    fn moon_frame(&self) -> (Vec3, [Vec3; 3]) {
+        let m = self.celestial_moon.unwrap_or(self.celestial_state.moon_direction);
+        let distance = self.celestial_state.moon_distance_earth_radii.max(1.0) * SCENE_EARTH_RADIUS;
+        let centre = Vec3::new(m[0], -m[1], m[2]).normalized() * distance;
+        let x = (Vec3::ZERO - centre).normalized();
+        let mut z = Vec3::Z - x * x.z;
+        if z.length_squared() < 1.0e-12 {
+            z = Vec3::Y - x * x.y;
+        }
+        let z = z.normalized();
+        (centre, [x, z.cross(x), z])
+    }
+
+    /// The pose of the Moon and Artemis views, None in every other view.
+    fn space_pose(&mut self, seconds: i64, microseconds: i32, projection: &CachedProjection) -> Option<(CameraPose, f32)> {
+        if self.debug_mode || self.fixed_camera || self.renderer.body() != crate::body::Body::Earth {
+            return None;
+        }
+        match self.view_mode {
+            ViewMode::Moon => {
+                let (centre, [x, y, z]) = self.moon_frame();
+                let local = self.moon_camera.pose();
+                let to_world = |v: Vec3| x * v.x + y * v.y + z * v.z;
+                Some((CameraPose {
+                    position: centre + to_world(local.position),
+                    forward: to_world(local.forward),
+                    right: to_world(local.right),
+                    up: to_world(local.up),
+                }, 1.0))
+            }
+            ViewMode::Artemis => {
+                let unix = seconds as f64 + f64::from(microseconds) * 1.0e-6;
+                let p = crate::artemis::scene_position(&self.celestial_state, unix, f64::from(SCENE_EARTH_RADIUS))?;
+                let position = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
+                let (centre, [_, _, north]) = self.moon_frame();
+                let target = if self.artemis_at_earth { Vec3::ZERO } else { centre };
+                let toward_moon = (target - position).normalized();
+                let mut level_right = north.cross(toward_moon);
+                if level_right.length_squared() < 1.0e-12 {
+                    level_right = Vec3::Y;
+                }
+                let level_right = level_right.normalized();
+                let level_up = toward_moon.cross(level_right).normalized();
+                let heading = self.artemis_look.heading_degrees.to_radians();
+                let pitch = self.artemis_look.pitch_degrees.unwrap_or(0.0).to_radians();
+                let facing = (toward_moon * heading.cos() + level_right * heading.sin()).normalized();
+                let forward = (facing * pitch.cos() + level_up * pitch.sin()).normalized();
+                let mut right = level_up.cross(forward);
+                if right.length_squared() < 1.0e-12 {
+                    right = level_right;
+                }
+                let right = right.normalized();
+                let up = forward.cross(right).normalized();
+                let focus_fraction = (projection.focus_size.x / projection.bounds.size.x).max(1.0e-3);
+                let wanted = (self.artemis_look.fov_degrees.clamp(ARTEMIS_MIN_FOV_DEGREES, POV_MAX_FOV_DEGREES).to_radians() * 0.5).tan();
+                let zoom = wanted / (projection.params.tan_half_fov_x * focus_fraction).max(1.0e-6);
+                Some((CameraPose { position, forward, right, up }, zoom))
+            }
+            _ => None,
+        }
+    }
+
+    /// Switch to the Moon view; `pose` is (yaw, pitch, distance in lunar
+    /// radii), None for the Artemis closest-approach default.
+    fn enter_moon_view(&mut self, pose: Option<[f32; 3]>) {
+        self.leave_artemis_time();
+        if self.renderer.body() != crate::body::Body::Earth {
+            self.renderer.set_body(crate::body::Body::Earth);
+        }
+        self.fixed_camera = false;
+        self.flight = None;
+        self.globe_turn = None;
+        self.view_mode = ViewMode::Moon;
+        match pose {
+            Some([yaw, pitch, distance]) => {
+                self.moon_camera.set_orbit_angles(yaw, pitch);
+                self.moon_camera.set_distance_scale_immediate(distance);
+            }
+            None => self.moon_camera = moon_orbit_camera(),
+        }
+        self.renderer.snap_exposure();
+        self.mark_interactive();
+        self.dirty = true;
+    }
+
+    /// Switch to the Artemis view. Outside the flown span the clock jumps to
+    /// the Earthset photograph (22:41 UTC, 6 April 2026) and runs from there.
+    fn enter_artemis_view(&mut self, at_earth: bool, look: Option<PovLook>) -> String {
+        if self.renderer.body() != crate::body::Body::Earth {
+            self.renderer.set_body(crate::body::Body::Earth);
+        }
+        let now = Instant::now();
+        let wall = unix_utc_timestamp(SystemTime::now()).unwrap_or((0, 0));
+        let (seconds, microseconds) = self.time.timestamp(now, wall);
+        let scene = seconds as f64 + f64::from(microseconds) * 1.0e-6;
+        if !crate::artemis::covers(scene) {
+            self.time.jump_to(crate::artemis::EARTHSET_UNIX as f64, now);
+            self.active_unix_seconds = crate::artemis::EARTHSET_UNIX;
+            self.update_celestial_state(crate::artemis::EARTHSET_UNIX);
+            self.artemis_moved_time = true;
+        }
+        self.fixed_camera = false;
+        self.flight = None;
+        self.globe_turn = None;
+        self.view_mode = ViewMode::Artemis;
+        self.artemis_look = look.unwrap_or_else(artemis_default_look);
+        self.artemis_at_earth = at_earth;
+        self.renderer.snap_exposure();
+        self.mark_interactive();
+        self.dirty = true;
+        "ok camera=artemis".into()
+    }
+
+    /// Leaving the Artemis view after it moved the clock: back to live time.
+    fn leave_artemis_time(&mut self) {
+        if self.view_mode == ViewMode::Artemis && self.artemis_moved_time {
+            self.restore_live_time();
+        }
+        self.artemis_moved_time = false;
     }
 
     /// Factor on the projection tangents that gives the onboard lens its
@@ -692,12 +861,18 @@ impl NativeApp {
         // idle that drift is usually sub-pixel: the motion gate below decides
         // whether it needs a present. Structural `dirty` is untouched.
         self.camera.tick(elapsed.as_secs_f32());
+        self.moon_camera.tick(elapsed.as_secs_f32());
         self.advance_camera_moves(now);
         self.sync_climate_clouds(now);
         self.fly(elapsed.as_secs_f32());
         if self.pov_active() && (self.keyboard_yaw != 0.0 || self.keyboard_pitch != 0.0) {
             let degrees = POV_KEY_DEGREES_PER_SECOND * self.pov_scale() * elapsed.as_secs_f32().min(0.1);
             self.turn_pov(self.keyboard_yaw * degrees, -self.keyboard_pitch * degrees);
+        }
+        if self.view_mode == ViewMode::Artemis && (self.keyboard_yaw != 0.0 || self.keyboard_pitch != 0.0) {
+            let degrees = POV_KEY_DEGREES_PER_SECOND * self.artemis_look.fov_degrees / PovLook::default().fov_degrees
+                * elapsed.as_secs_f32().min(0.1);
+            self.turn_artemis(self.keyboard_yaw * degrees, self.keyboard_pitch * degrees);
         }
 
         if !self.debug_mode && !self.fixed_camera && self.view_mode == ViewMode::Globe
@@ -733,7 +908,11 @@ impl NativeApp {
             return Ok(());
         };
         let focus = cached.focus;
-        let view = match self.onboard_pose(active_seconds, active_microseconds, &cached) {
+        let pose = match self.space_pose(active_seconds, active_microseconds, &cached) {
+            Some(pose) => Some(pose),
+            None => self.onboard_pose(active_seconds, active_microseconds, &cached),
+        };
+        let view = match pose {
             Some((pose, zoom)) => ViewSample {
                 pose,
                 tan_half_fov_x: cached.params.tan_half_fov_x * zoom,
@@ -1117,7 +1296,40 @@ impl NativeApp {
                 self.dirty = true;
                 "ok camera=fixed".into()
             }
+            ipc::Request::CameraMoon { pose } => {
+                if self.debug_mode { return "error camera setter requires normal mode".into(); }
+                let pose = match pose {
+                    None => None,
+                    Some(fields) => {
+                        let values = fields.map(|value| value.parse::<f32>().unwrap_or(f32::NAN));
+                        if !values.iter().all(|value| value.is_finite()) || !(-89.0..=89.0).contains(&values[1])
+                            || !(crate::camera::MIN_DISTANCE_SCALE..=crate::camera::MAX_DISTANCE_SCALE).contains(&values[2]) {
+                            return format!("error camera moon needs yaw, pitch [-89,89] and a distance of {}-{} lunar radii",
+                                crate::camera::MIN_DISTANCE_SCALE, crate::camera::MAX_DISTANCE_SCALE);
+                        }
+                        Some(values)
+                    }
+                };
+                self.enter_moon_view(pose);
+                "ok camera=moon".into()
+            }
+            ipc::Request::CameraArtemis { earth, look } => {
+                if self.debug_mode { return "error camera setter requires normal mode".into(); }
+                let look = match look {
+                    None => None,
+                    Some([heading, pitch, fov]) => {
+                        let values = [&heading, &pitch, &fov].map(|value| value.parse::<f32>().unwrap_or(f32::NAN));
+                        if !values.iter().all(|value| value.is_finite()) || !(-89.0..=89.0).contains(&values[1])
+                            || !(ARTEMIS_MIN_FOV_DEGREES..=POV_MAX_FOV_DEGREES).contains(&values[2]) {
+                            return format!("error camera artemis needs heading, pitch [-89,89] and a field of view of {ARTEMIS_MIN_FOV_DEGREES}-{POV_MAX_FOV_DEGREES} degrees");
+                        }
+                        Some(PovLook { heading_degrees: values[0], pitch_degrees: Some(values[1]), fov_degrees: values[2] })
+                    }
+                };
+                self.enter_artemis_view(earth, look)
+            }
             ipc::Request::CameraLive => {
+                self.leave_artemis_time();
                 self.fixed_camera = false;
                 self.view_mode = ViewMode::Onboard;
                 self.pov_look = PovLook::default();
@@ -1126,6 +1338,7 @@ impl NativeApp {
                 "ok camera=live view=iss".into()
             }
             ipc::Request::CameraGlobe => {
+                self.leave_artemis_time();
                 self.fixed_camera = false;
                 self.view_mode = ViewMode::Globe;
                 self.renderer.snap_exposure();
@@ -1429,6 +1642,17 @@ impl NativeApp {
                 ViewMode::Globe => "globe".to_owned(),
                 ViewMode::FixedPov { latitude, longitude, altitude_km } =>
                     format!("pov pov_lat={latitude:.3} pov_lon={longitude:.3} pov_altitude_km={altitude_km:.1}"),
+                ViewMode::Moon => format!("moon moon_yaw={:.1} moon_pitch={:.1} moon_distance_km={:.0}",
+                    self.moon_camera.yaw_degrees(), self.moon_camera.pitch_degrees(),
+                    self.moon_camera.distance_scale() * 1_737.4),
+                ViewMode::Artemis => {
+                    let unix = self.active_unix_seconds as f64;
+                    let moon_km = crate::artemis::moon_relative_icrf_km(unix)
+                        .map_or(f64::NAN, |p| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt());
+                    format!("artemis orion_moon_km={moon_km:.0} on_path={} looking_at={} heading={:.1} pitch={:.1} fov={:.1}",
+                        crate::artemis::covers(unix), if self.artemis_at_earth { "earth" } else { "moon" }, self.artemis_look.heading_degrees,
+                        self.artemis_look.pitch_degrees.unwrap_or(0.0), self.artemis_look.fov_degrees)
+                }
             }
         };
         format!(
@@ -1491,6 +1715,7 @@ impl NativeApp {
         self.keyboard_yaw = 0.0;
         self.keyboard_pitch = 0.0;
         self.camera.set_keyboard_axes(0.0, 0.0);
+        self.moon_camera.set_keyboard_axes(0.0, 0.0);
     }
 
     fn apply_input_region(&mut self, output_id: u32, enabled: bool) {
@@ -1734,6 +1959,12 @@ impl NativeApp {
         } else {
             (0.0, 0.0)
         };
+        if self.view_mode == ViewMode::Moon {
+            self.camera.set_keyboard_axes(0.0, 0.0);
+            self.moon_camera.set_keyboard_axes(self.keyboard_yaw, self.keyboard_pitch);
+            return;
+        }
+        self.moon_camera.set_keyboard_axes(0.0, 0.0);
         self.camera
             .set_keyboard_axes(self.keyboard_yaw + orbit_yaw, self.keyboard_pitch + orbit_pitch);
     }
@@ -2154,6 +2385,7 @@ impl NativeApp {
     /// Switch between the ISS window and the globe (from any fixed or
     /// planetary view, back to the ISS window over Earth).
     fn cycle_view(&mut self) -> &'static str {
+        self.leave_artemis_time();
         let to_globe = !self.fixed_camera && self.view_mode == ViewMode::Onboard
             && self.renderer.body() == crate::body::Body::Earth;
         if self.renderer.body() != crate::body::Body::Earth {
@@ -2204,6 +2436,20 @@ impl NativeApp {
 
     /// Look ahead again with the default lens (the view mode stays).
     fn reset_look(&mut self) {
+        match self.view_mode {
+            ViewMode::Moon => {
+                self.moon_camera = moon_orbit_camera();
+                self.renderer.snap_exposure();
+                self.mark_interactive();
+                return;
+            }
+            ViewMode::Artemis => {
+                self.artemis_look = artemis_default_look();
+                self.mark_interactive();
+                return;
+            }
+            _ => {}
+        }
         let heading = match self.view_mode {
             ViewMode::FixedPov { .. } => self.pov_look.heading_degrees,
             _ => PovLook::default().heading_degrees,
@@ -2237,11 +2483,32 @@ impl NativeApp {
         // Steering takes over from a flight in progress.
         self.flight = None;
         self.globe_turn = None;
+        match self.view_mode {
+            ViewMode::Moon => return self.moon_camera.orbit_mouse(delta_x, delta_y),
+            ViewMode::Artemis => {
+                let degrees = POV_DRAG_DEGREES_PER_PIXEL * self.artemis_look.fov_degrees / PovLook::default().fov_degrees;
+                return self.turn_artemis(-delta_x * degrees, -delta_y * degrees);
+            }
+            _ => {}
+        }
         if !self.pov_active() {
             return self.camera.orbit_mouse(delta_x, delta_y);
         }
         let degrees = POV_DRAG_DEGREES_PER_PIXEL * self.pov_scale();
         self.turn_pov(-delta_x * degrees, delta_y * degrees)
+    }
+
+    /// Look around aboard Orion: heading to the right, pitch up, from the
+    /// direction of the Moon.
+    fn turn_artemis(&mut self, heading_degrees: f32, pitch_up_degrees: f32) -> bool {
+        if heading_degrees == 0.0 && pitch_up_degrees == 0.0 {
+            return false;
+        }
+        let look = &mut self.artemis_look;
+        look.heading_degrees = (look.heading_degrees + heading_degrees + 180.0).rem_euclid(360.0) - 180.0;
+        look.pitch_degrees = Some((look.pitch_degrees.unwrap_or(0.0) + pitch_up_degrees).clamp(-89.0, 89.0));
+        self.dirty = true;
+        true
     }
 
     /// Zoom per wheel notch or Q/E press, in `control_zoom` steps (one step
@@ -2261,6 +2528,19 @@ impl NativeApp {
     /// Control-mode zoom, positive steps in: the window lens's field of view
     /// (8-120 degrees) from the ISS or a fixed viewpoint, else the orbit.
     fn control_zoom(&mut self, steps: f32) -> bool {
+        match self.view_mode {
+            ViewMode::Moon => return self.moon_camera.zoom_steps(steps),
+            ViewMode::Artemis => {
+                let fov = (self.artemis_look.fov_degrees * 0.84_f32.powf(steps)).clamp(ARTEMIS_MIN_FOV_DEGREES, POV_MAX_FOV_DEGREES);
+                if fov == self.artemis_look.fov_degrees {
+                    return false;
+                }
+                self.artemis_look.fov_degrees = fov;
+                self.dirty = true;
+                return true;
+            }
+            _ => {}
+        }
         if !self.pov_active() {
             return self.camera.zoom_steps(steps);
         }

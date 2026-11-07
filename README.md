@@ -141,7 +141,11 @@ earth-native time unix 1712600280    # jump to a moment (here: the 2024 eclipse)
 earth-native camera live             # ride the ISS: the view from its window (default)
 earth-native camera iss 90 auto 78   # from the ISS: heading, pitch below level ("auto"), lens FOV
 earth-native camera pov 23 45 420 90 auto   # from any lat/lon/altitude (km), heading, pitch
-earth-native camera globe            # the whole Earth, following the ISS
+earth-native camera globe            # the whole Earth, following the ISS (zoom out to 80 Earth radii)
+earth-native camera moon             # orbit the Moon: Artemis II's far-side pass, Earth setting behind it
+earth-native camera moon 180 0 4     # yaw/pitch (0 = far side facing Earth) and distance in lunar radii
+earth-native camera artemis          # aboard Orion on Artemis II's flown path (jumps to 2026-04-06 22:41 UTC)
+earth-native camera artemis earth 0 0 5.2   # aim at the Earth instead, heading/pitch offsets, lens FOV (2-120°)
 earth-native camera next             # switch between the ISS window and the globe
 earth-native camera aurora           # hover near tonight's strongest aurora and face it
 earth-native camera zoom in          # or `zoom out`: the lens from the ISS, the distance on the globe
@@ -156,7 +160,11 @@ orbit the globe, **W/A/S/D** to fly over the Earth (from the window; on the
 globe they orbit faster) for as long as they are held, **Shift** for 4× the
 speed, scroll or Q/E to zoom, **C** to switch ISS window/globe (and to ride
 the ISS again after flying), **R** to reset the look, **Ctrl+←/→** to tour
-the planets, Esc to hand the desktop back.
+the planets, Esc to hand the desktop back. In the Moon view drag orbits the
+Moon and scroll zooms (139 km to 139 000 km up); aboard Orion drag looks
+around and scroll changes the lens. `camera live` or `camera globe` leaves
+them (and, after `camera artemis` moved the clock to the flyby, returns to
+live time).
 
 | Variable | Effect |
 | --- | --- |

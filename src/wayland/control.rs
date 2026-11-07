@@ -1232,6 +1232,8 @@ impl NativeApp {
             ViewMode::Globe if self.fixed_camera => "fixed",
             ViewMode::Globe => "globe",
             ViewMode::FixedPov { .. } => "pov",
+            ViewMode::Moon => "moon",
+            ViewMode::Artemis => "artemis",
         };
         let control = self.controlled_output.and_then(|id| self.outputs.get(&id)).and_then(|o| o.name.clone()).unwrap_or_else(|| "none".into());
         let here = self.cached_projection.as_ref().map(|c| c.focus).and_then(|focus| self.pick_global(focus))
@@ -1470,7 +1472,13 @@ impl NativeApp {
     fn current_pov_readonly(&self) -> (&'static str, PovTarget) {
         let cam = self.camera_json();
         let get = |k: &str| cam[k].as_f64().unwrap_or(0.0);
-        let view = match self.view_mode { ViewMode::Globe => "globe", ViewMode::Onboard => "iss", ViewMode::FixedPov { .. } => "pov" };
+        let view = match self.view_mode {
+            ViewMode::Globe => "globe",
+            ViewMode::Onboard => "iss",
+            ViewMode::FixedPov { .. } => "pov",
+            ViewMode::Moon => "moon",
+            ViewMode::Artemis => "artemis",
+        };
         (view, PovTarget { lat: get("lat"), lon: get("lon"), alt_km: get("alt_km").clamp(150.0, 40_000.0), heading: get("heading"),
                            pitch: get("pitch").clamp(-89.0, 89.0), fov: get("fov").clamp(8.0, 120.0) })
     }

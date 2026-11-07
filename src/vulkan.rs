@@ -342,6 +342,9 @@ struct StarFrame {
     viewport_rect: [f32; 4],
     params: [f32; 4],
     observer: [f32; 4],
+    /// The Moon from the camera in J2000 and the cosine of its apparent
+    /// radius: catalogue stars behind its disc are culled (w = 2: none).
+    moon: [f32; 4],
 }
 
 /// The sky's daylight gate, as `sky_daylight_gate` in stars_textured.frag:
@@ -356,8 +359,33 @@ fn sky_daylight_gate(camera: [f32; 3], sun: [f32; 3]) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// `sky_gate` in stars_textured.frag: near the Earth the daylight gate,
+/// from 3 to 6 Earth radii out the exposure itself (stars only at a night
+/// exposure, EV 6-12 and up), so the sky beside a sunlit Moon is black.
+fn sky_gate(camera: [f32; 3], sun: [f32; 3], preexposure: f32) -> f32 {
+    let near_earth = sky_daylight_gate(camera, sun);
+    let by_exposure = smoothstep(6.0, 12.0, preexposure.max(1.0e-6).log2());
+    let distance = camera.iter().map(|c| c * c).sum::<f32>().sqrt() / SCENE_EARTH_RADIUS;
+    let away = smoothstep(3.0, 6.0, distance);
+    near_earth + (by_exposure - near_earth) * away
+}
+
+/// The Moon's centre in the camera's (longitude-mirrored) scene frame and
+/// its radius, scene units.
+fn moon_scene_sphere(uniforms: &FrameUniforms) -> ([f32; 3], f32) {
+    let m = uniforms.moon_direction;
+    let length = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt().max(1.0e-6);
+    let distance = uniforms.moon_distance_earth_radii.max(1.0) * SCENE_EARTH_RADIUS / length;
+    ([m[0] * distance, -m[1] * distance, m[2] * distance], uniforms.moon_radius_earth_radii.max(1.0e-4) * SCENE_EARTH_RADIUS)
+}
+
 impl StarFrame {
-    fn from_uniforms(uniforms: FrameUniforms, viewport: LogicalRect, physical_width: u32, scene_width: u32, body_selector: f32) -> Self {
+    fn from_uniforms(uniforms: FrameUniforms, viewport: LogicalRect, physical_width: u32, scene_width: u32, body_selector: f32, preexposure: f32) -> Self {
         // world = M * eqj, so a world-space basis vector b is M^T b in J2000.
         let m = uniforms.star_eqj_to_world;
         let to_eqj = |b: [f32; 3]| -> [f32; 3] {
@@ -370,9 +398,23 @@ impl StarFrame {
             / crate::star_catalog::SECONDS_PER_JULIAN_YEAR;
         // Earth only: the other bodies keep their sky (no atmosphere to gate).
         let gate = if body_selector == 0.0 {
-            sky_daylight_gate(uniforms.camera_position, [uniforms.sun_direction[0], -uniforms.sun_direction[1], uniforms.sun_direction[2]])
+            sky_gate(uniforms.camera_position, [uniforms.sun_direction[0], -uniforms.sun_direction[1], uniforms.sun_direction[2]], preexposure)
         } else {
             1.0
+        };
+        // The Moon hides the stars behind it (Earth only, as it is drawn).
+        let moon = if body_selector == 0.0 {
+            let (centre, radius) = moon_scene_sphere(&uniforms);
+            let offset = [0, 1, 2].map(|c| centre[c] - uniforms.camera_position[c]);
+            let distance = offset.iter().map(|c| c * c).sum::<f32>().sqrt();
+            if distance > radius {
+                let direction = to_eqj(offset.map(|c| c / distance));
+                [direction[0], direction[1], direction[2], (1.0 - (radius / distance).powi(2)).sqrt()]
+            } else {
+                [0.0, 0.0, 1.0, 2.0]
+            }
+        } else {
+            [0.0, 0.0, 1.0, 2.0]
         };
         Self {
             view_right: [right[0], right[1], right[2], v[0]],
@@ -384,6 +426,7 @@ impl StarFrame {
             params: [years as f32, physical_width as f32 / viewport.width.max(1.0), gate,
                 physical_width as f32 / scene_width.max(1) as f32],
             observer: [observer[0], observer[1], observer[2], 0.0],
+            moon,
         }
     }
 }
@@ -632,6 +675,51 @@ fn projected_sphere_half_ndc(
     (half_ndc_x.is_finite() && half_ndc_y.is_finite()).then_some((half_ndc_x, half_ndc_y))
 }
 
+/// Screen bounds of a sphere (scene `centre`, `radius`) as the frame's
+/// camera sees it, in global canvas units: [left, right, top, bottom]. Each
+/// axis comes from the two planes through the camera's other screen axis
+/// that touch the sphere. None when it is wholly out of view; the whole
+/// canvas when the camera is inside it.
+fn projected_sphere_rect(uniforms: &FrameUniforms, centre: [f32; 3], radius: f32) -> Option<[f32; 4]> {
+    let c = [0, 1, 2].map(|i| f64::from(centre[i]) - f64::from(uniforms.camera_position[i]));
+    let along = |axis: [f32; 3]| c[0] * f64::from(axis[0]) + c[1] * f64::from(axis[1]) + c[2] * f64::from(axis[2]);
+    let (x, y, z) = (along(uniforms.right), along(uniforms.up), along(uniforms.forward));
+    let r = f64::from(radius);
+    let canvas = uniforms.canvas;
+    let whole = [canvas.x, canvas.x + canvas.width, canvas.y, canvas.y + canvas.height];
+    if !(x.is_finite() && y.is_finite() && z.is_finite() && r > 0.0) || x * x + y * y + z * z <= r * r {
+        return Some(whole);
+    }
+    let limit = std::f64::consts::FRAC_PI_2 - 1.0e-3;
+    // NDC interval along one screen axis (offset `a` on it, `z` forward).
+    let interval = |a: f64, tan_half: f64| -> Option<(f64, f64)> {
+        let d = (a * a + z * z).sqrt();
+        if d <= r {
+            return Some((f64::NEG_INFINITY, f64::INFINITY));
+        }
+        let middle = a.atan2(z);
+        let half = (r / d).asin();
+        let (low, high) = (middle - half, middle + half);
+        if low >= limit || high <= -limit {
+            return None;
+        }
+        let ndc = |angle: f64| angle.tan() / tan_half.max(1.0e-9);
+        Some((if low <= -limit { f64::NEG_INFINITY } else { ndc(low) }, if high >= limit { f64::INFINITY } else { ndc(high) }))
+    };
+    let (x0, x1) = interval(x, f64::from(uniforms.tan_half_fov_x))?;
+    let (y0, y1) = interval(y, f64::from(uniforms.tan_half_fov_y))?;
+    let (half_width, half_height) = (f64::from(canvas.width) * 0.5, f64::from(canvas.height) * 0.5);
+    let clamp_x = |v: f64| v.clamp(f64::from(whole[0]), f64::from(whole[1])) as f32;
+    let clamp_y = |v: f64| v.clamp(f64::from(whole[2]), f64::from(whole[3])) as f32;
+    let (focus_x, focus_y) = (f64::from(uniforms.focus_x), f64::from(uniforms.focus_y));
+    Some([
+        clamp_x(focus_x + x0 * half_width),
+        clamp_x(focus_x + x1 * half_width),
+        clamp_y(focus_y - y1 * half_height),
+        clamp_y(focus_y - y0 * half_height),
+    ])
+}
+
 pub struct Renderer {
     // Keeps libvulkan loaded until every instance-owned object is destroyed.
     _entry: Entry,
@@ -749,6 +837,10 @@ impl ExposureController {
     /// by only part of the deficit (a low Sun or open ocean is lifted as
     /// the footage's auto exposure does, and stays darker than noon desert).
     const DAY_LATITUDE_STOPS: f32 = 1.5;
+    /// The Moon's exposure, a stop over the Earth's sunny-16 day key (EV 0).
+    const MOON_EV: f32 = 1.0;
+    /// Stops between the day key and the crew's Moon exposure at their key.
+    const MOON_KEY_OFFSET: f32 = 2.88;
     const DAY_COMPENSATION: f32 = 0.6;
     const DAY_MAX_LIFT_STOPS: f32 = 0.9;
     /// Beyond that latitude a sunlit key (a low Sun, dusk) opens up by half
@@ -865,6 +957,19 @@ impl ExposureController {
                 _ => (reading.log2_luminance, reading.sunlit, reading.city),
             };
             self.target_ev = Self::target_for(log2_luminance, sunlit, city);
+            // A near Moon is shot as the Artemis II crew shot it: 1/1000 s at
+            // f/8, ISO 400 (EV100 14, a stop over sunny 16, "Looney 11"):
+            // at their Earthset frames (Moon key 2^-5.2) exactly that, so the
+            // sunlit far side seen at a high phase angle is as dark as in
+            // them (85th percentile sRGB 0.29 against 0.30); metering it to
+            // the day key had put it 3.3 stops over. Never less (full Moon:
+            // Looney 11); toward a thin crescent the camera opens a stop for
+            // each stop the key falls, as a photographer does, by 3 at most.
+            if let Some((moon_log2, share)) = reading.moon {
+                let moon_ev = (Self::DAY_LUMINANCE_LOG2 - moon_log2 - Self::MOON_KEY_OFFSET)
+                    .clamp(Self::MOON_EV, Self::MOON_EV + 3.0);
+                self.target_ev += (moon_ev - self.target_ev) * smoothstep(0.2, 0.6, share);
+            }
             self.night_target_ev = reading.night_log2
                 .map_or(Self::NIGHT_SERIES_EV, |night| Self::target_for(night, 0.0, reading.night_city))
                 .min(Self::NIGHT_SERIES_EV);
@@ -1147,8 +1252,11 @@ struct PinnedStarTexture {
     catalog: PinnedBgraTexture,
     star_count: u32,
     moon: PinnedBgraTexture,
-    /// False while a non-Earth body is selected: binding 10 carries a 1x1
-    /// fallback because the Moon disc only renders for Earth.
+    /// The Moon's LOLA relief normals (binding 21) and heights (binding 22),
+    /// or flat 1x1 stand-ins.
+    moon_relief: [PinnedBgraTexture; 2],
+    /// False while a non-Earth body is selected: bindings 10, 21 and 22
+    /// carry 1x1 fallbacks because the Moon only renders for Earth.
     moon_resident: bool,
     planets: PinnedPlanetTextures,
     descriptor_set: vk::DescriptorSet,
@@ -3722,13 +3830,28 @@ fn camera_settings(uniforms: FrameUniforms, body_selector: f32, exposure: &Expos
     let noise = 0.003 + 0.022 * ((exposure.ev - 7.0) / 8.0).clamp(0.0, 1.0);
     CameraSettings {
         preexposure,
-        night_ev: exposure.night_ev,
+        // The night side's own exposure (the ISS night series) is a near-
+        // Earth look: from 20-40 Earth radii out (the Moon, Orion) the
+        // night side takes the camera's exposure, black beside the day.
+        night_ev: {
+            let distance = uniforms.camera_position.iter().map(|c| c * c).sum::<f32>().sqrt() / SCENE_EARTH_RADIUS;
+            exposure.night_ev + (exposure.ev - exposure.night_ev) * smoothstep(20.0, 40.0, distance)
+        },
         post: PostFrame {
             // y: strength of the photographic grade. The planet maps are
             // processed photographs already; grading them again turned Mars
             // neon orange and Neptune cyan.
             // Plus 4: the Sen look (post.frag), unless EARTH_NATIVE_LOOK=physical.
-            tone: [exposure.contrast(), if earth { 1.0 + exposure.night_weight() + if sen_look() { 4.0 } else { 0.0 } } else { 0.0 }, (exposure.frame % 4096) as f32, noise],
+            // Far out (the Moon views), the camera is Orion's, not the
+            // ISS's: the Earth grade fades between 20 and 40 Earth radii,
+            // leaving the processed LRO map as the planets' maps are.
+            tone: [exposure.contrast(), if earth {
+                let distance = uniforms.camera_position.iter().map(|c| c * c).sum::<f32>().sqrt() / SCENE_EARTH_RADIUS;
+                // post.frag decodes y: +4 flags the Sen grade, the rest is
+                // the grade's strength (1) plus the night weight.
+                (1.0 + exposure.night_weight()) * (1.0 - smoothstep(20.0, 40.0, distance))
+                    + if sen_look() && distance < 30.0 { 4.0 } else { 0.0 }
+            } else { 0.0 }, (exposure.frame % 4096) as f32, noise],
             sun: to_camera(frame.celestial_sun_view),
             // Like the Moon, the Sun is shown as the adapted eye sees it:
             // the disc saturates (stars_textured.frag) and its glare carries
@@ -3742,8 +3865,11 @@ fn camera_settings(uniforms: FrameUniforms, body_selector: f32, exposure: &Expos
             moon: to_camera(frame.celestial_moon_view),
             // The Moon disc is compressed toward display white like the
             // eye's local adaptation (stars_textured.frag); so is its glare.
+            // A Moon that fills the view (from Orion) is an extended,
+            // metered subject: no point-source glare.
             moon_light: source(frame.celestial_moon_view,
-                moon_irradiance * (0.35 / (0.12 * f64::from(preexposure) * sun_irradiance)).min(1.0), false),
+                moon_irradiance * (0.35 / (0.12 * f64::from(preexposure) * sun_irradiance)).min(1.0)
+                    * f64::from(1.0 - smoothstep(0.02, 0.06, frame.celestial_moon_view[3])), false),
             earth: {
                 let p = uniforms.camera_position;
                 let distance = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
@@ -3754,6 +3880,46 @@ fn camera_settings(uniforms: FrameUniforms, body_selector: f32, exposure: &Expos
             ..PostFrame::default()
         },
     }
+}
+
+/// The Moon for the exposure meter (post.rs `MoonMeter`) once it is large
+/// enough in the view to be the subject (over ~1 degree across).
+fn moon_meter(uniforms: &FrameUniforms, viewport: LogicalRect, earth: bool) -> Option<post::MoonMeter> {
+    if !earth {
+        return None;
+    }
+    let (centre, radius) = moon_scene_sphere(uniforms);
+    let offset = [0, 1, 2].map(|c| centre[c] - uniforms.camera_position[c]);
+    let distance = offset.iter().map(|c| c * c).sum::<f32>().sqrt();
+    if distance <= radius {
+        return None;
+    }
+    let weight = smoothstep(0.02, 0.06, (radius / distance).asin());
+    if weight <= 0.0 {
+        return None;
+    }
+    let s = uniforms.sun_direction;
+    let s_length = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt().max(1.0e-9);
+    let sun_distance = uniforms.sun_distance_earth_radii.max(1.0) * SCENE_EARTH_RADIUS;
+    let sun = [s[0] / s_length * sun_distance, -s[1] / s_length * sun_distance, s[2] / s_length * sun_distance];
+    let to_sun = [0, 1, 2].map(|c| sun[c] - centre[c]);
+    let to_sun_length = to_sun.iter().map(|c| c * c).sum::<f32>().sqrt().max(1.0e-9);
+    let solar_au = f64::from(uniforms.sun_distance_earth_radii) * crate::sky::GROUND_KM / 149_597_870.7;
+    Some(post::MoonMeter {
+        camera: uniforms.camera_position,
+        forward: uniforms.forward,
+        right: uniforms.right,
+        up: uniforms.up,
+        tan_half: [uniforms.tan_half_fov_x, uniforms.tan_half_fov_y],
+        focus: [uniforms.focus_x, uniforms.focus_y],
+        canvas: [uniforms.canvas.width, uniforms.canvas.height],
+        viewport: [viewport.x, viewport.y, viewport.width, viewport.height],
+        centre,
+        radius,
+        sun: to_sun.map(|c| c / to_sun_length),
+        sun_irradiance: (1.0 / (solar_au * solar_au).max(1.0e-6)) as f32,
+        weight,
+    })
 }
 
 /// Fraction of a disc (direction xyz, angular radius w) not covered by a
@@ -4061,6 +4227,17 @@ impl Pipeline {
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            // LOLA relief normals and heights of the Moon (star set only).
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(21)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(22)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
         let descriptor_layout_info =
             vk::DescriptorSetLayoutCreateInfo::default().bindings(&descriptor_bindings);
@@ -4080,7 +4257,7 @@ impl Pipeline {
             };
         let descriptor_pool_sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .descriptor_count(42)];
+            .descriptor_count(46)];
         let descriptor_pool_info = vk::DescriptorPoolCreateInfo::default()
             .max_sets(2)
             .pool_sizes(&descriptor_pool_sizes);
@@ -5175,20 +5352,33 @@ impl PinnedStarTexture {
                 "moon albedo fallback",
             )?,
         };
+        let relief = match create_moon_relief(device, &self.planets.resources, moon_preview.filter(|_| want_moon)) {
+            Ok(relief) => relief,
+            Err(error) => {
+                unsafe { replacement.destroy(device) };
+                return Err(error);
+            }
+        };
         unsafe { device.queue_wait_idle(self.planets.resources.queue)? };
         let old = std::mem::replace(&mut self.moon, replacement);
-        unsafe { old.destroy(device) };
+        let old_relief = std::mem::replace(&mut self.moon_relief, relief);
+        unsafe {
+            old.destroy(device);
+            for texture in &old_relief {
+                texture.destroy(device);
+            }
+        }
         self.moon_resident = want_moon;
-        let info = [vk::DescriptorImageInfo::default()
-            .sampler(self.moon.sampler)
-            .image_view(self.moon.view)
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        let write = [vk::WriteDescriptorSet::default()
+        let infos = [&self.moon, &self.moon_relief[0], &self.moon_relief[1]].map(|texture| [vk::DescriptorImageInfo::default()
+            .sampler(texture.sampler)
+            .image_view(texture.view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)]);
+        let writes: Vec<vk::WriteDescriptorSet> = [10, 21, 22].iter().zip(&infos).map(|(binding, info)| vk::WriteDescriptorSet::default()
             .dst_set(self.descriptor_set)
-            .dst_binding(10)
+            .dst_binding(*binding)
             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .image_info(&info)];
-        unsafe { device.update_descriptor_sets(&write, &[]) };
+            .image_info(info)).collect();
+        unsafe { device.update_descriptor_sets(&writes, &[]) };
         eprintln!(
             "earth-native: moon albedo {} in {:?}",
             if want_moon { "restored" } else { "evicted" },
@@ -5269,13 +5459,35 @@ impl PinnedStarTexture {
                 "moon albedo fallback",
             )?,
         };
-        let planets = PinnedPlanetTextures::create_for_body(
+        let moon_relief = match create_moon_relief(device, resources, moon_preview) {
+            Ok(relief) => relief,
+            Err(error) => {
+                unsafe {
+                    panorama_texture.destroy(device);
+                    moon.destroy(device);
+                }
+                return Err(error);
+            }
+        };
+        let planets = match PinnedPlanetTextures::create_for_body(
             device,
             resources,
             initial_body,
             planet_previews,
             saturn_ring_preview,
-        )?;
+        ) {
+            Ok(planets) => planets,
+            Err(error) => {
+                unsafe {
+                    panorama_texture.destroy(device);
+                    moon.destroy(device);
+                    for texture in &moon_relief {
+                        texture.destroy(device);
+                    }
+                }
+                return Err(error);
+            }
+        };
         let (catalog_bytes, catalog_width, catalog_height, star_count) = crate::star_catalog::bake();
         let catalog = match PinnedBgraTexture::create(
             device,
@@ -5292,6 +5504,9 @@ impl PinnedStarTexture {
                 unsafe {
                     panorama_texture.destroy(device);
                     moon.destroy(device);
+                    for texture in &moon_relief {
+                        texture.destroy(device);
+                    }
                     planets.destroy(device);
                 }
                 return Err(error);
@@ -5303,6 +5518,9 @@ impl PinnedStarTexture {
                 unsafe {
                     panorama_texture.destroy(device);
                     moon.destroy(device);
+                    for texture in &moon_relief {
+                        texture.destroy(device);
+                    }
                     planets.destroy(device);
                     catalog.destroy(device);
                 }
@@ -5321,6 +5539,10 @@ impl PinnedStarTexture {
             .sampler(catalog.sampler)
             .image_view(catalog.view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let relief_infos = [&moon_relief[0], &moon_relief[1]].map(|texture| [vk::DescriptorImageInfo::default()
+            .sampler(texture.sampler)
+            .image_view(texture.view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)]);
 
         let planet_infos = planets.descriptor_infos();
         let mut writes = vec![
@@ -5340,6 +5562,16 @@ impl PinnedStarTexture {
                 .dst_binding(10)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .image_info(&moon_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_set)
+                .dst_binding(21)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&relief_infos[0]),
+            vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_set)
+                .dst_binding(22)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&relief_infos[1]),
         ];
         for (binding, info) in planet_infos.iter().enumerate() {
             writes.push(
@@ -5356,6 +5588,7 @@ impl PinnedStarTexture {
             catalog,
             star_count,
             moon,
+            moon_relief,
             planets,
             descriptor_set,
             moon_resident: !Renderer::body_residency_enabled() || initial_body == crate::body::Body::Earth,
@@ -5365,8 +5598,43 @@ impl PinnedStarTexture {
     unsafe fn destroy(&self, device: &Device) {
         self.texture.destroy(device);
         self.moon.destroy(device);
+        for texture in &self.moon_relief {
+            texture.destroy(device);
+        }
         self.planets.destroy(device);
         self.catalog.destroy(device);
+    }
+}
+
+/// The Moon's LOLA relief normals (binding 21) and heights (binding 22), or
+/// flat 1x1 stand-ins (a smooth sphere) when they are not installed or the
+/// Moon is not shown. A map that fails to upload is reported and replaced.
+fn create_moon_relief(
+    device: &Device,
+    resources: &StarTextureResources,
+    preview: Option<&MoonPreview>,
+) -> RendererResult<[PinnedBgraTexture; 2]> {
+    let make = |texture: Option<&crate::day_color::PreviewTexture>, fallback: [u8; 4], label: &str| -> RendererResult<PinnedBgraTexture> {
+        if let Some(texture) = texture {
+            let uploaded = texture.map_payload().map_err(|error| -> Box<dyn std::error::Error> { error.into() }).and_then(|mapped| {
+                PinnedBgraTexture::create_from_preview(device, resources, LINEAR_PREVIEW_FORMAT,
+                    vk::SamplerAddressMode::CLAMP_TO_EDGE, texture, mapped.bytes(), label)
+            });
+            match uploaded {
+                Ok(uploaded) => return Ok(uploaded),
+                Err(error) => eprintln!("earth-native: {label} unavailable ({error}); the Moon stays smooth"),
+            }
+        }
+        PinnedBgraTexture::create(device, resources, LINEAR_PREVIEW_FORMAT, vk::SamplerAddressMode::CLAMP_TO_EDGE,
+            1, 1, &fallback, &format!("{label} fallback"))
+    };
+    let relief = make(preview.and_then(MoonPreview::relief), [128, 128, 128, 255], "moon relief")?;
+    match make(preview.and_then(MoonPreview::height), [0, 0, 0, 255], "moon heights") {
+        Ok(height) => Ok([relief, height]),
+        Err(error) => {
+            unsafe { relief.destroy(device) };
+            Err(error)
+        }
     }
 }
 
@@ -7310,6 +7578,8 @@ impl OutputTarget {
             if let Some(hdr) = self.hdr.as_mut() {
                 if hdr.pending_preexposure.is_some() {
                     hdr.meter_preexposure = hdr.pending_preexposure;
+                    hdr.meter_moon = hdr.pending_moon;
+                    hdr.meter_min_share = hdr.pending_min_share;
                     self.last_meter = hdr.read_meter();
                 }
             }
@@ -7551,7 +7821,7 @@ impl OutputTarget {
             if let Some(texture) = device.star_texture.as_ref().filter(|texture| texture.star_count > 0) {
                 // The catalogue PSF keeps its angular width at any internal
                 // scale and integrates over the coarser scene pixels (params.w).
-                let star_frame = StarFrame::from_uniforms(uniforms, self.viewport, self.extent.width, self.scene_extent.width, body_selector);
+                let star_frame = StarFrame::from_uniforms(uniforms, self.viewport, self.extent.width, self.scene_extent.width, body_selector, shader_frame.camera_position_distance[3]);
                 let star_bytes = std::slice::from_raw_parts(
                     (&star_frame as *const StarFrame).cast::<u8>(),
                     size_of::<StarFrame>(),
@@ -7839,6 +8109,9 @@ impl OutputTarget {
                 .queue_submit(device.queue, &submit, self.in_flight)?;
             if let Some(hdr) = self.hdr.as_mut() {
                 hdr.pending_preexposure = Some(camera.preexposure);
+                hdr.pending_moon = moon_meter(&uniforms, self.viewport, body_selector < 0.5);
+                let distance = uniforms.camera_position.iter().map(|c| c * c).sum::<f32>().sqrt() / SCENE_EARTH_RADIUS;
+                hdr.pending_min_share = 0.02 - 0.019 * smoothstep(12.0, 30.0, distance);
             }
             self.query_clock = self.query_clock.wrapping_add(1);
             self.query_pending |= sample_gpu;
@@ -7907,25 +8180,10 @@ impl OutputTarget {
         } else {
             REFERENCE_GLOW_RADIUS
         };
-        let Some((half_ndc_x, half_ndc_y)) = projected_sphere_half_ndc(
-            uniforms.camera_distance,
-            scissor_radius,
-            uniforms.tan_half_fov_x,
-            uniforms.tan_half_fov_y,
-        ) else {
-            return Some(vk::Rect2D {
-                offset: vk::Offset2D { x: 0, y: 0 },
-                extent: self.extent,
-            });
-        };
-        let center_x = uniforms.focus_x;
-        let center_y = uniforms.focus_y;
-        let half_width = uniforms.canvas.width * half_ndc_x * 0.5;
-        let half_height = uniforms.canvas.height * half_ndc_y * 0.5;
-        let left = center_x - half_width;
-        let right = center_x + half_width;
-        let top = center_y - half_height;
-        let bottom = center_y + half_height;
+        // The globe's own box on screen, wherever the camera looks: from
+        // beside the Moon the Earth is off-centre (the box was once centred
+        // on the projection centre, sized by distance alone).
+        let [left, right, top, bottom] = projected_sphere_rect(&uniforms, [0.0; 3], scissor_radius)?;
         let local_left = ((left - self.viewport.x) / self.viewport.width * self.extent.width as f32)
             .floor()
             .clamp(0.0, self.extent.width as f32) as u32;
@@ -8342,8 +8600,10 @@ mod tests {
         // EXP-001 evicts the Moon albedo off-Earth; the star shader must keep
         // gating its only sample on `body == 0`.
         let stars = include_str!("../shaders/stars_textured.frag");
-        assert!(stars.contains("if (body == 0 && moon_alpha > 0.0)"));
+        assert!(stars.contains("bool moon_shown = body == 0 && moon.coverage > 0.0"));
+        assert!(stars.contains("if (moon_shown) {"));
         assert!(stars.contains("textureGrad(moon_albedo, moon_uv, moon_dx, moon_dy)"));
+        assert!(stars.contains("textureGrad(moon_relief, moon_uv, moon_dx, moon_dy)"));
     }
 
     #[test]
@@ -8383,10 +8643,12 @@ mod tests {
         assert!(grad < branch, "planet gradients must precede the hit branch");
         let stars = include_str!("../shaders/stars_textured.frag");
         let grad = stars.find("vec2 moon_dx = dFdx(moon_uv)").unwrap();
-        let branch = stars.find("if (body == 0 && moon_alpha > 0.0)").unwrap();
+        let branch = stars.find("if (moon_shown) {").unwrap();
         assert!(grad < branch, "moon gradients must precede the disc branch");
+        let pixel = stars.find("float pixel_angle = max(length(dFdx(ray)), length(dFdy(ray)));").unwrap();
         let grad = stars.find("vec2 panorama_dx = dFdx(panorama_uv)").unwrap();
-        let branch = stars.find("if (closest < 0.0 && hidden > 0.0)").unwrap();
+        let branch = stars.find("if (earth_hit && !moon_shown) {").unwrap();
+        assert!(pixel < branch, "the Moon's pixel size must precede the early-out");
         assert!(grad < branch, "panorama gradients must precede the early-out");
         let moon_grad = stars.find("vec2 moon_dx = dFdx(moon_uv)").unwrap();
         assert!(moon_grad < branch, "moon gradients must precede the planet occlusion early-out");
@@ -8398,7 +8660,11 @@ mod tests {
         assert!(earth_width < earth_discard, "earth fwidth must precede the atmosphere discard");
         let textured = include_str!("../shaders/earth_textured.frag");
         let map_dx = textured.find("vec2 map_dx = dFdx(map_uv)").unwrap();
+        let moon_pixel = textured.find("float moon_pixel = max(length(dFdx(ray)), length(dFdy(ray)));").unwrap();
+        let moon_discard = textured.find("if (moon_cover >= 0.999) {").unwrap();
         let tex_discard = textured.find("if (!in_air && sphere_intersection(camera, ray, night_glow_top_radius) < 0.0)").unwrap();
+        assert!(map_dx < moon_discard, "earth_textured map gradients must precede the Moon's discard");
+        assert!(moon_pixel < moon_discard, "the Moon's pixel size must precede its discard");
         assert!(map_dx < tex_discard, "earth_textured map gradients must precede discard");
     }
 
@@ -8630,14 +8896,14 @@ mod tests {
         // Camera-relative Sun/Moon geometry arrives precomputed per frame.
         assert!(shader.contains("frame.celestial_sun_view.xyz"));
         assert!(shader.contains("frame.celestial_sun_view.w"));
-        assert!(shader.contains("frame.celestial_moon_view.xyz"));
-        assert!(shader.contains("frame.celestial_moon_view.w"));
-        // Eclipse geometry still derives scene-space positions from the
-        // Earth-fixed directions inside the moon-disc branch.
+        // The Moon is a sphere at its scene place, traced from the camera
+        // (moon_body.glsl); eclipse geometry uses the same positions.
         assert!(shader.contains("frame.celestial_distances.x"));
         assert!(shader.contains("frame.celestial_distances.y"));
+        assert!(shader.contains("frame.celestial_distances.w"));
+        assert!(shader.contains("MoonHit moon = moon_hit(moon_centre - camera, moon_radius, ray, pixel_angle);"));
         assert!(shader.contains("sun_position"));
-        assert!(shader.contains("moon_position"));
+        assert!(shader.contains("moon_centre"));
         assert!(shader.contains("sun_from_moon"));
         // One photosphere (limb-darkened disc, glow from the lens model) for
         // the Earth and the planets: no painted corona, no per-body branch.
@@ -8648,9 +8914,12 @@ mod tests {
         assert!(shader.contains("frame.moon_body_x.xyz"));
         assert!(shader.contains("eclipse_visibility"));
         assert!(shader.contains("earthshine"));
-        // Lunar opposition surge and directional bluish earthshine.
-        assert!(shader.contains("phase_surge"));
+        // Lunar phase law with its opposition surge, and directional bluish
+        // earthshine.
+        assert!(shader.contains("float phase = moon_phase_function(phase_degrees);"));
         assert!(shader.contains("earth_facing"));
+        let body = include_str!("../shaders/moon_body.glsl");
+        assert!(body.contains("(1.0 + 0.4 * exp(-phase_degrees / 6.9))"));
     }
 
     #[test]
@@ -8842,5 +9111,138 @@ mod tests {
         ] {
             assert_eq!(unrecoverable_render_error(error.as_ref()), None);
         }
+    }
+
+    fn looking_at(camera: [f32; 3], target: [f32; 3]) -> FrameUniforms {
+        let norm = |v: [f32; 3]| { let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt(); v.map(|c| c / l) };
+        let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        let forward = norm([target[0] - camera[0], target[1] - camera[1], target[2] - camera[2]]);
+        let right = norm(cross([0.0, 0.0, 1.0], forward));
+        let up = cross(forward, right);
+        FrameUniforms {
+            camera_position: camera,
+            camera_distance: (camera[0] * camera[0] + camera[1] * camera[1] + camera[2] * camera[2]).sqrt(),
+            forward,
+            right,
+            up,
+            canvas: LogicalRect { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 },
+            tan_half_fov_x: 25.0_f32.to_radians().tan(),
+            tan_half_fov_y: 25.0_f32.to_radians().tan() * 1080.0 / 1920.0,
+            focus_x: 960.0,
+            focus_y: 540.0,
+            ..FrameUniforms::default()
+        }
+    }
+
+    #[test]
+    fn earth_box_follows_the_earth_wherever_the_camera_looks() {
+        // Looking at the Earth's centre: the old centred box.
+        let centred = looking_at([5.0 * SCENE_EARTH_RADIUS, 0.0, 0.0], [0.0; 3]);
+        let [l, r, t, b] = projected_sphere_rect(&centred, [0.0; 3], SCENE_EARTH_RADIUS).unwrap();
+        assert!(((l + r) * 0.5 - 960.0).abs() < 0.5 && ((t + b) * 0.5 - 540.0).abs() < 0.5);
+        let (half_x, _) = projected_sphere_half_ndc(5.0 * SCENE_EARTH_RADIUS, SCENE_EARTH_RADIUS,
+            centred.tan_half_fov_x, centred.tan_half_fov_y).unwrap();
+        assert!(((r - l) * 0.5 - half_x * 960.0).abs() < 0.5, "{} vs {}", (r - l) * 0.5, half_x * 960.0);
+        // From beside the Moon, looking 15 degrees right of the Earth: the
+        // box sits left of centre, about 15 degrees over.
+        let from_moon = [60.0 * SCENE_EARTH_RADIUS, 0.0, 0.0];
+        let aside = [0.0, -60.0 * SCENE_EARTH_RADIUS * 15.0_f32.to_radians().tan(), 0.0];
+        let mut uniforms = looking_at(from_moon, aside);
+        uniforms.camera_distance = 60.0 * SCENE_EARTH_RADIUS;
+        let [l, r, t, b] = projected_sphere_rect(&uniforms, [0.0; 3], SCENE_EARTH_RADIUS).unwrap();
+        let centre_x = (l + r) * 0.5;
+        let expected = 960.0 + (-15.0_f32).to_radians().tan() / uniforms.tan_half_fov_x * 960.0;
+        assert!((centre_x - expected).abs().min((centre_x - (1920.0 - expected)).abs()) < 3.0, "{centre_x} vs {expected}");
+        // 1.9 degrees across in a 50 degree view of 1920 px: ~73 px.
+        assert!((65.0..85.0).contains(&(r - l)) && (65.0..85.0).contains(&(b - t)), "{}x{}", r - l, b - t);
+        // Looking away: no box (no Earth pass).
+        let away = looking_at(from_moon, [120.0 * SCENE_EARTH_RADIUS, 0.0, 0.0]);
+        assert!(projected_sphere_rect(&away, [0.0; 3], SCENE_EARTH_RADIUS).is_none());
+        // Inside the sphere: the whole canvas.
+        let inside = looking_at([0.1, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        assert_eq!(projected_sphere_rect(&inside, [0.0; 3], SCENE_EARTH_RADIUS), Some([0.0, 1920.0, 0.0, 1080.0]));
+    }
+
+    fn at_the_moon(sun_behind_camera: bool) -> FrameUniforms {
+        // The Moon 60 Earth radii out along +X (asset frame: mirrored Y is
+        // irrelevant on the X axis); the camera 8 282 km from its centre on
+        // the far side, looking back at it.
+        let moon = 60.0 * SCENE_EARTH_RADIUS;
+        let offset = 8_282.0 / 6_378.137 * SCENE_EARTH_RADIUS;
+        let mut uniforms = looking_at([moon + offset, 0.0, 0.0], [moon, 0.0, 0.0]);
+        uniforms.moon_direction = [1.0, 0.0, 0.0];
+        uniforms.moon_distance_earth_radii = 60.0;
+        uniforms.moon_radius_earth_radii = (1_737.4 / 6_378.137) as f32;
+        uniforms.sun_direction = if sun_behind_camera { [1.0, 0.0, 0.0] } else { [-1.0, 0.0, 0.0] };
+        uniforms.sun_distance_earth_radii = 23_455.0;
+        uniforms
+    }
+
+    #[test]
+    fn a_moon_filling_the_view_is_metered_for_its_sunlit_ground() {
+        let viewport = LogicalRect { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 };
+        let lit = moon_meter(&at_the_moon(true), viewport, true).expect("a near Moon is metered");
+        assert_eq!(lit.weight, 1.0);
+        let (covered, sunlit, luminance) = lit.texel(16, 9, 32, 18);
+        assert!(covered > 0.99 && sunlit > 0.99, "{covered} {sunlit}");
+        // Near full phase: normal albedo 0.13 with the opposition surge.
+        assert!((0.1..0.25).contains(&luminance), "{luminance}");
+        let (corner, _, _) = lit.texel(0, 0, 32, 18);
+        assert_eq!(corner, 0.0, "the Moon is ~24 degrees across, the view 50");
+        // Its night side is covered but dark (the Sun behind it).
+        let dark = moon_meter(&at_the_moon(false), viewport, true).unwrap();
+        let (covered, sunlit, luminance) = dark.texel(16, 9, 32, 18);
+        assert!(covered > 0.99 && sunlit == 0.0 && luminance == 0.0);
+        // From the Earth the Moon is half a degree: not the meter's.
+        let mut from_earth = looking_at([1.1 * SCENE_EARTH_RADIUS, 0.0, 0.0], [60.0 * SCENE_EARTH_RADIUS, 0.0, 0.0]);
+        from_earth.moon_direction = [1.0, 0.0, 0.0];
+        from_earth.moon_distance_earth_radii = 60.0;
+        from_earth.moon_radius_earth_radii = (1_737.4 / 6_378.137) as f32;
+        assert!(moon_meter(&from_earth, viewport, true).is_none());
+        assert!(moon_meter(&at_the_moon(true), viewport, false).is_none(), "other bodies have no Moon");
+    }
+
+    #[test]
+    fn stars_behind_the_moon_are_culled_in_the_frame_they_are_drawn_in() {
+        let uniforms = at_the_moon(true);
+        let viewport = LogicalRect { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 };
+        let frame = StarFrame::from_uniforms(uniforms, viewport, 1920, 1920, 0.0, 1.0);
+        // The view axis (straight at the Moon) in J2000, as the vertex
+        // shader dots catalogue directions with the basis.
+        let axis = [frame.view_forward[0], frame.view_forward[1], frame.view_forward[2]];
+        let dot = axis[0] * frame.moon[0] + axis[1] * frame.moon[1] + axis[2] * frame.moon[2];
+        assert!(dot > frame.moon[3], "a star dead ahead is behind the Moon");
+        let apparent = (1_737.4_f32 / 8_282.0).asin();
+        assert!((frame.moon[3] - apparent.cos()).abs() < 1.0e-3);
+        // Day exposure far from the Earth: no stars; night exposure: stars.
+        assert_eq!(frame.params[2], 0.0);
+        let night = StarFrame::from_uniforms(uniforms, viewport, 1920, 1920, 0.0, 2.0_f32.powi(14));
+        assert_eq!(night.params[2], 1.0);
+        let other_body = StarFrame::from_uniforms(uniforms, viewport, 1920, 1920, 3.0, 1.0);
+        assert!(other_body.moon[3] > 1.0, "no Moon to hide stars off Earth");
+    }
+
+    #[test]
+    fn a_near_moon_is_exposed_as_the_artemis_crew_shot_it() {
+        let settle = |moon: Option<(f32, f32)>| {
+            let mut controller = ExposureController::new();
+            let reading = post::MeterReading { log2_luminance: -5.0, coverage: 0.5, sunlit: 1.0, moon, ..Default::default() };
+            let start = Instant::now();
+            for frame in 0..400 {
+                controller.update(Some(reading), None, false, start + Duration::from_millis(50 * frame));
+            }
+            controller.ev
+        };
+        // The Earthset frames: the crew's EV100 14, a stop over sunny 16.
+        assert!((settle(Some((-5.2, 1.0))) - 1.0).abs() < 0.05);
+        // Full Moon: Looney 11 still, never darker.
+        assert!((settle(Some((-2.4, 1.0))) - 1.0).abs() < 0.05);
+        // A thin crescent opens up, by three stops at most.
+        let crescent = settle(Some((-7.5, 1.0)));
+        assert!((crescent - 3.3).abs() < 0.1, "{crescent}");
+        assert!((settle(Some((-12.0, 1.0))) - 4.0).abs() < 0.05);
+        // A Moon that is a sliver of the subject leaves the Earth's key alone.
+        let earth = settle(None);
+        assert!((settle(Some((-5.2, 0.1))) - earth).abs() < 0.05);
     }
 }
