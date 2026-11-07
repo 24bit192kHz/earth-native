@@ -1,0 +1,52 @@
+[package]
+name = "earth-native-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+astronomy-engine-bindings = "=2.1.19"
+memmap2 = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+
+# Compile the real parser modules without starting the renderer or its build.rs.
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "earthvt"
+path = "fuzz_targets/earthvt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc"
+path = "fuzz_targets/ipc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "weather_state"
+path = "fuzz_targets/weather_state.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aurora_grid"
+path = "fuzz_targets/aurora_grid.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

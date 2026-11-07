@@ -87,18 +87,22 @@ impl WeatherState {
     /// two hours, then held) still beats the static NASA composite, and
     /// the snow, sea ice and aerosol that come with it stay on screen.
     pub fn live_clouds(&self, now: i64) -> Option<&PathBuf> {
-        self.clouds_texture.as_ref().filter(|_| (now - self.clouds_unix_utc).abs() < LIVE_CLOUDS_MAX_AGE_SECONDS)
+        self.clouds_texture.as_ref().filter(|_| {
+            (i128::from(now) - i128::from(self.clouds_unix_utc)).abs() < i128::from(LIVE_CLOUDS_MAX_AGE_SECONDS)
+        })
     }
 
     /// The aerosol analysis is used while no more than a day old (it
     /// changes over days; GEFS-Aerosols runs every six hours).
     pub fn live_aerosol(&self, now: i64) -> bool {
-        self.aerosol_unix_utc > 0 && (now - self.aerosol_unix_utc).abs() < 24 * 3600
+        self.aerosol_unix_utc > 0
+            && (i128::from(now) - i128::from(self.aerosol_unix_utc)).abs() < 24 * 3600
     }
 
     /// Daily sea ice is used while no more than four days old.
     pub fn live_sea_ice(&self, now: i64) -> bool {
-        self.sea_ice_unix_utc > 0 && (now - self.sea_ice_unix_utc).abs() < 4 * 86_400
+        self.sea_ice_unix_utc > 0
+            && (i128::from(now) - i128::from(self.sea_ice_unix_utc)).abs() < 4 * 86_400
     }
 
     fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
@@ -111,7 +115,7 @@ impl WeatherState {
     }
 
     pub fn age_label(&self, now: i64) -> &'static str {
-        match now - self.valid_unix_utc {
+        match i128::from(now) - i128::from(self.valid_unix_utc) {
             age if age < -3600 => "future",
             age if age > 18 * 3600 => "stale",
             _ => "current-model",
@@ -125,7 +129,8 @@ impl WeatherState {
 /// `sun` is the Earth-fixed (ECEF) unit vector to the Sun. Returns latitude,
 /// longitude and probability (0-1).
 pub fn strongest_dark_aurora(fields: &[u8], width: usize, height: usize, sun: [f32; 3]) -> Option<(f32, f32, f32)> {
-    if width % 4 != 0 || height % 4 != 0 || fields.len() != width * height * 4 {
+    if width == 0 || height == 0 || width % 4 != 0 || height % 4 != 0
+        || width.checked_mul(height)?.checked_mul(4)? != fields.len() {
         return None;
     }
     let dark = -(10.0_f32.to_radians().sin());
@@ -207,6 +212,58 @@ pub fn aurora_vantage(latitude: f32, longitude: f32, arc_degrees: f32, sun: [f32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn robustness_state() -> WeatherState {
+        WeatherState {
+            source: "NOAA-GFS".into(), kind: "model-analysis".into(),
+            valid_unix_utc: 100000, aurora_unix_utc: 0,
+            texture: PathBuf::new(), sha256: "a".repeat(64), width: 1440, height: 720,
+            clouds_texture: Some(PathBuf::from("unused-clouds")), clouds_sha256: None,
+            clouds_unix_utc: 100000, aerosol_unix_utc: 100000, sea_ice_unix_utc: 100000,
+        }
+    }
+
+    #[test]
+    fn robustness_weather_time_boundaries() {
+        let samples = [i64::MIN, -345600, -86400, -21600, -1, 0, 1,
+            21600, 86400, 345600, 100000, i64::MAX];
+        let mut state = robustness_state();
+        for now in samples {
+            for timestamp in samples {
+                let distance = (i128::from(now) - i128::from(timestamp)).abs();
+                state.clouds_unix_utc = timestamp;
+                state.aerosol_unix_utc = timestamp;
+                state.sea_ice_unix_utc = timestamp;
+                assert_eq!(state.live_clouds(now).is_some(), distance < i128::from(LIVE_CLOUDS_MAX_AGE_SECONDS),
+                    "clouds: now={now}, timestamp={timestamp}");
+                assert_eq!(state.live_aerosol(now), timestamp > 0 && distance < 86400,
+                    "aerosol: now={now}, timestamp={timestamp}");
+                assert_eq!(state.live_sea_ice(now), timestamp > 0 && distance < 345600,
+                    "sea ice: now={now}, timestamp={timestamp}");
+                if timestamp > 0 {
+                    state.valid_unix_utc = timestamp;
+                    let age = i128::from(now) - i128::from(timestamp);
+                    let expected = if age < -3600 { "future" }
+                        else if age > 18 * 3600 { "stale" } else { "current-model" };
+                    assert_eq!(state.age_label(now), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn robustness_aurora_rejects_overflowing_geometry() {
+        for (width, height) in [(usize::MAX - 3, 4), (1usize << (usize::BITS - 2), 16)] {
+            assert!(strongest_dark_aurora(&[], width, height, [1.0, 0.0, 0.0]).is_none());
+        }
+    }
+
+    #[test]
+    fn robustness_aurora_rejects_empty_geometry() {
+        for (width, height) in [(0, usize::MAX - 3), (usize::MAX - 3, 0), (0, 0)] {
+            assert!(strongest_dark_aurora(&[], width, height, [1.0, 0.0, 0.0]).is_none());
+        }
+    }
 
     #[test]
     fn aurora_vantage_faces_the_aurora_away_from_sunlit_air() {
