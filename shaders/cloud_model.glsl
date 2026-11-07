@@ -322,7 +322,14 @@ vec3 live_cloud(vec2 map_uv, vec3 n, float slant, vec4 props) {
     // cloudy area equal to the observed cover at every distance. A hard cut
     // of the filtered field aliased once cells went sub-pixel (1.5-3 km a
     // pixel: stepped, speckled cut-outs in the zoomed globe).
-    float lost = sqrt(max(0.0225 - field.y * field.y, 0.0));
+    // The sampler averages the field along the pixel's long axis too (its
+    // 8x anisotropy): what it averages there is lost to the cut as well.
+    // Counting only the short axis, an oblique pixel row over many tiny
+    // cells cut hard on or off, and the field of small cumulus shimmered
+    // into 1-2 px dashes that changed every frame (the user's ISS view).
+    float aniso = clamp(c.extent / max(c.footprint, 1.0e-4), 1.0, 8.0);
+    float kept = field.y * inversesqrt(aniso);
+    float lost = sqrt(max(0.0225 - kept * kept, 0.0));
     // At least a pixel or two wide (+-0.018 kept edges crisp without the
     // cut-out look of a one-pixel step); ice cloud frays out over a few
     // hundred metres.

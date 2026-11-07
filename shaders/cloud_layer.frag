@@ -401,7 +401,13 @@ void main() {
         vec3 shell_km = cloud_normal * r_cloud;
         vec3 px = dFdx(shell_km);
         vec3 py = dFdy(shell_km);
-        vec2 relief_d = 5.0 * vec2(dFdx(cloud_sample.z), dFdy(cloud_sample.z));
+        // Steep relief (5 km a unit) only where a pixel resolves the cells
+        // (zoomed in); from the ISS's ~0.5-2 km pixels, 1.5. The slope comes
+        // from 2x2-quad derivatives: on relief that varies at pixel scale the
+        // steep slope shaded tiny cumulus into quad-sized blocks that
+        // re-sampled every frame (shimmer in the user's ISS view, 07 Nov).
+        float relief_km = mix(5.0, 1.5, smoothstep(0.12, 0.5, shell_pixel_km));
+        vec2 relief_d = relief_km * vec2(dFdx(cloud_sample.z), dFdy(cloud_sample.z));
         float gxx = dot(px, px);
         float gxy = dot(px, py);
         float gyy = dot(py, py);
