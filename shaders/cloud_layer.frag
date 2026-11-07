@@ -174,8 +174,8 @@ float volume_light(vec3 p, vec3 light, float slab_km) {
     if (reach <= 0.0) return 1.0;
     float inside = 0.0;
     float previous = 0.0;
-    for (int i = 1; i <= 8; ++i) {
-        float d = reach * (float(i) / 8.0) * (float(i) / 8.0);
+    for (int i = 1; i <= 6; ++i) {
+        float d = reach * (float(i) / 6.0) * (float(i) / 6.0);
         inside += (d - previous) * volume_inside(p + light * ((0.5 * (d + previous)) / KM_PER_UNIT), 0.02);
         previous = d;
     }
@@ -220,7 +220,7 @@ vec4 volume_cloud(vec3 camera, vec3 ray, float earth_distance, vec3 key, float s
     // samples are read before each test. (40 fixed steps read one at a
     // time: 9.8 ms for the zoomed pre-pass at 3440x1440; this, 5.7 ms.)
     vec2 crossing = (bake_uv_of(camera + ray * t1) - bake_uv_of(camera + ray * t0)) * vec2(textureSize(cloud_bake, 0));
-    int steps = 4 * clamp(int(ceil((1.25 * length(crossing) + 6.0) / 4.0)), 2, 12);
+    int steps = 4 * clamp(int(ceil((1.25 * length(crossing) + 6.0) / 4.0)), 2, 8);
     float dt = (t1 - t0) / float(steps);
     float t_hit = -1.0;
     float t_prev = t0;

@@ -22,8 +22,8 @@ const float BAKE_HEIGHT_KM = 1.0;
 const float bake_radius = surface_radius * (1.0 + BAKE_HEIGHT_KM / R_GROUND);
 // Pixels finer than this are drawn as the volume, coarser than the far one
 // as the 2D layer; between, the two blend.
-const float VOLUME_NEAR_KM = 0.08;
-const float VOLUME_FAR_KM = 0.15;
+const float VOLUME_NEAR_KM = 0.10;
+const float VOLUME_FAR_KM = 0.13;
 
 // The pre-pass's pipeline with the volume (the bake was drawn this frame)
 // or without it: compiled in, the volume's code cost a far view's pre-pass

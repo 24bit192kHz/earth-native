@@ -90,7 +90,7 @@ const VT_BUDGET_ENV: &str = "EARTH_NATIVE_EARTHVT_BUDGET_MB";
 const VT_DEFAULT_BUDGET_MB: u32 = 40;
 /// Pixels coarser than this (km at the clouds) never take the cloud volume
 /// (shaders/cloud_volume.glsl VOLUME_FAR_KM): without one in view no bake.
-const CLOUD_VOLUME_FAR_KM: f32 = 0.15;
+const CLOUD_VOLUME_FAR_KM: f32 = 0.13;
 // 48 MB (345 tiles of 139 KB): a zoomed night view over a dense lamp field
 // on both monitors wanted 296 tiles, past the 172 of 24 MB.
 const STATIC_VT_DEFAULT_BUDGET_MB: u64 = 48;
@@ -7043,7 +7043,9 @@ impl OutputTarget {
                     let altitude_km = ((x * x + y * y + z * z).sqrt() / REFERENCE_SURFACE_RADIUS - 1.0) * crate::atmosphere::EARTH_RADIUS_KM;
                     let nadir_pixel_km = (altitude_km - 1.0).max(0.0) * 2.0 * shader_frame.projection_tangents[0]
                         / shader_frame.canvas_rect[2].max(1.0);
-                    let volume = nadir_pixel_km < CLOUD_VOLUME_FAR_KM && material_bits & 4 != 0 && material_bits & 32 == 0;
+                    // EARTH_NATIVE_NO_CLOUD_VOLUME keeps the flat layer at every zoom.
+                    let volume = nadir_pixel_km < CLOUD_VOLUME_FAR_KM && material_bits & 4 != 0 && material_bits & 32 == 0
+                        && std::env::var_os("EARTH_NATIVE_NO_CLOUD_VOLUME").is_none();
                     let set_bytes = |frame: &ShaderFrame| std::slice::from_raw_parts(
                         (frame as *const ShaderFrame).cast::<u8>(),
                         size_of::<ShaderFrame>(),
