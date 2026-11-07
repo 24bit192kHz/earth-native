@@ -3419,6 +3419,14 @@ impl Renderer {
 /// Display-relative strength of the Sun's lens glare (see `camera_settings`).
 const SUN_GLARE: f64 = 0.12;
 
+
+/// The daytime Sen look of the camera stage (post.frag): on unless
+/// EARTH_NATIVE_LOOK=physical (the raw-camera / EPIC colours of before).
+fn sen_look() -> bool {
+    static LOOK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LOOK.get_or_init(|| std::env::var("EARTH_NATIVE_LOOK").map_or(true, |look| look != "physical"))
+}
+
 fn camera_settings(uniforms: FrameUniforms, body_selector: f32, exposure: &ExposureController, earth: bool) -> CameraSettings {
     let preexposure = exposure.ev.exp2();
     let frame = ShaderFrame::from_uniforms(uniforms, LogicalRect::default(), body_selector);
@@ -3457,7 +3465,8 @@ fn camera_settings(uniforms: FrameUniforms, body_selector: f32, exposure: &Expos
             // y: strength of the photographic grade. The planet maps are
             // processed photographs already; grading them again turned Mars
             // neon orange and Neptune cyan.
-            tone: [exposure.contrast(), if earth { 1.0 + exposure.night_weight() } else { 0.0 }, (exposure.frame % 4096) as f32, noise],
+            // Plus 4: the Sen look (post.frag), unless EARTH_NATIVE_LOOK=physical.
+            tone: [exposure.contrast(), if earth { 1.0 + exposure.night_weight() + if sen_look() { 4.0 } else { 0.0 } } else { 0.0 }, (exposure.frame % 4096) as f32, noise],
             sun: to_camera(frame.celestial_sun_view),
             // Like the Moon, the Sun is shown as the adapted eye sees it:
             // the disc saturates (stars_textured.frag) and its glare carries

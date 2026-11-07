@@ -392,14 +392,16 @@ void main() {
                 * smoothstep(0.0, 0.25, (ahead - here) / 0.15 * 0.6 - step_km * tan_e);
         }
         // Cloud tops are lumpy: shade them as a height field whose relief
-        // follows the cloud's depth (~1.5 km from edge to core). Its slope
+        // follows the cloud's depth (5 km per unit of relief; at 1.5 the tops
+        // shaded flat: registered against Sen's live ISS camera, our cloud
+        // interiors carried 0.74x its fine texture, 0.90x at 5). Its slope
         // comes from screen-space derivatives (no fetches), solved into the
         // tangent plane of the shell.
         float r_cloud = R_GROUND + props.x;
         vec3 shell_km = cloud_normal * r_cloud;
         vec3 px = dFdx(shell_km);
         vec3 py = dFdy(shell_km);
-        vec2 relief_d = 1.5 * vec2(dFdx(cloud_sample.z), dFdy(cloud_sample.z));
+        vec2 relief_d = 5.0 * vec2(dFdx(cloud_sample.z), dFdy(cloud_sample.z));
         float gxx = dot(px, px);
         float gxy = dot(px, py);
         float gyy = dot(py, py);

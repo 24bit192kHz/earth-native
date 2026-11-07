@@ -34,6 +34,22 @@ layout(push_constant) uniform PostFrame {
 
 const float PI = 3.14159265;
 
+// The Sen look: the picture profile of Sen's live 4K camera on the ISS
+// (youtu.be/fO9e9jnhYK8), which the wallpaper is compared against 1:1. It
+// renders the open sea deep navy (its red reaches 0 over the sea, where a raw
+// camera and EPIC keep the haze's red), the limb and cloud shadows a
+// saturated blue and the clouds a cool white: a black point per channel,
+// saturation about luma and a white balance, in the display encoding. Fitted
+// to class colours (sea by height in the frame, clouds, limb) of registered
+// frames (sen-loop fit_look2.py, saturation held to 1.5 so land stays
+// plausible; red and green share black point and gain, so land keeps its
+// hue: fitted freely they turned deserts salmon). Daytime only: it fades out
+// over the first half of the night series, since its black point crushed
+// the dim lamps of a twilight frame. EARTH_NATIVE_LOOK=physical turns it off.
+const vec3 SEN_BLACK = vec3(0.109, 0.109, 0.120);
+const float SEN_SATURATION = 1.5;
+const vec3 SEN_GAIN = vec3(0.998, 0.998, 1.171);
+
 // Film-like response: a short toe, linear mid-tones and a long shoulder that
 // reaches white only asymptotically (clouds keep texture, lights bloom to
 // white instead of clipping to a flat colour).
@@ -171,11 +187,14 @@ void main() {
     // y: grade strength (1 for the Earth, 0 for planet maps) plus, above 1,
     // how far the exposure is into the night series (vulkan.rs
     // night_weight: EV 4 -> 12).
-    float grade = min(post.tone.y, 1.0);
+    // y of 4 and more: the Sen look is on (vulkan.rs), the rest as below.
+    float sen_look = step(3.5, post.tone.y);
+    float tone_y = post.tone.y - 4.0 * sen_look;
+    float grade = min(tone_y, 1.0);
     // Night frames keep the lamps' own colours: with the daylight channel
     // sharing, sodium light read blue/green 0.61 against 0.29-0.36 in
     // cosma.'s ISS night stills.
-    float night_grade = clamp(post.tone.y - 1.0, 0.0, 1.0);
+    float night_grade = clamp(tone_y - 1.0, 0.0, 1.0);
     float share = grade * (1.0 - night_grade);
     colour = vec3(colour.r + share * (0.05 * (colour.g - colour.r) + 0.05 * (colour.b - colour.r)), mix(colour.g, colour.b, 0.15 * share), mix(colour.b, colour.g, 0.2 * share));
 
@@ -210,6 +229,12 @@ void main() {
     // Sensor noise grows with gain (read + shot noise), then triangular
     // dither to the 8-bit swapchain in the sRGB-encoded domain.
     vec3 srgb = mix(12.92 * colour, 1.055 * pow(colour, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, colour));
+    if (sen_look > 0.0 && share > 0.0) {
+        vec3 lifted = (srgb - SEN_BLACK) / (1.0 - SEN_BLACK);
+        float lifted_luma = dot(lifted, vec3(0.2126, 0.7152, 0.0722));
+        srgb = mix(srgb, clamp(SEN_GAIN * (lifted_luma + SEN_SATURATION * (lifted - lifted_luma)), 0.0, 1.0),
+                   share * (1.0 - smoothstep(0.0, 0.5, night_grade)));
+    }
     vec3 seed = vec3(gl_FragCoord.xy, post.tone.z);
     float n1 = hash13(seed);
     float n2 = hash13(seed + 17.13);
