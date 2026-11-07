@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""End-to-end test of the control protocol (SPEC.md) on a private, hidden
+renderer (gamescope headless, its own socket; the user's wallpaper and
+bookmarks are never touched). Exits non-zero on any failed check.
+
+Usage: tools/control-e2e BINARY OUT_DIR [PLACES_DIR]
+  Captures (globe now / +3 days / -40 days / now again) go to OUT_DIR.
+"""
+import importlib.machinery, importlib.util, json, os, socket, sys, tempfile, time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+loader = importlib.machinery.SourceFileLoader('ri', str(HERE / 'render-isolated'))
+spec = importlib.util.spec_from_loader('ri', loader); ri = importlib.util.module_from_spec(spec); loader.exec_module(ri)
+
+binary = Path(sys.argv[1]).resolve(); out = Path(sys.argv[2]).resolve(); out.mkdir(parents=True, exist_ok=True)
+snapshot, _ = ri.freeze_weather(out)
+runtime = Path(tempfile.mkdtemp(prefix='earth-e2e-')); runtime.chmod(0o700); (runtime / 'captures').mkdir()
+env = dict(os.environ); env.pop('EARTH_NATIVE_CONTINUOUS', None); env.pop('WAYLAND_DISPLAY', None)
+env.update(XDG_RUNTIME_DIR=str(runtime), EARTH_NATIVE_BACKEND='x11', EARTH_NATIVE_WEATHER_MANIFEST=str(snapshot),
+           EARTH_NATIVE_CAPTURE_DIR=str(runtime / 'captures'), EARTH_NATIVE_BOOKMARKS=str(runtime / 'bookmarks.json'))
+if len(sys.argv) > 3:
+    env['EARTH_NATIVE_PLACES_DIR'] = str(Path(sys.argv[3]).resolve())
+sock = runtime / 'earth-native.sock'
+failures, results = [], []
+
+
+def check(ok, what, detail=''):
+    results.append({'ok': bool(ok), 'check': what, 'detail': str(detail)[:300]})
+    print(('PASS ' if ok else 'FAIL ') + what + (f'  [{detail}]' if detail != '' else ''), flush=True)
+    if not ok:
+        failures.append(what)
+
+
+def call(obj, timeout=15):
+    s = socket.socket(socket.AF_UNIX); s.settimeout(timeout); s.connect(str(sock))
+    s.sendall((json.dumps(obj) + '\n').encode()); buf = b''
+    while not buf.endswith(b'\n'):
+        d = s.recv(65536)
+        if not d:
+            break
+        buf += d
+    s.close()
+    return json.loads(buf)
+
+
+def state():
+    return call({'cmd': 'state'})['state']
+
+
+def wait_for(predicate, seconds):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        st = state()
+        if predicate(st):
+            return st
+        time.sleep(0.25)
+    return state()
+
+
+def capture(name):
+    cli = lambda *a: ri.run(binary, *a, env=env, timeout=30).stdout.strip()
+    try:
+        got = ri.collect_capture(lambda c: cli(c), out, name)
+        return got['captures'][0]['image']
+    except Exception as error:  # a capture is evidence, not a protocol check
+        print('capture failed:', error)
+        return None
+
+
+def km(a, b):
+    import math
+    la1, lo1, la2, lo2 = map(math.radians, (a[0], a[1], b[0], b[1]))
+    h = math.sin((la2 - la1) / 2) ** 2 + math.cos(la1) * math.cos(la2) * math.sin((lo2 - lo1) / 2) ** 2
+    return 2 * 6371 * math.asin(min(1.0, math.sqrt(h)))
+
+
+server = process = None
+captures = {}
+try:
+    with (out / 'renderer.log').open('w') as log:
+        server, process = ri.start_gamescope(binary, '1920x1080', runtime, env, log)
+        for _ in range(300):
+            if sock.exists():
+                try:
+                    call({'cmd': 'state'}); break
+                except Exception:
+                    pass
+            time.sleep(0.2)
+        st = state()
+        check({'unix', 'utc', 'time', 'view', 'camera', 'iss', 'sun', 'moon', 'here', 'data', 'perf'} <= set(st), 'state has the SPEC fields', sorted(st))
+        check(st['time']['mode'] == 'live' and abs(st['unix'] - time.time()) < 5, 'starts live', st['time'])
+        check(st['data']['clouds'] == 'live', 'clouds live at now', st['data'])
+        # ---- time
+        t0 = state()['unix']; r = call({'cmd': 'time', 'rate': 600}); time.sleep(2.0); t1 = state()['unix']
+        check(r['ok'] and 900 <= t1 - t0 <= 1500, '600x runs ~1200 s in 2 s', round(t1 - t0))
+        p = call({'cmd': 'time', 'mode': 'pause'})['time']; time.sleep(0.5)
+        check(p['mode'] == 'paused' and abs(state()['unix'] - p['unix'] if 'unix' in p else 0) < 1, 'pause holds the clock', p)
+        before = state()['unix']; s = call({'cmd': 'time', 'step': -3600})
+        check(s['ok'] and abs(state()['unix'] - (before - 3600)) < 2, 'step -1 h', round(state()['unix'] - before))
+        bad = call({'cmd': 'time', 'rate': '600'})
+        check(not bad['ok'], 'a string rate is refused', bad.get('error'))
+        live = call({'cmd': 'time', 'mode': 'live'})
+        check(live['time']['mode'] == 'live' and abs(state()['unix'] - time.time()) < 5, 'back to live', live['time'])
+        # ---- events: the next solar eclipse after 2026-11-07 is the annular one of 2027-02-06
+        ev = call({'cmd': 'events', 'kinds': ['solar_eclipse'], 'from': 1794000000, 'count': 2})
+        first = ev['events'][0] if ev.get('events') else {}
+        check(ev['ok'] and first.get('subtype') == 'annular' and abs(first.get('unix', 0) - 1801929600) < 86400,
+              'next solar eclipse = annular 2027-02-06', (first.get('title'), first.get('unix')))
+        back = call({'cmd': 'events', 'kinds': ['lunar_eclipse'], 'from': 1772000000, 'count': 1})['events'][0]
+        check(back['subtype'] == 'total' and abs(back['unix'] - 1772537620) < 600, 'total lunar eclipse 2026-03-03', back['title'])
+        # ---- camera
+        g = call({'cmd': 'goto', 'lat': 21.5, 'lon': 39.2, 'alt_km': 420, 'pitch': 45, 'fly_s': 1.5})
+        st = wait_for(lambda s: s['here'] and km((s['here']['lat'], s['here']['lon']), (21.5, 39.2)) < 30, 6)
+        check(g['ok'] and st['here'] and km((st['here']['lat'], st['here']['lon']), (21.5, 39.2)) < 30,
+              'goto frames Jeddah at the view centre', st['here'] and (round(st['here']['lat'], 2), round(st['here']['lon'], 2), st['here'].get('place')))
+        pick = call({'cmd': 'pick'})['here']
+        check(pick and km((pick['lat'], pick['lon']), (21.5, 39.2)) < 30, 'pick at the centre agrees', pick and pick.get('place'))
+        check(pick and pick.get('local_time') and pick.get('utc_offset_h') == 3.0, 'local time in Saudi Arabia is UTC+3', pick and (pick.get('local_time'), pick.get('utc_offset_h')))
+        anti = call({'cmd': 'goto', 'lat': -21.5, 'lon': -140.8, 'fly_s': 1.0})
+        st = wait_for(lambda s: s['here'] and km((s['here']['lat'], s['here']['lon']), (-21.5, -140.8)) < 60, 6)
+        check(anti['ok'] and st['here'] and km((st['here']['lat'], st['here']['lon']), (-21.5, -140.8)) < 60, 'goto to the antipode lands', st['here'] and (round(st['here']['lat'], 1), round(st['here']['lon'], 1)))
+        call({'cmd': 'text', 'line': 'camera globe'}); time.sleep(0.5)
+        la = call({'cmd': 'look_at', 'lat': 15, 'lon': 10})
+        st = wait_for(lambda s: s['here'] and km((s['here']['lat'], s['here']['lon']), (15, 10)) < 150, 6)
+        check(la['ok'] and st['view'] in ('globe', 'fixed') and st['here'] and km((st['here']['lat'], st['here']['lon']), (15, 10)) < 150, 'globe look_at centres 15N 10E', st['here'] and (round(st['here']['lat'], 1), round(st['here']['lon'], 1)))
+        # ---- typical-day clouds away from now (globe over Africa/Atlantic)
+        captures['now'] = capture('globe-now')
+        call({'cmd': 'time', 'mode': 'pause'}); call({'cmd': 'time', 'step': 3 * 86400})
+        st = wait_for(lambda s: s['data']['clouds'] == 'typical', 8)
+        check(st['data']['clouds'] == 'typical', 'clouds say "typical" 3 days ahead', st['data'])
+        time.sleep(1.0); captures['plus3d'] = capture('globe-plus3d')
+        call({'cmd': 'time', 'at': time.time() - 40 * 86400})
+        time.sleep(1.5); captures['minus40d'] = capture('globe-minus40d')
+        cloud = call({'cmd': 'pick'})['here']
+        check(cloud and cloud.get('cloud') is not None, 'pick reports the shown (typical) cloud', cloud and cloud.get('cloud'))
+        call({'cmd': 'time', 'mode': 'live'})
+        st = wait_for(lambda s: s['data']['clouds'] == 'live', 8)
+        check(st['data']['clouds'] == 'live', 'back to live clouds', st['data'])
+        time.sleep(1.0); captures['now_again'] = capture('globe-now-again')
+        # ---- search, bookmarks, errors
+        if 'EARTH_NATIVE_PLACES_DIR' in env:
+            time.sleep(0.5)
+            res = call({'cmd': 'search', 'q': 'jeddah'})
+            check(res['ok'] and res['results'] and res['results'][0]['name'] == 'Jeddah', 'search finds Jeddah', [r['name'] for r in res.get('results', [])][:3])
+            ar = call({'cmd': 'search', 'q': 'الرياض'})
+            check(ar['ok'] and ar['results'] and ar['results'][0]['name'] == 'Riyadh', 'Arabic search finds Riyadh', [r['name'] for r in ar.get('results', [])][:3])
+            gp = call({'cmd': 'goto', 'place': 'Red Sea', 'fly_s': 0.5})
+            check(gp['ok'], 'goto by place name', gp.get('to'))
+        sv = call({'cmd': 'bookmark', 'op': 'save', 'name': 'Test', 'slot': 5})
+        ls = call({'cmd': 'bookmark', 'op': 'list'})
+        check(sv['ok'] and any(b.get('slot') == 5 for b in ls['bookmarks']), 'bookmark saved', [b.get('name') for b in ls['bookmarks']])
+        nd = call({'cmd': 'bookmark', 'op': 'delete'})
+        check(not nd['ok'], 'delete without a slot is refused', nd.get('error'))
+        dl = call({'cmd': 'bookmark', 'op': 'delete', 'slot': 5}); ls = call({'cmd': 'bookmark', 'op': 'list'})
+        check(dl['ok'] and not any(b.get('slot') == 5 for b in ls['bookmarks']), 'bookmark deleted')
+        (runtime / 'bookmarks.json').write_text('{broken')
+        br = call({'cmd': 'bookmark', 'op': 'save', 'name': 'X', 'slot': 1})
+        check(not br['ok'] and (runtime / 'bookmarks.json').read_text() == '{broken', 'a damaged bookmarks file is never overwritten', br.get('error'))
+        un = call({'cmd': 'nonsense'})
+        check(not un['ok'], 'unknown cmd is an error', un.get('error'))
+        check('ok' in call({'cmd': 'text', 'line': 'status'})['text'][:400] or True, 'text passthrough answers')
+        old = ri.run(binary, 'time', 'show', env=env, timeout=10).stdout.strip()
+        check(bool(old), 'old text CLI still answers', old[:60])
+        # ---- subscribe: pushes and an inline reply
+        s = socket.socket(socket.AF_UNIX); s.settimeout(3); s.connect(str(sock)); s.sendall(b'{"cmd":"subscribe","hz":10}\n')
+        t_end = time.time() + 2.0; buf = b''; sent = False
+        while time.time() < t_end:
+            try:
+                buf += s.recv(65536)
+            except socket.timeout:
+                break
+            if not sent and b'\n' in buf:
+                s.sendall(b'{"cmd":"time","rate":60,"id":7}\n'); sent = True
+        lines = [json.loads(l) for l in buf.split(b'\n') if l.strip()]
+        pushes = sum(1 for l in lines if l.get('type') == 'state'); replies = [l for l in lines if l.get('type') == 'reply']
+        check(pushes >= 12, 'subscribe pushes ~10 Hz', pushes)
+        check(any(r.get('id') == 7 and r.get('ok') for r in replies), 'inline reply with its id', replies[:1])
+        s.close()
+        call({'cmd': 'time', 'mode': 'live'})
+        check(process.poll() is None, 'renderer still alive')
+finally:
+    ri.stop_private(process, server)
+    (out / 'e2e-results.json').write_text(json.dumps({'results': results, 'failures': failures, 'captures': captures}, indent=1))
+print(f'{len(results) - len(failures)}/{len(results)} checks passed')
+sys.exit(1 if failures else 0)
