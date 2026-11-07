@@ -676,12 +676,20 @@ impl ExposureController {
     /// own key needs less.
     const NIGHT_SERIES_EV: f32 = 16.0;
 
+    /// With the Sen look the day lift is off: Sen's live ISS camera holds
+    /// its daylight exposure as the Sun sinks (07 Nov 09:33 UTC, Sun 13
+    /// degrees up: its frame matched ours at the high-Sun exposure, where
+    /// the 0.9-stop lift left ours 1.5x brighter than Sen's).
+    fn day_compensation() -> f32 {
+        if sen_exposure() { 0.0 } else { Self::DAY_COMPENSATION }
+    }
+
     fn target_for(log2_luminance: f32, sunlit: f32, city: f32) -> f32 {
         let delta = log2_luminance - Self::DAY_LUMINANCE_LOG2;
         let ev = if delta < 0.0 {
             let beyond = -Self::ADAPTATION * delta - Self::DAY_LATITUDE_STOPS;
             let beyond = beyond * (1.0 - (1.0 - Self::DUSK_COMPENSATION) * sunlit);
-            beyond.max((-Self::DAY_COMPENSATION * delta).min(Self::DAY_MAX_LIFT_STOPS))
+            beyond.max((-Self::day_compensation() * delta).min(Self::DAY_MAX_LIFT_STOPS))
         } else {
             -delta
         };
@@ -3420,11 +3428,27 @@ impl Renderer {
 const SUN_GLARE: f64 = 0.12;
 
 
-/// The daytime Sen look of the camera stage (post.frag): on unless
-/// EARTH_NATIVE_LOOK=physical (the raw-camera / EPIC colours of before).
+/// EARTH_NATIVE_LOOK: unset or `sen`, Sen's live ISS camera (its daytime
+/// colour grade in post.frag and its exposure, see `day_compensation`);
+/// `physical`, the raw-camera / EPIC colours and exposure of before;
+/// `sen-ungraded`, Sen's exposure without the grade (to fit the grade).
+fn look_mode() -> &'static str {
+    static LOOK: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    LOOK.get_or_init(|| match std::env::var("EARTH_NATIVE_LOOK").as_deref() {
+        Ok("physical") => "physical".to_owned(),
+        Ok("sen-ungraded") => "sen-ungraded".to_owned(),
+        _ => "sen".to_owned(),
+    })
+}
+
+/// The daytime Sen grade of the camera stage (post.frag).
 fn sen_look() -> bool {
-    static LOOK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *LOOK.get_or_init(|| std::env::var("EARTH_NATIVE_LOOK").map_or(true, |look| look != "physical"))
+    look_mode() == "sen"
+}
+
+/// Sen's exposure behaviour (no day lift).
+fn sen_exposure() -> bool {
+    look_mode() != "physical"
 }
 
 fn camera_settings(uniforms: FrameUniforms, body_selector: f32, exposure: &ExposureController, earth: bool) -> CameraSettings {

@@ -41,14 +41,15 @@ const float PI = 3.14159265;
 // saturated blue and the clouds a cool white: a black point per channel,
 // saturation about luma and a white balance, in the display encoding. Fitted
 // to class colours (sea by height in the frame, clouds, limb) of registered
-// frames (sen-loop fit_look2.py, saturation held to 1.5 so land stays
+// frames (sen-loop fit_look3.py on 08:59 and 09:33 UTC 07 Nov, high and low
+// Sun, with Sen's exposure: no day lift; saturation held to 1.5 so land stays
 // plausible; red and green share black point and gain, so land keeps its
 // hue: fitted freely they turned deserts salmon). Daytime only: it fades out
 // over the first half of the night series, since its black point crushed
 // the dim lamps of a twilight frame. EARTH_NATIVE_LOOK=physical turns it off.
-const vec3 SEN_BLACK = vec3(0.109, 0.109, 0.120);
+const vec3 SEN_BLACK = vec3(0.080, 0.080, 0.113);
 const float SEN_SATURATION = 1.5;
-const vec3 SEN_GAIN = vec3(0.998, 0.998, 1.171);
+const vec3 SEN_GAIN = vec3(0.976, 0.976, 1.162);
 
 // Film-like response: a short toe, linear mid-tones and a long shoulder that
 // reaches white only asymptotically (clouds keep texture, lights bloom to
