@@ -1202,11 +1202,42 @@ PROPS_SIZE = (2048, 1024)
 # floor (GOES also reports thin cloud where the infrared is warmer than
 # clear sky). Held out (18-21Z): correlation 0.57 with the GOES veil, RMS
 # error 0.57 against 0.83 for no veil, the only choice outside GOES before.
+# Thin cloud the mosaic calls clear. Over the storm-track oceans, where
+# MODIS sees cloud on 90-99 % of days, Sen's live ISS camera (2026-11-07,
+# 40-51 S) shows no clear sea anywhere: every gap is grey-blue under thin
+# cloud, where the opaque cover left navy holes. There a veil of this
+# optical depth fills what the cover leaves clear, faded in over these
+# monthly cloud fractions (clear trade seas, ~0.3-0.8, keep their sea).
+THIN_FLOOR_TAU = 3.0
+THIN_FLOOR_CLIMATOLOGY = (0.82, 0.95)
+
+
+def climatology_cloud_fraction(now, size):
+    """MODIS monthly cloud fraction at `now` (the two nearest months,
+    centred mid-month, blended) on a `size` (width, height) grid, from
+    <data>/climate (cloud_climatology.py); None without it."""
+    folder = DATA / "climate"
+    try:
+        meta = json.loads((folder / "clouds-monthly.json").read_text())
+        months = np.fromfile(folder / "clouds-monthly.u8", np.uint8)
+    except (OSError, ValueError):
+        return None
+    width, height = int(meta.get("width", 720)), int(meta.get("height", 360))
+    if months.size != 12 * width * height:
+        return None
+    months = months.reshape(12, height, width).astype(np.float32) / 255.0
+    phase = ((now.timestamp() - 946_684_800.0) / 31_556_952.0) % 1.0 * 12.0 - 0.5
+    first = int(np.floor(phase)) % 12
+    weight = float(phase - np.floor(phase))
+    blend = months[first] * (1.0 - weight) + months[(first + 1) % 12] * weight
+    return np.asarray(Image.fromarray(blend).resize(size, Image.Resampling.BILINEAR))
+
+
 CIRRUS_COLD_K = (-3.0, -1.0, 1.0, 3.0, 5.0, 7.0, 9.0, 11.0, 13.0, 15.0, 17.0)
 CIRRUS_TAU = (0.0, 0.13, 0.51, 0.69, 0.73, 0.77, 0.83, 0.91, 0.98, 1.03, 1.05)
 
 
-def cloud_properties(cover, vis_excess, vis_cloud, vis_surface, ir, ir_cold, day, fill, edge, sea=None):
+def cloud_properties(cover, vis_excess, vis_cloud, vis_surface, ir, ir_cold, day, fill, edge, sea=None, climatology=None):
     """What the cloud in each pixel is, for the renderer (`clouds-props`,
     2048x1024 BGRA): R top height (km / 16), G optical thickness (0 a thin
     veil, 1 an opaque deck), B ice share (high and thin: cirrus), A 1.
@@ -1222,7 +1253,10 @@ def cloud_properties(cover, vis_excess, vis_cloud, vis_surface, ir, ir_cold, day
     255 * (1 - tau / 4) (cloud_veil.to_alpha): from the infrared by day
     (CIRRUS_COLD_K) over open water (`sea`, boolean; None: nowhere), so the
     seas around Asia, Africa and Europe get the veils GOES measures off the
-    Americas; the GOES veil replaces it where GOES saw."""
+    Americas; the GOES veil replaces it where GOES saw. Over open water
+    where the month's `climatology` (cloud fraction on the properties'
+    grid) is high, at least a thin veil (THIN_FLOOR_TAU): the storm tracks'
+    clear-looking sea is under thin cloud."""
     cold = np.nan_to_num(_bt(ir_cold) - _bt(ir), nan=0.0)
     share = np.clip(cover, 0.3, 1.0)
     top = np.clip(cold / 6.5 / share, 0.5, 15.0)
@@ -1254,6 +1288,9 @@ def cloud_properties(cover, vis_excess, vis_cloud, vis_surface, ir, ir_cold, day
             * (1.0 - shrink(model))                             # not over the model's fill
             * smoothstep(65.0, 55.0, np.abs(lat))[:, None]      # polar inversions fool it
             * (smoothstep(0.5, 1.0, shrink(sea)) if sea is not None else 0.0))
+    if climatology is not None and sea is not None:
+        floor = THIN_FLOOR_TAU * smoothstep(*THIN_FLOOR_CLIMATOLOGY, climatology) * smoothstep(0.5, 1.0, shrink(sea))
+        veil = np.maximum(veil, floor)
     props = np.stack([shrink(top, weight) / 16.0, shrink(thickness, weight), shrink(ice, weight),
                       1.0 - np.clip(veil / 4.0, 0.0, 1.0)], axis=-1)
     return np.round(np.clip(props, 0, 1) * 255).astype(np.uint8)
@@ -1383,7 +1420,8 @@ def cloud_cover(now, vis, ir, vis_time, observed, gfs_cloud, gfs_low, aerosol=No
         aod, angstrom = aerosol
         extra = [upsample((angstrom + 0.5) / 3.0), upsample(np.sqrt(aod / 4.0))]
     rgba = np.stack([cover, height if sea_ice is None else sea_ice, *extra], axis=-1)
-    props = cloud_properties(cover, vis_excess, vis_cloud, vis_surface, ir, ir_cold, day, fill, edge, ocean)
+    props = cloud_properties(cover, vis_excess, vis_cloud, vis_surface, ir, ir_cold, day, fill, edge, ocean,
+                             climatology_cloud_fraction(now, PROPS_SIZE))
     return np.round(np.clip(rgba, 0, 1) * 255).astype(np.uint8), int(observed.timestamp()), \
         deep_convection(ir, ir_cold, lat), props
 

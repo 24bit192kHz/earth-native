@@ -232,6 +232,40 @@ class DataPipelineTests(unittest.TestCase):
         self.assertLess(veil(0.05, 10.0, fill=1.0), 0.02)  # nor over the model's fill
         self.assertLess(veil(0.05, 10.0, sea=False), 0.02)  # nor over land
 
+    def test_storm_track_sea_gets_a_thin_veil_floor_from_the_climatology(self):
+        shape = (4, 8)
+        ones = np.ones(shape, np.float32)
+        def veil(climatology, sea=True):
+            vis_cloud = pipeline.cloud_fraction(np.full(shape, 0.02))
+            with patch.object(pipeline, "PROPS_SIZE", (4, 2)):
+                # 10.7 um 3 K warmer than the clear reference: no infrared veil of its own
+                out = pipeline.cloud_properties(np.full(shape, 0.05), np.full(shape, 0.02), vis_cloud,
+                                                np.full(shape, 0.035), np.full(shape, 59.0), np.full(shape, 65.0),
+                                                ones, 0 * ones, ones, np.full(shape, sea),
+                                                None if climatology is None else np.full((2, 4), climatology, np.float32))
+            return 4.0 * (1.0 - out[1, 0, 3] / 255.0)
+        self.assertAlmostEqual(veil(0.98), pipeline.THIN_FLOOR_TAU, delta=0.05)   # Southern Ocean
+        self.assertLess(veil(0.7), 0.02)                  # a clear trade sea keeps its sea
+        self.assertLess(veil(0.98, sea=False), 0.02)      # land untouched
+        self.assertLess(veil(None), 0.02)                 # no climatology installed: as before
+
+    def test_climatology_cloud_fraction_blends_the_nearest_months(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "climate"; folder.mkdir()
+            months = np.zeros((12, 2, 4), np.uint8)
+            months[10], months[11] = 100, 200            # November, December
+            (folder / "clouds-monthly.u8").write_bytes(months.tobytes())
+            (folder / "clouds-monthly.json").write_text(json.dumps({"width": 4, "height": 2}))
+            from datetime import datetime, timezone
+            with patch.object(pipeline, "DATA", Path(tmp)):
+                mid_nov = pipeline.climatology_cloud_fraction(datetime(2026, 11, 16, tzinfo=timezone.utc), (4, 2))
+                start_dec = pipeline.climatology_cloud_fraction(datetime(2026, 12, 1, tzinfo=timezone.utc), (4, 2))
+            self.assertAlmostEqual(float(mid_nov.mean()), 100 / 255, delta=0.02)
+            self.assertGreater(float(start_dec.mean()), 130 / 255)
+            self.assertLess(float(start_dec.mean()), 170 / 255)
+            with patch.object(pipeline, "DATA", Path(tmp) / "none"):
+                self.assertIsNone(pipeline.climatology_cloud_fraction(datetime(2026, 11, 16, tzinfo=timezone.utc), (4, 2)))
+
     def test_old_cloud_noise_is_upgraded_once_with_the_same_red_channel(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(pipeline, "DATA", Path(directory)):
             textures = Path(directory) / "textures"
