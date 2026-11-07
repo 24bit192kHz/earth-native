@@ -66,7 +66,7 @@ PanelWindow {
         st: win.client.snapshot
     }
 
-    Palette {
+    SearchPalette {
         id: palette
         anchors.centerIn: parent
         client: win.client

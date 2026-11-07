@@ -9,12 +9,14 @@ import Quickshell.Io
 ShellRoot {
     id: root
 
+    // Ids differ from OverlayPanel's property names: "client: client" in
+    // its component would bind the property to itself (undefined).
     EarthClient {
-        id: client
+        id: earthClient
     }
 
     QtObject {
-        id: ui
+        id: uiState
 
         property bool peeking: false
         property bool paletteOpen: false
@@ -23,14 +25,14 @@ ShellRoot {
 
     // Monitor used when control is off (peek, palette, help). EARTH_CONTROL_MONITOR overrides it.
     readonly property string defaultMonitor: Quickshell.env("EARTH_CONTROL_MONITOR") || "DP-2"
-    readonly property string wantMonitor: client.controlOn ? client.snapshot.control : root.defaultMonitor
-    readonly property bool panelWanted: client.controlOn || ui.peeking || ui.paletteOpen || ui.helpOpen
+    readonly property string wantMonitor: earthClient.controlOn ? earthClient.snapshot.control : root.defaultMonitor
+    readonly property bool panelWanted: earthClient.controlOn || uiState.peeking || uiState.paletteOpen || uiState.helpOpen
 
     Timer {
         id: peekTimer
         interval: 6000
         repeat: false
-        onTriggered: ui.peeking = false
+        onTriggered: uiState.peeking = false
     }
 
     // One loader per output; only the one named by wantMonitor gets a panel.
@@ -44,8 +46,8 @@ ShellRoot {
             active: root.panelWanted && modelData.name === root.wantMonitor
 
             component: OverlayPanel {
-                client: client
-                ui: ui
+                client: earthClient
+                ui: uiState
                 targetScreen: modelData
             }
         }
@@ -55,21 +57,21 @@ ShellRoot {
         target: "earth"
 
         function peek() {
-            ui.peeking = true;
+            uiState.peeking = true;
             peekTimer.restart();
         }
 
         function toggle() {
-            client.send("control", {"on": !client.controlOn, "monitor": root.wantMonitor}, null);
+            earthClient.send("control", {"on": !earthClient.controlOn, "monitor": root.wantMonitor}, null);
         }
 
         function palette() {
-            ui.paletteOpen = true;
+            uiState.paletteOpen = true;
         }
 
         // Addition beyond SPEC section 5: opens the key help without a keyboard.
         function help() {
-            ui.helpOpen = true;
+            uiState.helpOpen = true;
         }
     }
 }
