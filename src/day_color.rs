@@ -354,7 +354,7 @@ fn repair_canonical_page_edges(bytes: &mut [u8], width: usize, height: usize) {
                 for channel in 0..CHANNEL_COUNT {
                     let current_reference = original[(current_reference_row * width + x) * CHANNEL_COUNT + channel] as u32;
                     let next_reference = original[(next_reference_row * width + x) * CHANNEL_COUNT + channel] as u32;
-                    let midpoint = (current_reference + next_reference + 1) / 2;
+                    let midpoint = (current_reference + next_reference).div_ceil(2);
                     let current_value = (midpoint * (divisor - amount) + current_reference * amount + divisor / 2) / divisor;
                     let next_value = (midpoint * (divisor - amount) + next_reference * amount + divisor / 2) / divisor;
                     bytes[(current_row * width + x) * CHANNEL_COUNT + channel] = current_value as u8;

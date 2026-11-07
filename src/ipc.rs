@@ -2,14 +2,19 @@ use std::{
     env,
     ffi::OsString,
     fs,
-    io::{self, BufRead, BufReader, Write},
-    os::unix::net::{UnixListener, UnixStream},
-    path::PathBuf,
+    io::{self, BufRead, BufReader, Read, Write},
+    os::unix::{
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        io::AsRawFd,
+        net::{UnixListener, UnixStream},
+    },
+    path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
 };
 
 pub const SOCKET_NAME: &str = "earth-native.sock";
+const LOCK_NAME: &str = "earth-native.lock";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
@@ -134,38 +139,125 @@ impl Request {
     }
 }
 
-pub fn socket_path() -> PathBuf {
-    let runtime = env::var_os("XDG_RUNTIME_DIR")
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| OsString::from("/tmp"));
-    PathBuf::from(runtime).join(SOCKET_NAME)
+/// `$XDG_RUNTIME_DIR`, else a per-user `/tmp/earth-native-$UID` (a shared
+/// `/tmp` name could be squatted by another user). Not created here.
+pub fn runtime_dir_path() -> PathBuf {
+    runtime_dir_for(env::var_os("XDG_RUNTIME_DIR"), unsafe { libc::getuid() }).0
 }
 
-pub fn bind_listener() -> io::Result<UnixListener> {
-    let path = socket_path();
-    match UnixListener::bind(&path) {
-        Ok(listener) => {
-            listener.set_nonblocking(true)?;
-            Ok(listener)
+/// The runtime dir and whether it is the /tmp fallback that must be checked.
+fn runtime_dir_for(xdg_runtime_dir: Option<OsString>, uid: u32) -> (PathBuf, bool) {
+    match xdg_runtime_dir.filter(|value| !value.is_empty()) {
+        Some(dir) => (PathBuf::from(dir), false),
+        None => (PathBuf::from(format!("/tmp/earth-native-{uid}")), true),
+    }
+}
+
+/// The runtime dir, creating the /tmp fallback with mode 0700 and refusing
+/// one that is not a real directory owned by this user and closed to others.
+pub fn runtime_dir() -> io::Result<PathBuf> {
+    let uid = unsafe { libc::getuid() };
+    let (path, fallback) = runtime_dir_for(env::var_os("XDG_RUNTIME_DIR"), uid);
+    if fallback {
+        ensure_private_dir(&path, uid)?;
+    }
+    Ok(path)
+}
+
+fn ensure_private_dir(path: &Path, uid: u32) -> io::Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is not a private directory owned by uid {uid}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+pub fn socket_path() -> io::Result<PathBuf> {
+    Ok(runtime_dir()?.join(SOCKET_NAME))
+}
+
+/// The daemon's single-instance lock, held until the process exits. It is
+/// taken before the slow renderer start, so a second `serve` fails at once
+/// and `start` can tell a daemon that is still loading from none at all.
+pub struct InstanceLock {
+    _file: fs::File,
+}
+
+pub fn lock_instance() -> io::Result<InstanceLock> {
+    lock_at(&runtime_dir()?.join(LOCK_NAME))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::AddrInUse, "earth-native is already running"))
+}
+
+/// Whether some daemon holds the lock: running, starting up or shutting down.
+pub fn instance_running() -> bool {
+    runtime_dir().and_then(|dir| lock_at(&dir.join(LOCK_NAME))).is_ok_and(|lock| lock.is_none())
+}
+
+/// `None` while another open file holds the lock.
+fn lock_at(path: &Path) -> io::Result<Option<InstanceLock>> {
+    let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(path)?;
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Some(InstanceLock { _file: file }));
         }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EWOULDBLOCK) => return Ok(None),
+            Some(libc::EINTR) => continue,
+            _ => return Err(error),
+        }
+    }
+}
+
+/// The socket file this daemon bound, removed at shutdown only while the
+/// path still names it (a newer daemon may have replaced it).
+pub struct BoundSocket {
+    path: PathBuf,
+    identity: (u64, u64),
+}
+
+impl BoundSocket {
+    pub fn remove(&self) {
+        let ours = fs::symlink_metadata(&self.path).is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == self.identity);
+        if ours {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+pub fn bind_listener() -> io::Result<(UnixListener, BoundSocket)> {
+    bind_listener_at(socket_path()?)
+}
+
+fn bind_listener_at(path: PathBuf) -> io::Result<(UnixListener, BoundSocket)> {
+    let listener = match UnixListener::bind(&path) {
+        Ok(listener) => listener,
         Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
-            if request_raw("status").is_ok() {
+            // The instance lock is ours, but a daemon too old to take it
+            // could still be serving here.
+            if request_at(&path, "status").is_ok() {
                 return Err(io::Error::new(
                     io::ErrorKind::AddrInUse,
                     "earth-native is already running",
                 ));
             }
             fs::remove_file(&path)?;
-            let listener = UnixListener::bind(path)?;
-            listener.set_nonblocking(true)?;
-            Ok(listener)
+            UnixListener::bind(&path)?
         }
-        Err(error) => Err(error),
-    }
-}
-
-pub fn remove_socket() {
-    let _ = fs::remove_file(socket_path());
+        Err(error) => return Err(error),
+    };
+    listener.set_nonblocking(true)?;
+    let metadata = fs::symlink_metadata(&path)?;
+    let identity = (metadata.dev(), metadata.ino());
+    Ok((listener, BoundSocket { path, identity }))
 }
 
 pub fn request(request: Request) -> io::Result<String> {
@@ -206,7 +298,11 @@ pub fn capture_frame() -> Result<serde_json::Value, Box<dyn std::error::Error>> 
 }
 
 fn request_raw(message: &str) -> io::Result<String> {
-    let mut stream = UnixStream::connect(socket_path())?;
+    request_at(&socket_path()?, message)
+}
+
+fn request_at(path: &Path, message: &str) -> io::Result<String> {
+    let mut stream = UnixStream::connect(path)?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.write_all(message.as_bytes())?;
     stream.shutdown(std::net::Shutdown::Write)?;
@@ -217,16 +313,52 @@ fn request_raw(message: &str) -> io::Result<String> {
     Ok(response.trim_end().to_owned())
 }
 
+/// Requests are one short line (<64 B); anything longer is not a client.
+const MAX_REQUEST_BYTES: usize = 4096;
+/// Requests are served on the event loop, so a client that trickles bytes
+/// must not hold it for longer than this in total.
+const REQUEST_DEADLINE: Duration = Duration::from_millis(250);
+
 pub fn read_request(stream: &UnixStream) -> io::Result<Request> {
-    stream.set_read_timeout(Some(Duration::from_millis(100)))?;
-    let mut line = String::new();
-    // Requests are one short line (<64 B); the default 8 KiB BufReader buffer
-    // is pure per-connection malloc churn.
-    BufReader::with_capacity(256, stream).read_line(&mut line)?;
+    let line = read_line_bounded(stream, MAX_REQUEST_BYTES, REQUEST_DEADLINE)?;
     Request::parse(&line).map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))
 }
 
+/// One line (up to `limit` bytes, newline excluded) or EOF, within `budget`.
+fn read_line_bounded(mut stream: &UnixStream, limit: usize, budget: Duration) -> io::Result<String> {
+    let deadline = Instant::now() + budget;
+    let mut line = Vec::with_capacity(64);
+    let mut buffer = [0_u8; 256];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "request timed out"));
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        let count = match stream.read(&mut buffer) {
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let chunk = &buffer[..count];
+        let end = chunk.iter().position(|&byte| byte == b'\n');
+        line.extend_from_slice(&chunk[..end.unwrap_or(count)]);
+        if line.len() > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("request exceeds {limit} bytes"),
+            ));
+        }
+        if count == 0 || end.is_some() {
+            break;
+        }
+    }
+    String::from_utf8(line).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "request is not UTF-8"))
+}
+
 pub fn reply(mut stream: UnixStream, response: &str) {
+    // Likewise a client that never reads cannot block the event loop.
+    let _ = stream.set_write_timeout(Some(REQUEST_DEADLINE));
     let _ = writeln!(stream, "{response}");
 }
 
@@ -253,36 +385,185 @@ pub fn selected_monitor() -> io::Result<String> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "active workspace has no monitor"))
 }
 
+/// How long `start` waits for a live daemon to answer.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+/// The daemon log is rotated once (to `.log.1`) past this size at start.
+const LOG_ROTATE_BYTES: u64 = 5 << 20;
+
+/// `$XDG_STATE_HOME/earth-native/earth-native.log`, default
+/// `~/.local/state/earth-native/earth-native.log`.
+fn log_path_for(xdg_state_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    let state = match xdg_state_home.filter(|value| !value.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => PathBuf::from(home.filter(|value| !value.is_empty())?).join(".local/state"),
+    };
+    Some(state.join("earth-native/earth-native.log"))
+}
+
+pub fn log_path() -> Option<PathBuf> {
+    log_path_for(env::var_os("XDG_STATE_HOME"), env::var_os("HOME"))
+}
+
+/// Open the log for appending, creating its directory and moving a log
+/// past `LOG_ROTATE_BYTES` aside first.
+fn open_log(path: &Path) -> io::Result<fs::File> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    if fs::metadata(path).is_ok_and(|metadata| metadata.len() > LOG_ROTATE_BYTES) {
+        let mut rotated = path.as_os_str().to_owned();
+        rotated.push(".1");
+        fs::rename(path, rotated)?;
+    }
+    fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path)
+}
+
 pub fn start_daemon(debug: bool) -> Result<String, Box<dyn std::error::Error>> {
-    if let Ok(status) = request(Request::Status) {
-        return Ok(status);
-    }
-
-    let executable = env::current_exe()?;
-    let mut command = Command::new(executable);
-    command.arg("serve");
-    if debug {
-        command.arg("--debug");
-    }
-    command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
-
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    let log = log_path();
+    let see_log = log.as_ref().map(|path| format!(" (see {})", path.display())).unwrap_or_default();
+    let mut child: Option<std::process::Child> = None;
     loop {
-        match request(Request::Status) {
-            Ok(status) => return Ok(status),
-            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-            Err(error) => return Err(format!("earth-native did not start: {error}").into()),
+        if let Ok(status) = request(Request::Status) {
+            return Ok(status);
         }
+        match &mut child {
+            Some(child) => {
+                if let Some(exit) = child.try_wait()? {
+                    return Err(format!("earth-native exited during startup ({exit}){see_log}").into());
+                }
+            }
+            // A daemon that holds the lock but does not answer yet is still
+            // loading (or is a stopping one about to release it): wait for it
+            // instead of spawning a second instance.
+            None if !instance_running() => {
+                let executable = env::current_exe()?;
+                let mut command = Command::new(executable);
+                command.arg("serve");
+                if debug {
+                    command.arg("--debug");
+                }
+                let output = match log.as_deref().map(open_log) {
+                    Some(Ok(file)) => Some(file),
+                    Some(Err(error)) => {
+                        eprintln!("earth-native: cannot open log{see_log}: {error}");
+                        None
+                    }
+                    None => None,
+                };
+                let (stdout, stderr) = match output {
+                    Some(file) => (file.try_clone()?.into(), file.into()),
+                    None => (std::process::Stdio::null(), std::process::Stdio::null()),
+                };
+                child = Some(command.stdin(std::process::Stdio::null()).stdout(stdout).stderr(stderr).spawn()?);
+            }
+            None => {}
+        }
+        if Instant::now() >= deadline {
+            let state = if instance_running() { "is still starting" } else { "did not start" };
+            return Err(format!("earth-native {state} after {} s{see_log}", STARTUP_TIMEOUT.as_secs()).into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::Request;
+    use std::{ffi::OsString, fs, os::unix::fs::PermissionsExt, path::PathBuf};
+
+    /// A fresh directory under the session scratch area for filesystem tests.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("earth-native-ipc-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn daemon_log_follows_xdg_state_home() {
+        let home = Some(OsString::from("/home/u"));
+        assert_eq!(super::log_path_for(None, home.clone()),
+            Some(PathBuf::from("/home/u/.local/state/earth-native/earth-native.log")));
+        assert_eq!(super::log_path_for(Some(OsString::new()), home.clone()),
+            Some(PathBuf::from("/home/u/.local/state/earth-native/earth-native.log")));
+        assert_eq!(super::log_path_for(Some(OsString::from("/s")), home),
+            Some(PathBuf::from("/s/earth-native/earth-native.log")));
+        assert_eq!(super::log_path_for(None, None), None);
+    }
+
+    #[test]
+    fn daemon_log_appends_and_rotates_once() {
+        use std::io::Write;
+        let root = scratch("log");
+        let path = root.join("state/earth-native/earth-native.log");
+        writeln!(super::open_log(&path).unwrap(), "first").unwrap();
+        writeln!(super::open_log(&path).unwrap(), "second").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "first\nsecond\n");
+        fs::write(&path, vec![b'x'; super::LOG_ROTATE_BYTES as usize + 1]).unwrap();
+        writeln!(super::open_log(&path).unwrap(), "fresh").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "fresh\n");
+        assert_eq!(fs::metadata(root.join("state/earth-native/earth-native.log.1")).unwrap().len(),
+            super::LOG_ROTATE_BYTES + 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn instance_lock_admits_one_daemon() {
+        let root = scratch("lock");
+        let path = root.join("earth-native.lock");
+        let first = super::lock_at(&path).unwrap();
+        assert!(first.is_some());
+        assert!(super::lock_at(&path).unwrap().is_none(), "second instance must fail fast");
+        drop(first);
+        assert!(super::lock_at(&path).unwrap().is_some(), "lock is released with its holder");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shutdown_unlinks_only_its_own_socket() {
+        let root = scratch("socket");
+        let path = root.join("earth-native.sock");
+        let (listener, bound) = super::bind_listener_at(path.clone()).unwrap();
+        // A newer daemon replaced the socket after this one stopped answering.
+        drop(listener);
+        let (_newer, newer_bound) = super::bind_listener_at(path.clone()).unwrap();
+        bound.remove();
+        assert!(path.exists(), "the newer daemon's socket must survive");
+        newer_bound.remove();
+        assert!(!path.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn runtime_dir_falls_back_to_a_per_user_directory() {
+        assert_eq!(
+            super::runtime_dir_for(Some(OsString::from("/run/user/1000")), 1000),
+            (PathBuf::from("/run/user/1000"), false)
+        );
+        for unset in [None, Some(OsString::new())] {
+            assert_eq!(super::runtime_dir_for(unset, 1234), (PathBuf::from("/tmp/earth-native-1234"), true));
+        }
+    }
+
+    #[test]
+    fn private_runtime_dir_rejects_shared_or_redirected_paths() {
+        let root = scratch("private");
+        let uid = unsafe { libc::getuid() };
+        let fresh = root.join("fresh");
+        super::ensure_private_dir(&fresh, uid).unwrap();
+        assert_eq!(fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o700);
+        super::ensure_private_dir(&fresh, uid).unwrap();
+        let open = root.join("open");
+        fs::create_dir(&open).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(super::ensure_private_dir(&open, uid).is_err());
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&fresh, &link).unwrap();
+        assert!(super::ensure_private_dir(&link, uid).is_err());
+        assert!(super::ensure_private_dir(&fresh, uid.wrapping_add(1)).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn request_protocol_is_closed_and_unambiguous() {
@@ -321,6 +602,48 @@ mod tests {
         assert!(Request::parse("celestial moon 1 2 extra").is_err());
         assert!(Request::parse("time unix nope").is_err());
         assert!(Request::parse("time unix 1 extra").is_err());
+    }
+
+    #[test]
+    fn requests_end_at_newline_or_eof() {
+        use std::io::Write;
+        let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        client.write_all(b"status\n").unwrap();
+        assert_eq!(super::read_request(&server).unwrap(), Request::Status);
+        let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        client.write_all(b"time live").unwrap();
+        drop(client);
+        assert_eq!(super::read_request(&server).unwrap(), Request::TimeLive);
+    }
+
+    #[test]
+    fn over_long_requests_are_rejected() {
+        use std::io::Write;
+        let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        client.write_all(&[b'a'; 5000]).unwrap();
+        drop(client);
+        let error = super::read_request(&server).unwrap_err();
+        assert!(error.to_string().contains("exceeds"), "{error}");
+    }
+
+    #[test]
+    fn a_slow_client_cannot_hold_the_event_loop() {
+        use std::{io::Write, time::{Duration, Instant}};
+        let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            // One byte every 50 ms never trips a per-read timeout.
+            for _ in 0..40 {
+                if client.write_all(b"s").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let start = Instant::now();
+        assert!(super::read_request(&server).is_err());
+        assert!(start.elapsed() < Duration::from_millis(1000), "took {:?}", start.elapsed());
+        drop(server);
+        writer.join().unwrap();
     }
 
     #[test]

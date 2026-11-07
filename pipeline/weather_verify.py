@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import time
 
 import numpy as np
@@ -10,24 +11,41 @@ from PIL import Image
 
 from data_pipeline import DATA, ROOT
 
-LAUNCHER = ROOT.parent / "Tools/earth-native"
-DESTINATION = Path("/tmp/earth-native-weather-verification")
+WEATHER_UNIT = "earth-native-weather.service"
+
+
+def launcher():
+    """The installed control client, else this checkout's release build."""
+    found = shutil.which("earth-native")
+    if found:
+        return found
+    built = ROOT.parent / "target/release/earth-native"
+    if built.is_file():
+        return str(built)
+    raise FileNotFoundError("earth-native is neither on PATH nor built in target/release")
 
 
 def run(*args):
-    text = subprocess.check_output([str(LAUNCHER), *map(str, args)], text=True, timeout=45).strip()
+    text = subprocess.check_output([launcher(), *map(str, args)], text=True, timeout=45).strip()
     if text.startswith("error"):
         raise RuntimeError(text)
     return text
 
 
-def capture(name):
+def capture(name, destination, output=None):
+    """Capture every output; keep the named one (default: the first reported)."""
     result = json.loads(run("capture_frame"))
-    chosen = next(value for value in result["captures"] if value["image"].endswith("DP-2.jpg"))
+    captures = result["captures"]
+    if output is None:
+        chosen = captures[0]
+    else:
+        chosen = next((value for value in captures if value["image"].endswith(f"{output}.jpg")), None)
+        if chosen is None:
+            raise RuntimeError(f"no capture for output {output}: {[value['image'] for value in captures]}")
     assert chosen["frame"]["uniforms"]["nasa_materials"]
     assert chosen["frame"]["uniforms"]["weather_valid_unix_utc"] > 0
     assert chosen["nonblack_fraction"] > 0.001
-    path = DESTINATION / f"{name}.jpg"
+    path = destination / f"{name}.jpg"
     shutil.copy2(chosen["image"], path)
     chosen["preview"] = str(path)
     return chosen
@@ -53,12 +71,16 @@ def blue_limb_pixels(frame):
     return int((annulus & blue).sum())
 
 
-def verify():
-    DESTINATION.mkdir(parents=True, exist_ok=True)
+def verify(output=None):
+    destination = Path(tempfile.mkdtemp(prefix="earth-native-weather-verification-"))
     report = {"captures": {}, "lightning": "modeled, not observed strikes"}
+    # The feed is paused so it cannot swap the weather mid-sequence, and
+    # resumed afterwards only if it was running.
+    weather_was_active = subprocess.run(["systemctl", "--user", "--quiet", "is-active", WEATHER_UNIT]).returncode == 0
     try:
         run("restart")
-        subprocess.run(["systemctl", "--user", "stop", "earth-native-weather.service"], check=True)
+        if weather_was_active:
+            subprocess.run(["systemctl", "--user", "stop", WEATHER_UNIT], check=True)
         product = json.loads((DATA / "weather/current.json").read_text())
         run("weather", "reload")
         report["weather"] = product
@@ -76,14 +98,14 @@ def verify():
         baseline = None
         for i in range(12):
             run("time", "unix", utc + i)
-            frame = capture(f"storm-{i:02d}")
+            frame = capture(f"storm-{i:02d}", destination, output)
             rgb = np.asarray(Image.open(frame["preview"]))
             baseline = rgb.copy() if baseline is None else np.minimum(baseline, rgb)
             hashes.add(frame["raw_pixel_sha256"])
             report["captures"][f"storm-{i:02d}"] = frame
         flash_counts = []
         for i in range(12):
-            rgb = np.asarray(Image.open(DESTINATION / f"storm-{i:02d}.jpg")).astype(np.int16)
+            rgb = np.asarray(Image.open(destination / f"storm-{i:02d}.jpg")).astype(np.int16)
             # Sun, camera, weather and terrain are fixed and the entire main
             # output is Earth. White lightning need not remain blue after extinction.
             change = np.max(rgb - baseline, axis=2)
@@ -91,26 +113,30 @@ def verify():
         report["lightning_variable_bright_pixels"] = flash_counts
         print(f"Storm sequence: {len(hashes)} distinct frames, flash pixels {flash_counts}", flush=True)
         strongest = int(np.argmax(flash_counts))
-        shutil.copy2(DESTINATION / f"storm-{strongest:02d}.jpg", DESTINATION / "lightning.jpg")
+        shutil.copy2(destination / f"storm-{strongest:02d}.jpg", destination / "lightning.jpg")
         run("camera", 180, -78, 4.5)
         run("celestial", "sun", 0, -90)
-        report["captures"]["aurora"] = capture("aurora")
+        report["captures"]["aurora"] = capture("aurora", destination, output)
         run("camera", 180, 0, 7.3)
         run("celestial", "sun", 65, 0)
-        report["captures"]["atmosphere"] = capture("atmosphere")
+        report["captures"]["atmosphere"] = capture("atmosphere", destination, output)
         report["blue_limb_pixels_outside_surface"] = blue_limb_pixels(report["captures"]["atmosphere"])
         assert report["blue_limb_pixels_outside_surface"] > 20, "atmosphere is missing outside the surface"
         run("camera", 180, -8, 1.8)
         run("celestial", "sun", 0, 0)
-        report["captures"]["close-clouds"] = capture("close-clouds")
+        report["captures"]["close-clouds"] = capture("close-clouds", destination, output)
         run("camera", 180, 0, 7.3)
         run("celestial", "moon", 192, 4)
-        report["captures"]["moon"] = capture("moon")
+        report["captures"]["moon"] = capture("moon", destination, output)
         assert len(hashes) > 1, "storm animation is frozen"
         assert max(flash_counts) > 10 and max(flash_counts) > min(flash_counts), "no visible lightning variation"
         report["result"] = "passed"
     finally:
-        report["restored_status"] = run("restart")
-        assert "control=none" in report["restored_status"]
-        (DESTINATION / "report.json").write_text(json.dumps(report, indent=2) + "\n")
-    print(DESTINATION / "report.json")
+        try:
+            report["restored_status"] = run("restart")
+            assert "control=none" in report["restored_status"]
+        finally:
+            if weather_was_active:
+                subprocess.run(["systemctl", "--user", "start", WEATHER_UNIT], check=False)
+            (destination / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(destination / "report.json")

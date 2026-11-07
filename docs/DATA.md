@@ -4,8 +4,11 @@ The renderer reads a texture pack from its data directory (first match):
 `$EARTH_NATIVE_DATA_DIR`, `$XDG_DATA_HOME/earth-native`,
 `~/.local/share/earth-native`, `<prefix>/share/earth-native`,
 `/usr/local/share/earth-native`, `/usr/share/earth-native`.
-`active.json` names the texture set inside it; `weather/current.json` is the
-live weather manifest written by the feed.
+`active.json` names the texture set inside it. The live weather manifest,
+`weather/current.json`, is always read from the user data directory the feed
+writes (`$EARTH_NATIVE_DATA_DIR`, else `$XDG_DATA_HOME/earth-native`, else
+`~/.local/share/earth-native`), also when the textures come from a system
+prefix; `$EARTH_NATIVE_WEATHER_MANIFEST` overrides it.
 
 ## Contents (8K build, ≈ 250 MB on disk)
 
@@ -186,10 +189,15 @@ It writes two checksummed textures and tells the renderer to reload them:
 `fields.bgra` (1440×720: R cloud, G CAPE, B precipitation, A aurora) and
 `clouds.bgra` (4096×2048: R cloud cover, G sea-ice concentration,
 B (Ångström exponent + 0.5)/3, A √(τ₅₅₀/4)), with `clouds-props.bgra` beside
-it (2048×1024: R cloud-top height / 16 km, G optical thickness, B ice share).
-Each source is optional: without
-it the renderer falls back to the NASA cloud map, the climatological haze or
-open oceans, and aurora and lightning stay off.
+it (2048×1024: R cloud-top height / 16 km, G optical thickness, B ice share,
+A the thin-cirrus veil). GFS is required: the update takes the newest cycle
+available within the last 48 hours, and only once one is found are the other
+sources fetched. Without any, the update fails and the last good textures stay
+in place (with none at all, the renderer uses the NASA cloud map and aurora and
+lightning stay off). The other sources are each optional: without GMGSI the
+clouds fall back to an earlier observation still under a day old or the NASA
+cloud map, without GEFS-Aerosols to the climatological haze, without OSI SAF to
+open oceans, and without OVATION the aurora stays off.
 
 **Observed cloud structure.** Each hour the weather job also writes
 `clouds-detail.bc4` beside the cover (`pipeline/cloud_detail.py`, ~2 min,

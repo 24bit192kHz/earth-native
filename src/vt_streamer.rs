@@ -149,6 +149,9 @@ pub struct VirtualTextureStreamer {
     crossfade_pins: BTreeMap<TileKey, usize>,
     dispatched_frame: u64,
     latest_visible: BTreeSet<TileKey>,
+    /// Tiles the worker could not read: reported once and never requested
+    /// again, so one bad tile does not cost I/O on every feedback pass.
+    failed: BTreeSet<TileKey>,
 }
 
 impl VirtualTextureStreamer {
@@ -199,6 +202,7 @@ impl VirtualTextureStreamer {
             crossfade_pins: BTreeMap::new(),
             dispatched_frame: 0,
             latest_visible: BTreeSet::new(),
+            failed: BTreeSet::new(),
         }
     }
 
@@ -227,7 +231,7 @@ impl VirtualTextureStreamer {
     /// upload: the renderer keeps drawing frames until the view is resident
     /// (a static view is otherwise motion-gated and would stall streaming).
     pub fn busy(&self) -> bool {
-        self.pending.len() > 0 || !self.in_flight.is_empty()
+        !self.pending.is_empty() || !self.in_flight.is_empty()
     }
 
     pub fn residency(&self) -> &ResidencyTracker {
@@ -264,6 +268,9 @@ impl VirtualTextureStreamer {
             newest_visible.clear();
             newest_visible.extend(requests.iter().map(|request| request.key));
             for request in requests {
+                if !self.failed.is_empty() && self.failed.contains(&request.key) {
+                    continue;
+                }
                 if self.residency.is_resident(request.key) {
                     // Refresh recency so the 2s hysteresis below measures
                     // time-since-last-use (matching VtSlotAllocator::request),
@@ -320,10 +327,7 @@ impl VirtualTextureStreamer {
                     self.in_flight.remove(&key);
                     jobs.push(job);
                 }
-                Ok((key, Err(error))) => {
-                    self.in_flight.remove(&key);
-                    return Err(error);
-                }
+                Ok((key, Err(error))) => self.tile_failed(key, error),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Err(StreamError::Closed),
             }
@@ -333,7 +337,9 @@ impl VirtualTextureStreamer {
 
     /// Single-job shorthand for `poll_completed(1)`: returns the next ready
     /// upload without allocating a one-element `Vec`. Stale unaffirmed
-    /// completions are skipped (I/O already spent; saves the GPU upload).
+    /// completions are skipped (I/O already spent; saves the GPU upload),
+    /// and so are tiles the worker failed to read (see `tile_failed`). The
+    /// only error is `Closed`: the worker is gone for good.
     pub fn poll_one(&mut self) -> Result<Option<UploadJob>, StreamError> {
         loop {
             match self.completed.try_recv() {
@@ -347,13 +353,20 @@ impl VirtualTextureStreamer {
                     if stale { continue; }
                     return Ok(Some(job));
                 }
-                Ok((key, Err(error))) => {
-                    self.in_flight.remove(&key);
-                    return Err(error);
-                }
+                Ok((key, Err(error))) => self.tile_failed(key, error),
                 Err(TryRecvError::Empty) => return Ok(None),
                 Err(TryRecvError::Disconnected) => return Err(StreamError::Closed),
             }
+        }
+    }
+
+    /// One tile could not be read: report it once and stop requesting it.
+    /// The rest of the stream (and the batch being collected) carries on;
+    /// that page keeps sampling its coarser fallback.
+    fn tile_failed(&mut self, key: TileKey, error: StreamError) {
+        self.in_flight.remove(&key);
+        if self.failed.insert(key) {
+            eprintln!("earth-native: virtual-texture tile {key:?} skipped: {error}");
         }
     }
 
@@ -451,11 +464,14 @@ fn worker_loop(
     }
 }
 
+/// The worker cannot serve any tile: say why, then exit, which closes the
+/// completion channel so the renderer sees `Closed` and disables the VT.
 fn worker_startup_error(
     completed: SyncSender<(TileKey, Result<UploadJob, StreamError>)>,
     error: StreamError,
 ) {
-    let _ = completed.send((TileKey::new(0, 0, 0, 0), Err(error)));
+    eprintln!("earth-native: virtual-texture worker failed to start: {error}");
+    drop(completed);
 }
 
 fn validate_startup(container: &EarthVt<'_>) -> Result<(), StreamError> {
@@ -798,6 +814,43 @@ mod tests {
         assert_eq!(streamer.poll_one().unwrap().unwrap().key, live);
         assert!(streamer.poll_one().unwrap().is_none());
         assert!(streamer.in_flight.is_empty());
+    }
+
+    #[test]
+    fn a_failed_tile_is_skipped_and_never_requested_again() {
+        let (request_sender, requests) = mpsc::sync_channel(8);
+        let (completion_sender, completed) = mpsc::sync_channel(8);
+        let layer = valid_layer();
+        let mut streamer = VirtualTextureStreamer::from_channels(
+            request_sender, completed, vec![layer], u64::MAX);
+        let bad = TileKey::new(layer.id, 0, 0, 0);
+        let good = TileKey::new(layer.id, 0, 1, 0);
+        streamer.submit_feedback(0, vec![
+            TileRequest::visible(bad, 10, 0), TileRequest::visible(good, 10, 0)], false);
+        assert_eq!(streamer.dispatch_feedback(1).unwrap(), 2);
+        while requests.try_recv().is_ok() {}
+        completion_sender.send((bad, Err(StreamError::Worker("missing tile".into())))).unwrap();
+        completion_sender.send((good, Ok(UploadJob {
+            key: good, parent: None, layer, format: PixelFormat::Bc7, content_hash: 1, payload: vec![1],
+        }))).unwrap();
+        // The bad tile does not end the poll: the good one behind it arrives.
+        assert_eq!(streamer.poll_one().unwrap().unwrap().key, good);
+        assert!(streamer.in_flight.is_empty());
+        // The next feedback pass still sees the bad tile but does not resend it.
+        streamer.submit_feedback(2, vec![TileRequest::visible(bad, 10, 2)], false);
+        assert_eq!(streamer.dispatch_feedback(3).unwrap(), 0);
+        assert!(requests.try_recv().is_err());
+        assert!(!streamer.busy());
+    }
+
+    #[test]
+    fn a_dead_worker_reports_closed() {
+        let (request_sender, _requests) = mpsc::sync_channel(1);
+        let (completion_sender, completed) = mpsc::sync_channel(1);
+        let mut streamer = VirtualTextureStreamer::from_channels(
+            request_sender, completed, vec![valid_layer()], u64::MAX);
+        worker_startup_error(completion_sender, StreamError::InvalidContainer("test"));
+        assert!(matches!(streamer.poll_one(), Err(StreamError::Closed)));
     }
 
     #[test]

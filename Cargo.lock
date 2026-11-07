@@ -244,6 +244,7 @@ dependencies = [
  "cc",
  "jiff",
  "jpeg-encoder",
+ "libc",
  "memmap2",
  "serde",
  "serde_json",

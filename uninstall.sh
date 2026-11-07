@@ -13,7 +13,7 @@ fi
 rm -f "$HOME/.local/bin/earth-native" \
       "$unit_dir/earth-native.service" "$unit_dir/earth-native-weather.service" \
       "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/earth-native.desktop"
-command -v systemctl >/dev/null && systemctl --user daemon-reload 2>/dev/null || true
+if command -v systemctl >/dev/null; then systemctl --user daemon-reload 2>/dev/null || true; fi
 rm -rf "$data_dir/pipeline" "$data_dir/venv"
 if (( purge )); then
     rm -rf "$data_dir" "${XDG_CACHE_HOME:-$HOME/.cache}/earth-native"

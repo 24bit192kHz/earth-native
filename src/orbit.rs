@@ -124,7 +124,7 @@ impl IssTracker {
 
     pub fn tle_is_stale(&self, unix_seconds: i64) -> bool {
         self.tle_age_seconds(unix_seconds)
-            .map_or(true, |age| age.abs() > TLE_STALE_AGE_SECONDS)
+            .is_none_or(|age| age.abs() > TLE_STALE_AGE_SECONDS)
     }
 
     fn load_best_available_tle(&mut self) {

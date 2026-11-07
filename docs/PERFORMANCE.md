@@ -115,5 +115,5 @@ Budget overrides remain available:
 EARTH_NATIVE_EARTHVT_BUDGET_MB=48 EARTH_NATIVE_STATIC_VT_BUDGET_MB=40 earth-native serve
 ```
 
-Local raw artifacts and contact sheets for this audit are in
-`/home/btw/test/earth-native-ab/2026-10-05/`; they are not distributed with the repo.
+Local raw artifacts and contact sheets for this audit are in a local archive
+(`<artifact root>/2026-10-05/`); they are not distributed with the repo.

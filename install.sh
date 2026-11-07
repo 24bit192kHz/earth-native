@@ -53,11 +53,18 @@ install -Dm755 "$binary" "$bin_dir/earth-native"
 
 # --- textures -------------------------------------------------------------
 mkdir -p "$data_dir"
+texture_hint=0
 if [[ -d "$here/share/earth-native" ]]; then
     say "installing texture pack to $data_dir"
-    cp -r "$here/share/earth-native/." "$data_dir/"
+    # active.json names the texture set in use; a reinstall must not switch
+    # a user back from a set they built themselves.
+    find "$here/share/earth-native" -mindepth 1 -maxdepth 1 ! -name active.json \
+        -exec cp -r {} "$data_dir/" \;
+    if [[ ! -e "$data_dir/active.json" && -f "$here/share/earth-native/active.json" ]]; then
+        cp "$here/share/earth-native/active.json" "$data_dir/"
+    fi
 elif ! compgen -G "$data_dir/*/day-east.bc3" >/dev/null; then
-    warn "no texture pack found. Download earth-native-data-*.tar.zst from the GitHub release and extract it into $data_dir, or build it with: python3 $data_dir/pipeline/data_pipeline.py build"
+    texture_hint=1
 fi
 mkdir -p "$data_dir/pipeline"
 cp "$here"/pipeline/*.py "$here/pipeline/requirements.txt" "$data_dir/pipeline/"
@@ -68,7 +75,7 @@ if (( weather )); then
         say "setting up the NOAA weather/aurora feed (Python venv)"
         if python3 -m venv "$data_dir/venv" \
             && "$data_dir/venv/bin/pip" install --quiet --upgrade pip \
-            && "$data_dir/venv/bin/pip" install --quiet numpy pillow eccodes h5py; then
+            && "$data_dir/venv/bin/pip" install --quiet -r "$data_dir/pipeline/requirements.txt"; then
             :
         else
             warn "weather feed dependencies failed to install; live clouds, aerosol, sea ice, aurora and lightning stay off (rerun later)"
@@ -80,10 +87,42 @@ if (( weather )); then
     fi
 fi
 
+if (( texture_hint )); then
+    if [[ -x "$data_dir/venv/bin/python" ]]; then
+        python="$data_dir/venv/bin/python"
+    else
+        python="python3 (in a venv with: pip install -r $data_dir/pipeline/requirements.txt)"
+    fi
+    warn "no texture pack found. Download earth-native-data-*.tar.zst from the GitHub release and extract it into $data_dir, or build it with: $python $data_dir/pipeline/data_pipeline.py build"
+fi
+
 # --- session integration ----------------------------------------------------
+# The units assume ~/.local/share/earth-native (%h); point them at the data
+# dir actually used when XDG_DATA_HOME says otherwise.
+unit_data_dir=1
+if [[ "$data_dir" == "$HOME/.local/share/earth-native" ]]; then
+    unit_data_dir=0
+elif [[ "$data_dir" =~ [[:space:]\"\'\\] ]]; then
+    warn "$data_dir contains spaces or quotes, which the systemd units cannot hold; skipping the weather service"
+    weather=0 unit_data_dir=0
+fi
+install_unit() {  # install_unit SOURCE
+    local text escaped
+    text="$(<"$1")"
+    if (( unit_data_dir )); then
+        escaped="${data_dir//%/%%}"
+        text="${text//"%h/.local/share/earth-native"/"$escaped"}"
+        if [[ "$text" != *EARTH_NATIVE_DATA_DIR=* ]]; then
+            text="${text/"[Service]"/"[Service]"$'\n'"Environment=EARTH_NATIVE_DATA_DIR=$escaped"}"
+        fi
+    fi
+    printf '%s\n' "$text" > "$unit_dir/${1##*/}.tmp"
+    chmod 644 "$unit_dir/${1##*/}.tmp"
+    mv "$unit_dir/${1##*/}.tmp" "$unit_dir/${1##*/}"
+}
 mkdir -p "$unit_dir"
-install -m644 "$here/packaging/earth-native.service" "$unit_dir/"
-(( weather )) && install -m644 "$here/packaging/earth-native-weather.service" "$unit_dir/"
+install_unit "$here/packaging/earth-native.service"
+if (( weather )); then install_unit "$here/packaging/earth-native-weather.service"; fi
 if (( autostart )); then
     mkdir -p "$autostart_dir"
     install -m644 "$here/packaging/earth-native.desktop" "$autostart_dir/"

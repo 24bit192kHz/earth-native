@@ -47,8 +47,8 @@ mod tests {
     }
     #[test]
     fn scale_height_is_physical_and_below_shell() {
-        assert!(ATMOSPHERE_SCALE_HEIGHT_KM > 7.0 && ATMOSPHERE_SCALE_HEIGHT_KM < 10.0);
-        assert!(ATMOSPHERE_SCALE_HEIGHT_KM < ATMOSPHERE_TOP_KM);
+        const { assert!(ATMOSPHERE_SCALE_HEIGHT_KM > 7.0 && ATMOSPHERE_SCALE_HEIGHT_KM < 10.0) };
+        const { assert!(ATMOSPHERE_SCALE_HEIGHT_KM < ATMOSPHERE_TOP_KM) };
     }
     #[test]
     fn baked_columns_match_integration_and_vertical_analytic_solution() {

@@ -6,12 +6,37 @@ After=network-online.target
 
 [Service]
 Type=simple
+# install.sh rewrites these paths when XDG_DATA_HOME is not ~/.local/share.
+Environment=EARTH_NATIVE_DATA_DIR=%h/.local/share/earth-native
+# ReadWritePaths= below must exist before the sandbox is set up ("+": run
+# outside it); a fresh system-wide install has not created it yet.
+ExecStartPre=+/usr/bin/mkdir -p %h/.local/share/earth-native
 ExecStart=%h/.local/share/earth-native/venv/bin/python %h/.local/share/earth-native/pipeline/data_pipeline.py watch
 Restart=on-failure
 RestartSec=60
-Nice=15
+# Lowest priority everywhere: it is never in a hurry.
+Nice=19
 CPUSchedulingPolicy=idle
+CPUWeight=idle
 IOSchedulingClass=idle
+IOWeight=1
+
+# Sandbox: it downloads data, never code, and writes only its data dir.
+# (In a user unit these imply PrivateUsers=, which needs unprivileged user
+# namespaces.) The renderer's socket in $XDG_RUNTIME_DIR stays reachable:
+# connecting to a socket is not a write to its file system.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/share/earth-native
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# Processing the satellite mosaics peaks at ~2.3 GiB (docs/PERFORMANCE.md);
+# between updates the feed holds ~24 MB.
+MemoryMax=4G
 
 [Install]
 # Independent of the display session: it only refreshes data files and
