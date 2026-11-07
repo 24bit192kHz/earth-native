@@ -912,6 +912,34 @@ impl Renderer {
     pub fn has_weather_animation(&self) -> bool {
         self.weather.is_some() && self.current_body == crate::body::Body::Earth
     }
+
+    /// The last measured frame's GPU time, summed over outputs (ms; 0 before
+    /// the first): what each present costs, for the motion cadence's cap.
+    pub fn last_gpu_ms(&self) -> f32 {
+        self.gpu_stage_ms().iter().sum::<f64>() as f32
+    }
+
+    /// GPU time of the last measured frame by stage, summed over the outputs
+    /// that still render (each renders its own frame; a suspended one keeps
+    /// its last timings), in ms: cloud pre-pass, stars, Earth, camera stage
+    /// (mip pyramid, glare, tone curve).
+    fn gpu_stage_ms(&self) -> [f64; 4] {
+        let Some(device) = self.device.as_ref() else {
+            return [0.0; 4];
+        };
+        let mut ticks = [0u64; 4];
+        for (_, target) in self.outputs.iter().filter(|(id, _)| !self.suspended_outputs.contains(id)) {
+            let [top, after_cloud, after_stars, after_earth, after_post] = target.last_gpu_ticks;
+            if after_post > after_earth && after_earth >= after_stars && after_stars >= after_cloud && after_cloud >= top {
+                ticks[0] += after_cloud - top;
+                ticks[1] += after_stars - after_cloud;
+                ticks[2] += after_earth - after_stars;
+                ticks[3] += after_post - after_earth;
+            }
+        }
+        let period = f64::from(device.timestamp_period_ns) / 1_000_000.0;
+        ticks.map(|value| value as f64 * period)
+    }
 }
 
 struct DeviceState {
@@ -2316,24 +2344,8 @@ impl Renderer {
         // (each renders its own frame): cloud pre-pass, stars, Earth, camera
         // stage (mip pyramid, glare, tone curve). The total counts the
         // pre-pass, which took over work the Earth pass did before.
-        let (gpu_total_ms, gpu_cloud_ms, gpu_star_ms, gpu_earth_ms, gpu_post_ms) = match self.device.as_ref() {
-            Some(device) => {
-                let mut ticks = [0u64; 4];
-                for target in self.outputs.values() {
-                    let [top, after_cloud, after_stars, after_earth, after_post] = target.last_gpu_ticks;
-                    if after_post > after_earth && after_earth >= after_stars && after_stars >= after_cloud && after_cloud >= top {
-                        ticks[0] += after_cloud - top;
-                        ticks[1] += after_stars - after_cloud;
-                        ticks[2] += after_earth - after_stars;
-                        ticks[3] += after_post - after_earth;
-                    }
-                }
-                let period = f64::from(device.timestamp_period_ns) / 1_000_000.0;
-                let [cloud, star, earth, post] = ticks.map(|value| value as f64 * period);
-                (cloud + star + earth + post, cloud, star, earth, post)
-            }
-            None => (0.0, 0.0, 0.0, 0.0, 0.0),
-        };
+        let [gpu_cloud_ms, gpu_star_ms, gpu_earth_ms, gpu_post_ms] = self.gpu_stage_ms();
+        let gpu_total_ms = gpu_cloud_ms + gpu_star_ms + gpu_earth_ms + gpu_post_ms;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
         let weather = self.weather.as_ref().map(|state| format!("{} weather_utc={} weather_age_hours={:.1} aurora=NOAA-OVATION aurora_utc={} lightning=simulated",
             state.age_label(now), state.valid_unix_utc, (now - state.valid_unix_utc) as f64 / 3600.0, state.aurora_unix_utc)).unwrap_or_else(|| "unavailable".to_owned());

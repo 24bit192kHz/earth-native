@@ -81,9 +81,83 @@ const IDLE_MIN_INTERVAL: Duration = Duration::from_millis(66);
 const IDLE_MAX_INTERVAL: Duration = Duration::from_secs(1);
 const LIVE_INITIAL_DISTANCE_SCALE: f32 = 7.3;
 const LIVE_FOCUS_Y_OFFSET_FRACTION: f32 = 0.01;
+// Motion-adaptive cadence: while the picture moves (the globe following the
+// ISS, a long lens from the window, a zoom easing in) every mode presents
+// often enough that the image steps at most MOTION_STEP_PX a frame, up to
+// MOTION_MAX_FRAME_RATE and within MOTION_GPU_SHARE of the GPU's time. The
+// mode rates above are the floors. Zoomed to 500 km on the globe the ground
+// crosses the 3440 px monitor at ~95 px/s, which the 8 fps weather cadence
+// stepped 12 px a frame. Rates come from a ladder that divides 60, 120 and
+// 240 Hz refreshes, so frames hold for an even number of refreshes.
+const MOTION_STEP_PX: f32 = 2.0;
+const MOTION_MAX_FRAME_RATE: u32 = 60;
+const MOTION_GPU_SHARE: f32 = 0.5;
+const MOTION_FRAME_RATES: [u32; 8] = [10, 12, 15, 20, 24, 30, 40, 60];
 
 fn frame_interval(frame_rate: u32) -> Duration {
     Duration::from_nanos(1_000_000_000 / u64::from(frame_rate))
+}
+
+/// The ladder rate that steps `rate_px_per_s` by at most MOTION_STEP_PX a
+/// frame (the fastest rung `max_frame_rate` allows when none does), or 0
+/// when the picture is that slow at the lowest rung.
+fn motion_frame_rate(rate_px_per_s: f32, max_frame_rate: f32) -> u32 {
+    if !(rate_px_per_s.is_finite() && rate_px_per_s > 0.0) {
+        return 0;
+    }
+    let needed = rate_px_per_s / MOTION_STEP_PX;
+    if needed <= MOTION_FRAME_RATES[0] as f32 {
+        return 0;
+    }
+    let allowed = max_frame_rate.min(MOTION_MAX_FRAME_RATE as f32);
+    let affordable = MOTION_FRAME_RATES
+        .iter()
+        .copied()
+        .take_while(|&rate| rate as f32 <= allowed)
+        .last()
+        .unwrap_or(0);
+    MOTION_FRAME_RATES
+        .iter()
+        .copied()
+        .find(|&rate| rate as f32 >= needed)
+        .unwrap_or(affordable)
+        .min(affordable)
+}
+
+/// What a frame shows: the camera and its projection tangents.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ViewSample {
+    pose: CameraPose,
+    tan_half_fov_x: f32,
+    tan_half_fov_y: f32,
+}
+
+/// Where the point view `a` shows at canvas NDC `ndc` (y up) appears in view
+/// `b`, in NDC: a ground point stays put on the Earth, so the camera's
+/// travel counts (parallax), a sky point is at infinity. None when it falls
+/// behind view `b`'s camera.
+fn reprojected_ndc(a: &ViewSample, b: &ViewSample, ndc: Vec2) -> Option<Vec2> {
+    let ray = (a.pose.forward
+        + a.pose.right * (ndc.x * a.tan_half_fov_x)
+        + a.pose.up * (ndc.y * a.tan_half_fov_y))
+        .normalized();
+    let origin = a.pose.position;
+    let half_b = origin.dot(ray);
+    let c = origin.length_squared() - SCENE_EARTH_RADIUS * SCENE_EARTH_RADIUS;
+    let discriminant = half_b * half_b - c;
+    let offset = if c > 0.0 && discriminant >= 0.0 && half_b < 0.0 {
+        origin + ray * (-half_b - discriminant.sqrt()) - b.pose.position
+    } else {
+        ray
+    };
+    let depth = offset.dot(b.pose.forward);
+    if depth <= 1.0e-6 {
+        return None;
+    }
+    Some(Vec2::new(
+        offset.dot(b.pose.right) / (depth * b.tan_half_fov_x),
+        offset.dot(b.pose.up) / (depth * b.tan_half_fov_y),
+    ))
 }
 
 /// Rolling count of actually-rendered frames over the last whole second.
@@ -260,17 +334,16 @@ pub struct NativeApp {
     // renderer viewport updates are applied once at the top of render_frame,
     // so a hotplug burst no longer repeats the layout/projection work per event.
     layout_dirty: bool,
-    // Last presented scene vectors plus the motion gate (knob 5). `prev_*`
-    // is the previous timer sample for the drift-rate estimate; `presented_*`
-    // is the last actually presented frame the skip threshold measures
-    // against. `idle_interval` arms the event-loop timer to the predicted
-    // threshold crossing so wakeups also drop with presents.
-    presented_forward: Option<[f32; 3]>,
-    presented_distance: f32,
+    // Last presented view plus the motion gate (knob 5). `prev_*` is the
+    // previous timer sample for the drift-rate estimate (which also sets the
+    // motion-adaptive cadence); `presented_*` is the last actually presented
+    // frame the skip threshold measures against. `idle_interval` arms the
+    // event-loop timer to the predicted threshold crossing so wakeups also
+    // drop with presents.
+    presented_view: Option<ViewSample>,
     presented_sun: [f32; 3],
     presented_moon: [f32; 3],
-    prev_forward: Option<[f32; 3]>,
-    prev_distance: f32,
+    prev_view: Option<ViewSample>,
     prev_sun: [f32; 3],
     prev_moon: [f32; 3],
     prev_sample_at: Option<Instant>,
@@ -339,12 +412,10 @@ impl NativeApp {
             iss: IssTracker::new(),
             desktop: None,
             pointer: PointerState::default(),
-            presented_forward: None,
-            presented_distance: 0.0,
+            presented_view: None,
             presented_sun: [0.0; 3],
             presented_moon: [0.0; 3],
-            prev_forward: None,
-            prev_distance: 0.0,
+            prev_view: None,
             prev_sun: [0.0; 3],
             prev_moon: [0.0; 3],
             prev_sample_at: None,
@@ -403,10 +474,10 @@ impl NativeApp {
     }
 
     pub fn next_frame_interval(&self) -> Duration {
-        if self.renderer.all_outputs_suspended() {
-            IDLE_MAX_INTERVAL
+        let mode = if self.renderer.all_outputs_suspended() {
+            return IDLE_MAX_INTERVAL;
         } else if self.debug_mode {
-            frame_interval(DEBUG_FRAME_RATE)
+            return frame_interval(DEBUG_FRAME_RATE);
         } else if self.is_interactive(Instant::now()) {
             frame_interval(INTERACTIVE_FRAME_RATE)
         } else if self.riding_iss() {
@@ -415,14 +486,18 @@ impl NativeApp {
             frame_interval(WEATHER_ANIMATION_FRAME_RATE)
         } else {
             self.idle_interval
+        };
+        match self.motion_frame_rate() {
+            0 => mode,
+            rate => mode.min(frame_interval(rate)),
         }
     }
 
     fn current_frame_rate(&self) -> u32 {
-        if self.renderer.all_outputs_suspended() {
-            0
+        let mode = if self.renderer.all_outputs_suspended() {
+            return 0;
         } else if self.debug_mode {
-            DEBUG_FRAME_RATE
+            return DEBUG_FRAME_RATE;
         } else if self.is_interactive(Instant::now()) {
             INTERACTIVE_FRAME_RATE
         } else if self.riding_iss() {
@@ -431,7 +506,16 @@ impl NativeApp {
             WEATHER_ANIMATION_FRAME_RATE
         } else {
             IDLE_FRAME_RATE
-        }
+        };
+        mode.max(self.motion_frame_rate())
+    }
+
+    /// The cadence the picture's own motion asks for (0: the mode's rate
+    /// suffices), within MOTION_GPU_SHARE of the last frame's GPU time.
+    fn motion_frame_rate(&self) -> u32 {
+        let gpu_ms = self.renderer.last_gpu_ms();
+        let affordable = if gpu_ms > 0.0 { MOTION_GPU_SHARE * 1000.0 / gpu_ms } else { f32::INFINITY };
+        motion_frame_rate(self.motion_rate_px_per_s, affordable)
     }
 
     fn riding_iss(&self) -> bool {
@@ -598,36 +682,69 @@ impl NativeApp {
         }
         self.update_celestial_state(active_seconds);
 
+        let Some(desktop) = self.desktop else {
+            return Ok(());
+        };
+        let bounds = desktop.bounds;
+        // The outputs-map scan inside focus_point and the GlobalProjection tan
+        // math run only when the cache key changes (bounds, focus-output name,
+        // or debug flag). A clean frame only compares the key, so hotplug and
+        // focus/debug changes each pay exactly one recompute.
+        let cache_current = self.cached_projection.as_ref().is_some_and(|cached| {
+            cached.bounds == bounds
+                && cached.focus_output_name == self.focus_output_name
+                && cached.debug_mode == self.debug_mode
+        });
+        if !cache_current {
+            self.refresh_projection_cache();
+        }
+        let Some(cached) = self.cached_projection.clone() else {
+            return Ok(());
+        };
+        let focus = cached.focus;
+        let view = match self.onboard_pose(active_seconds, active_microseconds, &cached) {
+            Some((pose, zoom)) => ViewSample {
+                pose,
+                tan_half_fov_x: cached.params.tan_half_fov_x * zoom,
+                tan_half_fov_y: cached.params.tan_half_fov_y * zoom,
+            },
+            None => ViewSample {
+                pose: self.camera.pose(),
+                tan_half_fov_x: cached.params.tan_half_fov_x,
+                tan_half_fov_y: cached.params.tan_half_fov_y,
+            },
+        };
+
         // Motion-adaptive idle: continuous drift (easing, ISS, celestial) no
         // longer sets `dirty`, so present once its accumulated projection
         // crosses the threshold. Below it, skip the present and re-arm the
         // timer for the predicted crossing. Debug, input, structural dirt,
         // the first frame, and a renderer that asked for another frame all
-        // present exactly as before.
+        // present exactly as before. Every other tick samples the view too:
+        // its drift rate also sets the motion-adaptive cadence.
         if self.debug_mode {
             if !self.dirty && !self.is_interactive(now) {
                 return Ok(());
             }
-        } else if !self.dirty
-            && !self.riding_iss()
-            && !(self.fixed_unix_seconds.is_none() && self.renderer.has_weather_animation())
-            && !self.is_interactive(now)
-            && self.renderer_clean
-            && self.presented_forward.is_some()
-        {
-            let motion_px = self.idle_motion_px(now);
-            if motion_px < IDLE_MOTION_THRESHOLD_PX {
-                let remaining = IDLE_MOTION_THRESHOLD_PX - motion_px;
-                let predicted_secs = remaining / self.motion_rate_px_per_s.max(1.0e-3);
-                self.idle_interval = Duration::from_secs_f32(predicted_secs)
-                    .clamp(IDLE_MIN_INTERVAL, IDLE_MAX_INTERVAL);
-                return Ok(());
+        } else {
+            let motion_px = self.sample_motion(now, &view, &cached);
+            if !self.dirty
+                && !self.riding_iss()
+                && !(self.fixed_unix_seconds.is_none() && self.renderer.has_weather_animation())
+                && !self.is_interactive(now)
+                && self.renderer_clean
+                && self.presented_view.is_some()
+            {
+                if motion_px < IDLE_MOTION_THRESHOLD_PX {
+                    let remaining = IDLE_MOTION_THRESHOLD_PX - motion_px;
+                    let predicted_secs = remaining / self.motion_rate_px_per_s.max(1.0e-3);
+                    self.idle_interval = Duration::from_secs_f32(predicted_secs)
+                        .clamp(IDLE_MIN_INTERVAL, IDLE_MAX_INTERVAL);
+                    return Ok(());
+                }
+                self.idle_interval = IDLE_MIN_INTERVAL;
             }
-            self.idle_interval = IDLE_MIN_INTERVAL;
         }
-        let Some(desktop) = self.desktop else {
-            return Ok(());
-        };
         let celestial = self.celestial_state;
         // The debug scene pins the Sun for Earth regression views; every other
         // body gets its own currently correct Sun against the fixed stars.
@@ -677,29 +794,10 @@ impl NativeApp {
                 celestial.moon_phase_angle_radians,
             )
         };
-        let bounds = desktop.bounds;
-        // The outputs-map scan inside focus_point and the GlobalProjection tan
-        // math run only when the cache key changes (bounds, focus-output name,
-        // or debug flag). A clean frame only compares the key, so hotplug and
-        // focus/debug changes each pay exactly one recompute.
-        let cache_current = self.cached_projection.as_ref().is_some_and(|cached| {
-            cached.bounds == bounds
-                && cached.focus_output_name == self.focus_output_name
-                && cached.debug_mode == self.debug_mode
-        });
-        if !cache_current {
-            self.refresh_projection_cache();
-        }
-        let Some(cached) = self.cached_projection.clone() else {
-            return Ok(());
-        };
-        let focus = cached.focus;
-        let (pose, projection) = match self.onboard_pose(active_seconds, active_microseconds, &cached) {
-            Some((pose, zoom)) => (pose, ProjectionParameters {
-                tan_half_fov_x: cached.params.tan_half_fov_x * zoom,
-                tan_half_fov_y: cached.params.tan_half_fov_y * zoom,
-            }),
-            None => (self.camera.pose(), cached.params),
+        let pose = view.pose;
+        let projection = ProjectionParameters {
+            tan_half_fov_x: view.tan_half_fov_x,
+            tan_half_fov_y: view.tan_half_fov_y,
         };
         let camera_distance = pose.position.length();
         // Texture review: keep the ground under the camera in daylight, the
@@ -774,14 +872,11 @@ impl NativeApp {
         self.renderer_clean = !still_dirty;
         // The frame on screen now matches the current vectors: rebase the
         // motion gate here (and only here) so skipped drift never compounds.
-        let pose = self.camera.pose();
-        self.presented_forward = Some([pose.forward.x, pose.forward.y, pose.forward.z]);
-        self.presented_distance = self.camera.distance();
+        self.presented_view = Some(view);
         let (sun_now, moon_now) = self.effective_celestial();
         self.presented_sun = sun_now;
         self.presented_moon = moon_now;
-        self.prev_forward = self.presented_forward;
-        self.prev_distance = self.presented_distance;
+        self.prev_view = Some(view);
         self.prev_sun = sun_now;
         self.prev_moon = moon_now;
         self.prev_sample_at = Some(render_started);
@@ -860,10 +955,12 @@ impl NativeApp {
     }
 
     /// Projected drift since the last present, in pixels, while updating the
-    /// drift-rate estimate from consecutive timer samples. Camera rotation
-    /// covers both slew and orbital parallax to first order; the zoom term
-    /// scales the disk radius by the fractional distance change.
-    fn idle_motion_px(&mut self, now: Instant) -> f32 {
+    /// drift-rate estimate from consecutive timer samples. Ground points are
+    /// followed from view to view, so the camera's travel counts as well as
+    /// its turn (the globe following the ISS at 500 km turns by ~7 px/s while
+    /// the ground under it streams by ~95 px/s); the Sun and Moon terms keep
+    /// the terminator and the Moon in step.
+    fn sample_motion(&mut self, now: Instant, view: &ViewSample, cached: &CachedProjection) -> f32 {
         // Chord length between (near-)unit vectors: identical to the angle
         // below ~1e-3 rad, where f32 acos(dot) loses all precision to
         // catastrophic cancellation. Per-tick drift here is ~1e-4 rad, so
@@ -874,40 +971,72 @@ impl NativeApp {
             let dz = a[2] - b[2];
             (dx * dx + dy * dy + dz * dz).sqrt()
         }
-        let pose = self.camera.pose();
-        let forward = [pose.forward.x, pose.forward.y, pose.forward.z];
-        let distance = self.camera.distance();
         let (sun, moon) = self.effective_celestial();
         let Some(ppr) = self.pixels_per_radian() else {
             // No projection yet: report matured motion so this frame presents
             // and rebases the gate.
             return IDLE_MOTION_THRESHOLD_PX;
         };
-        let disk_px = ppr * (SCENE_EARTH_RADIUS / distance.max(1.0e-5)).asin();
-        let presented = self.presented_forward.unwrap_or(forward);
-        let motion = angle(forward, presented) * ppr
-            + (distance - self.presented_distance).abs() / distance.max(1.0e-5) * disk_px
+        let presented = self.presented_view.unwrap_or(*view);
+        let motion = self.view_motion_px(&presented, view, cached)
             + angle(sun, self.presented_sun) * ppr
             + angle(moon, self.presented_moon) * ppr;
-        if let (Some(prev), Some(sampled_at)) = (self.prev_forward, self.prev_sample_at) {
+        if let (Some(prev), Some(sampled_at)) = (self.prev_view, self.prev_sample_at) {
             let dt = now.saturating_duration_since(sampled_at).as_secs_f32();
             if dt > 1.0e-3 {
-                let step = angle(forward, prev) * ppr
-                    + (distance - self.prev_distance).abs() / distance.max(1.0e-5) * disk_px
+                let step = self.view_motion_px(&prev, view, cached)
                     + angle(sun, self.prev_sun) * ppr
                     + angle(moon, self.prev_moon) * ppr;
+                // A jump (a camera command, a switch of view) is no motion to
+                // follow: past this the cadence is at its top anyway.
                 let instant = step / dt;
                 if instant.is_finite() {
+                    let instant = instant.min(2.0 * MOTION_STEP_PX * MOTION_MAX_FRAME_RATE as f32);
                     self.motion_rate_px_per_s +=
                         (instant - self.motion_rate_px_per_s) * 0.25;
                 }
             }
         }
-        self.prev_forward = Some(forward);
-        self.prev_distance = distance;
+        self.prev_view = Some(*view);
         self.prev_sun = sun;
         self.prev_moon = moon;
         self.prev_sample_at = Some(now);
+        motion
+    }
+
+    /// The largest on-screen step (physical px) from view `a` to view `b`,
+    /// over a 3x3 grid on each output.
+    fn view_motion_px(&self, a: &ViewSample, b: &ViewSample, cached: &CachedProjection) -> f32 {
+        let size = cached.bounds.size;
+        if a == b || !(size.x > 0.0 && size.y > 0.0) {
+            return 0.0;
+        }
+        let scale = self
+            .outputs
+            .values()
+            .map(|output| output.scale_factor())
+            .max()
+            .unwrap_or(1)
+            .max(1) as f32;
+        let half = size * (0.5 * scale);
+        let mut motion = 0.0_f32;
+        for rect in self.outputs.values().filter_map(OutputState::logical_rect) {
+            for fy in [0.02, 0.5, 0.98] {
+                for fx in [0.02, 0.5, 0.98] {
+                    let x = rect.origin.x + fx * rect.size.x;
+                    let y = rect.origin.y + fy * rect.size.y;
+                    let ndc = Vec2::new(
+                        2.0 * (x - cached.focus.x) / size.x,
+                        2.0 * (cached.focus.y - y) / size.y,
+                    );
+                    let step = match reprojected_ndc(a, b, ndc) {
+                        Some(moved) => ((moved.x - ndc.x) * half.x).hypot((moved.y - ndc.y) * half.y),
+                        None => 2.0 * half.x.max(half.y),
+                    };
+                    motion = motion.max(step);
+                }
+            }
+        }
         motion
     }
 
@@ -1266,7 +1395,7 @@ impl NativeApp {
             }
         };
         format!(
-            "ok running outputs={} configured={} control={} view={} exposure_ev={:.2} night_ev={:.2} iss={} iss_tle_epoch={} iss_tle_age_hours={:.1} fps={} measured_fps={} frame_ms={:.2} {} {}",
+            "ok running outputs={} configured={} control={} view={} exposure_ev={:.2} night_ev={:.2} iss={} iss_tle_epoch={} iss_tle_age_hours={:.1} fps={} measured_fps={} frame_ms={:.2} motion_px_s={:.0} {} {}",
             self.outputs.len(),
             self.x11.as_ref().map_or(self.layers.len(), x11::X11Parts::window_count),
             control,
@@ -1279,6 +1408,7 @@ impl NativeApp {
             self.current_frame_rate(),
             if self.renderer.all_outputs_suspended() { 0 } else { self.frame_cadence.measured_per_second },
             self.last_render_ms,
+            self.motion_rate_px_per_s,
             self.renderer.status_fields(),
             self.celestial_detail_fields(),
         )
@@ -2265,6 +2395,70 @@ mod tests {
             Duration::from_nanos(33_333_333)
         );
         assert_eq!(frame_interval(DEBUG_FRAME_RATE), Duration::from_millis(100));
+    }
+
+    #[test]
+    fn motion_cadence_steps_the_picture_at_most_two_pixels() {
+        // Still or slow: the mode's own rate.
+        assert_eq!(motion_frame_rate(0.0, f32::INFINITY), 0);
+        assert_eq!(motion_frame_rate(f32::NAN, f32::INFINITY), 0);
+        assert_eq!(motion_frame_rate(18.0, f32::INFINITY), 0);
+        // The ladder rung that keeps steps at 2 px or less.
+        assert_eq!(motion_frame_rate(30.0, f32::INFINITY), 15);
+        assert_eq!(motion_frame_rate(39.0, f32::INFINITY), 20);
+        // The zoomed globe following the ISS (~95 px/s).
+        assert_eq!(motion_frame_rate(95.0, f32::INFINITY), 60);
+        assert_eq!(motion_frame_rate(5000.0, f32::INFINITY), MOTION_MAX_FRAME_RATE);
+        // A heavy frame caps it at the GPU share: 12.5 ms -> 40 fps at most.
+        assert_eq!(motion_frame_rate(95.0, MOTION_GPU_SHARE * 1000.0 / 12.5), 40);
+        assert_eq!(motion_frame_rate(95.0, 9.0), 0);
+        for rate in MOTION_FRAME_RATES {
+            assert_eq!(240 % rate, 0, "{rate} fps does not divide 240 Hz");
+            assert_eq!(120 % rate, 0, "{rate} fps does not divide 120 Hz");
+        }
+    }
+
+    #[test]
+    fn view_motion_follows_the_ground_not_just_the_turn() {
+        // The globe camera at 510 km following the ISS: it turns about the
+        // Earth's centre by `turn`, looking at it.
+        let distance = SCENE_EARTH_RADIUS * 1.08;
+        let tan = 0.4;
+        let view = |angle: f32| {
+            let (sin, cos) = angle.sin_cos();
+            ViewSample {
+                pose: CameraPose {
+                    position: Vec3::new(distance * cos, distance * sin, 0.0),
+                    forward: Vec3::new(-cos, -sin, 0.0),
+                    right: Vec3::new(-sin, cos, 0.0),
+                    up: Vec3::new(0.0, 0.0, 1.0),
+                },
+                tan_half_fov_x: tan,
+                tan_half_fov_y: tan,
+            }
+        };
+        let turn = 1.0e-3_f32;
+        let (a, b) = (view(0.0), view(turn));
+        let still = reprojected_ndc(&a, &a, Vec2::new(0.3, -0.2)).unwrap();
+        assert!((still.x - 0.3).abs() < 1.0e-5 && (still.y + 0.2).abs() < 1.0e-5, "{still:?}");
+        // The ground under the camera streams by R * turn / altitude, about
+        // 12.5x the turn itself.
+        let nadir = reprojected_ndc(&a, &b, Vec2::new(0.0, 0.0)).unwrap();
+        let altitude = distance - SCENE_EARTH_RADIUS;
+        let expected = SCENE_EARTH_RADIUS * turn / (altitude * tan);
+        assert!((nadir.x.abs() - expected).abs() < 0.01 * expected, "{} vs {expected}", nadir.x);
+        assert!(nadir.y.abs() < 1.0e-5);
+        // Past the limb, the sky only turns with the camera.
+        let wide = |mut sample: ViewSample| {
+            sample.tan_half_fov_x = 3.0;
+            sample.tan_half_fov_y = 3.0;
+            sample
+        };
+        let (a, b) = (wide(a), wide(b));
+        let sky = reprojected_ndc(&a, &b, Vec2::new(0.9, 0.0)).unwrap();
+        let slope = 0.9 * 3.0_f32;
+        let expected = turn * (1.0 + slope * slope) / 3.0;
+        assert!(((sky.x - 0.9).abs() - expected).abs() < 0.02 * expected, "{} vs {expected}", sky.x - 0.9);
     }
 
     #[test]
