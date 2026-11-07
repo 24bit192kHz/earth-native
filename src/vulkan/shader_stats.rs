@@ -1,4 +1,4 @@
-//! Opt-in driver statistics for the actual Earth graphics pipeline.
+//! Opt-in driver statistics for the Earth and cloud pre-pass pipelines.
 //!
 //! SPIR-V instruction counts do not measure physical register allocation.
 //! `EARTH_NATIVE_SHADER_STATS=1` asks the driver for its compiled executable
@@ -36,7 +36,7 @@ pub(super) fn supported(instance: &Instance, physical_device: vk::PhysicalDevice
     true
 }
 
-pub(super) fn log(loader: &ash::khr::pipeline_executable_properties::Device, pipeline: vk::Pipeline) {
+pub(super) fn log(loader: &ash::khr::pipeline_executable_properties::Device, pipeline: vk::Pipeline, label: &str) {
     let info = vk::PipelineInfoKHR::default().pipeline(pipeline);
     let executables = match unsafe { loader.get_pipeline_executable_properties(&info) } {
         Ok(executables) => executables,
@@ -50,7 +50,7 @@ pub(super) fn log(loader: &ash::khr::pipeline_executable_properties::Device, pip
     }
     for (index, executable) in executables.iter().enumerate() {
         let name = executable.name_as_c_str().map(|name| name.to_string_lossy()).unwrap_or_default();
-        eprintln!("earth-native: shader-stats pipeline=earth_textured executable={index} name={name:?} stages=0x{:x} subgroup_size={}",
+        eprintln!("earth-native: shader-stats pipeline={label} executable={index} name={name:?} stages=0x{:x} subgroup_size={}",
             executable.stages.as_raw(), executable.subgroup_size);
         let info = vk::PipelineExecutableInfoKHR::default().pipeline(pipeline).executable_index(index as u32);
         let statistics = match unsafe { loader.get_pipeline_executable_statistics(&info) } {
@@ -76,7 +76,7 @@ pub(super) fn log(loader: &ash::khr::pipeline_executable_properties::Device, pip
                     _ => "unknown-format".to_owned(),
                 }
             };
-            eprintln!("earth-native: shader-stats executable={index} statistic={name:?} value={value} description={description:?}");
+            eprintln!("earth-native: shader-stats pipeline={label} executable={index} statistic={name:?} value={value} description={description:?}");
         }
     }
 }

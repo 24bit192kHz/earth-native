@@ -33,9 +33,11 @@ use crate::{
     },
 };
 
+mod cloud_layer;
 mod post;
 mod shader_stats;
 
+use cloud_layer::{CloudLayer, CloudLayerShared, CLOUD_BAKE_FORMAT, CLOUD_LAYER_FORMATS};
 use post::{HdrTarget, PostFrame, PostPipeline, HDR_FORMAT};
 
 pub type RendererResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -86,6 +88,9 @@ const VT_BUDGET_ENV: &str = "EARTH_NATIVE_EARTHVT_BUDGET_MB";
 // ISS view at 3440x1440 (the 0.6 km one 16 MB), so 24 MB ran full; 40 keeps
 // headroom for ISS motion for ~32 MiB more video memory than 24.
 const VT_DEFAULT_BUDGET_MB: u32 = 40;
+/// Pixels coarser than this (km at the clouds) never take the cloud volume
+/// (shaders/cloud_volume.glsl VOLUME_FAR_KM): without one in view no bake.
+const CLOUD_VOLUME_FAR_KM: f32 = 0.15;
 // 48 MB (345 tiles of 139 KB): a zoomed night view over a dense lamp field
 // on both monitors wanted 296 tiles, past the 172 of 24 MB.
 const STATIC_VT_DEFAULT_BUDGET_MB: u64 = 48;
@@ -94,9 +99,10 @@ const STATIC_VT_BUDGET_ENV: &str = "EARTH_NATIVE_STATIC_VT_BUDGET_MB";
 const VT_ATLAS_SIZE: u32 = PADDED_TILE_SIZE;
 const VT_DEFAULT_SLOT_BUDGET: u32 = 64;
 const DEBUG_CAPTURE_INTERVAL: Duration = Duration::from_secs(1);
-// GPU frame timing: three timestamp queries per output (frame top, after the
-// star draw, after the Earth draw), addressed by output id in a shared pool.
-const TIMESTAMP_QUERIES_PER_OUTPUT: u32 = 4;
+// GPU frame timing: five timestamp queries per output (frame top, after the
+// cloud pre-pass, after the star draw, after the Earth draw and its meter,
+// after the camera stage), addressed by output id in a shared pool.
+const TIMESTAMP_QUERIES_PER_OUTPUT: u32 = 5;
 const TIMESTAMP_OUTPUT_SLOTS: u32 = 32;
 // GPU timing is a diagnostics side channel for the status line, sampled once
 // every N presented frames per output instead of every frame.
@@ -944,6 +950,14 @@ struct Pipeline {
     earth_procedural: vk::Pipeline,
     earth_textured: vk::Pipeline,
     meter: MeterPipelines,
+    /// Set 2 of `layout` and the cloud pre-pass drawn before the scene
+    /// (shaders/cloud_layer.frag) into each output's CloudLayer.
+    cloud_shared: CloudLayerShared,
+    cloud_layer: vk::Pipeline,
+    /// The pre-pass with the zoomed cloud volume (specialised in), drawn
+    /// after its bake (shaders/cloud_bake.frag).
+    cloud_layer_volume: vk::Pipeline,
+    cloud_bake: vk::Pipeline,
     /// One additive quad per catalogue star, with its own push-constant block.
     star_points_layout: vk::PipelineLayout,
     star_points: vk::Pipeline,
@@ -1835,10 +1849,10 @@ struct OutputTarget {
     capture_supported: bool,
     // Slot in DeviceState::timestamp_pool owned by this output.
     query_base: u32,
-    // Raw ticks from the last completed frame: [frame top, after star draw,
-    // after Earth draw]. Multiply by DeviceState::timestamp_period_ns.
-    /// Frame top, after stars, after the Earth, after the camera stage.
-    last_gpu_ticks: [u64; 4],
+    /// Raw ticks from the last completed frame: frame top, after the cloud
+    /// pre-pass, after stars, after the Earth, after the camera stage.
+    /// Multiply by DeviceState::timestamp_period_ns.
+    last_gpu_ticks: [u64; 5],
     // Sample every N submissions, read after that submission's fence signals.
     query_clock: u32,
     query_pending: bool,
@@ -1846,6 +1860,8 @@ struct OutputTarget {
     /// Scene-referred radiance target of the camera stage (created on first
     /// render, once the pipeline exists; rebuilt with the extent).
     hdr: Option<HdrTarget>,
+    /// The cloud pre-pass's layer at the scene raster (rebuilt with it).
+    cloud: Option<CloudLayer>,
     /// Exposure metering of the last completed frame.
     last_meter: Option<post::MeterReading>,
 }
@@ -2297,24 +2313,26 @@ impl Renderer {
         let channels = self.channels_label.as_str();
         let vt_bytes = self.vt_streamer.as_ref().map(|streamer| streamer.residency().resident_bytes()).unwrap_or(0);
         // GPU frame timing from the timestamp queries, summed over outputs
-        // (each renders its own frame): stars, Earth, camera stage (mip
-        // pyramid, glare, tone curve).
-        let (gpu_total_ms, gpu_star_ms, gpu_earth_ms, gpu_post_ms) = match self.device.as_ref() {
+        // (each renders its own frame): cloud pre-pass, stars, Earth, camera
+        // stage (mip pyramid, glare, tone curve). The total counts the
+        // pre-pass, which took over work the Earth pass did before.
+        let (gpu_total_ms, gpu_cloud_ms, gpu_star_ms, gpu_earth_ms, gpu_post_ms) = match self.device.as_ref() {
             Some(device) => {
-                let mut ticks = [0u64; 3];
+                let mut ticks = [0u64; 4];
                 for target in self.outputs.values() {
-                    let [top, after_stars, after_earth, after_post] = target.last_gpu_ticks;
-                    if after_post > after_earth && after_earth >= after_stars && after_stars >= top {
-                        ticks[0] += after_stars - top;
-                        ticks[1] += after_earth - after_stars;
-                        ticks[2] += after_post - after_earth;
+                    let [top, after_cloud, after_stars, after_earth, after_post] = target.last_gpu_ticks;
+                    if after_post > after_earth && after_earth >= after_stars && after_stars >= after_cloud && after_cloud >= top {
+                        ticks[0] += after_cloud - top;
+                        ticks[1] += after_stars - after_cloud;
+                        ticks[2] += after_earth - after_stars;
+                        ticks[3] += after_post - after_earth;
                     }
                 }
                 let period = f64::from(device.timestamp_period_ns) / 1_000_000.0;
-                let [star, earth, post] = ticks.map(|value| value as f64 * period);
-                (star + earth + post, star, earth, post)
+                let [cloud, star, earth, post] = ticks.map(|value| value as f64 * period);
+                (cloud + star + earth + post, cloud, star, earth, post)
             }
-            None => (0.0, 0.0, 0.0, 0.0),
+            None => (0.0, 0.0, 0.0, 0.0, 0.0),
         };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
         let weather = self.weather.as_ref().map(|state| format!("{} weather_utc={} weather_age_hours={:.1} aurora=NOAA-OVATION aurora_utc={} lightning=simulated",
@@ -2334,7 +2352,7 @@ impl Renderer {
             Some(state) if state.live_clouds(now).is_some() && state.live_sea_ice(now) => "OSI-SAF",
             _ => "none",
         };
-        format!("vt_tiles={} static_tiles={} suspended_outputs={} body={} quality={} hdr={} stars={} textures={textures} clouds={clouds} aerosol={aerosol} sea_ice={sea_ice} star_map=reference weather={weather} vt_vram_mb={:.1} channels={channels} gpu_ms={gpu_total_ms:.2}(star={gpu_star_ms:.2},earth={gpu_earth_ms:.2},post={gpu_post_ms:.2})", self.vt_wanted_tiles.0, self.vt_wanted_tiles.1, self.outputs.keys().filter(|id| self.suspended_outputs.contains(id)).count(), self.current_body.name(), self.render_quality.name(), "swapchain-sdr", self.star_format, vt_bytes as f64 / (1024.0 * 1024.0))
+        format!("vt_tiles={} static_tiles={} suspended_outputs={} body={} quality={} hdr={} stars={} textures={textures} clouds={clouds} aerosol={aerosol} sea_ice={sea_ice} star_map=reference weather={weather} vt_vram_mb={:.1} channels={channels} gpu_ms={gpu_total_ms:.2}(star={gpu_star_ms:.2},earth={gpu_earth_ms:.2},post={gpu_post_ms:.2}) gpu_cloud_ms={gpu_cloud_ms:.2}", self.vt_wanted_tiles.0, self.vt_wanted_tiles.1, self.outputs.keys().filter(|id| self.suspended_outputs.contains(id)).count(), self.current_body.name(), self.render_quality.name(), "swapchain-sdr", self.star_format, vt_bytes as f64 / (1024.0 * 1024.0))
     }
 
     pub unsafe fn configure_output(
@@ -3189,7 +3207,10 @@ impl Renderer {
         let night_log = self.night_emission.as_ref().is_some_and(NightEmissionPreview::log_radiance);
         let pipeline = Pipeline::create(&device.device, color_format, device.shader_stats.is_some(), night_log)?;
         if let Some(loader) = &device.shader_stats {
-            shader_stats::log(loader, pipeline.earth_textured);
+            shader_stats::log(loader, pipeline.earth_textured, "earth_textured");
+            shader_stats::log(loader, pipeline.cloud_layer, "cloud_layer");
+            shader_stats::log(loader, pipeline.cloud_layer_volume, "cloud_layer_volume");
+            shader_stats::log(loader, pipeline.cloud_bake, "cloud_bake");
         }
         let star_resources = StarTextureResources {
             memory_properties,
@@ -3858,11 +3879,41 @@ impl Pipeline {
                 return Err(error.into());
             }
         };
+        // Freed on every early return below unless handed to the Pipeline.
+        struct SharedGuard<'a> {
+            device: &'a Device,
+            shared: Option<CloudLayerShared>,
+        }
+        impl Drop for SharedGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(shared) = self.shared.take() {
+                    unsafe { shared.destroy(self.device) };
+                }
+            }
+        }
+        let mut cloud_shared = match CloudLayerShared::create(device) {
+            Ok(shared) => SharedGuard { device, shared: Some(shared) },
+            Err(error) => {
+                unsafe {
+                    device.destroy_shader_module(vertex_module, None);
+                    device.destroy_shader_module(stars_procedural_module, None);
+                    device.destroy_shader_module(stars_textured_module, None);
+                    device.destroy_shader_module(earth_module, None);
+                    device.destroy_shader_module(earth_textured_module, None);
+                    device.destroy_descriptor_pool(vt_descriptor_pool, None);
+                    device.destroy_descriptor_set_layout(vt_descriptor_set_layout, None);
+                    device.destroy_descriptor_pool(star_descriptor_pool, None);
+                    device.destroy_descriptor_set_layout(star_descriptor_set_layout, None);
+                }
+                return Err(error);
+            }
+        };
         let push_constants = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::FRAGMENT)
             .offset(0)
             .size(size_of::<ShaderFrame>() as u32)];
-        let set_layouts = [star_descriptor_set_layout, vt_descriptor_set_layout];
+        let cloud_set_layout = cloud_shared.shared.as_ref().map_or(vk::DescriptorSetLayout::null(), |shared| shared.set_layout);
+        let set_layouts = [star_descriptor_set_layout, vt_descriptor_set_layout, cloud_set_layout];
         let layout_info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&set_layouts)
             .push_constant_ranges(&push_constants);
@@ -4045,7 +4096,7 @@ impl Pipeline {
                 return Err(error);
             }
         };
-        Ok(Self {
+        let mut pipeline = Self {
             post,
             star_points_layout,
             star_points,
@@ -4060,12 +4111,39 @@ impl Pipeline {
             earth_procedural,
             earth_textured,
             meter,
-        })
+            cloud_shared: cloud_shared.shared.take().expect("cloud layer set created above"),
+            cloud_layer: vk::Pipeline::null(),
+            cloud_layer_volume: vk::Pipeline::null(),
+            cloud_bake: vk::Pipeline::null(),
+        };
+        let layer_code = include_bytes!(concat!(env!("OUT_DIR"), "/cloud_layer.frag.spv"));
+        let bake_code = include_bytes!(concat!(env!("OUT_DIR"), "/cloud_bake.frag.spv"));
+        let created = create_cloud_pipeline(device, layout, capture_statistics, layer_code, &CLOUD_LAYER_FORMATS, 0)
+            .and_then(|cloud_layer| {
+                pipeline.cloud_layer = cloud_layer;
+                create_cloud_pipeline(device, layout, capture_statistics, layer_code, &CLOUD_LAYER_FORMATS, 1)
+            })
+            .and_then(|cloud_layer_volume| {
+                pipeline.cloud_layer_volume = cloud_layer_volume;
+                create_cloud_pipeline(device, layout, capture_statistics, bake_code, &[CLOUD_BAKE_FORMAT], 0)
+            });
+        match created {
+            Ok(cloud_bake) => pipeline.cloud_bake = cloud_bake,
+            Err(error) => {
+                unsafe { pipeline.destroy(device) };
+                return Err(error);
+            }
+        }
+        Ok(pipeline)
     }
 
     unsafe fn destroy(&self, device: &Device) {
         self.post.destroy(device);
         self.meter.destroy(device);
+        device.destroy_pipeline(self.cloud_layer, None);
+        device.destroy_pipeline(self.cloud_layer_volume, None);
+        device.destroy_pipeline(self.cloud_bake, None);
+        self.cloud_shared.destroy(device);
         device.destroy_pipeline(self.stars_procedural, None);
         device.destroy_pipeline(self.stars_textured, None);
         device.destroy_pipeline(self.earth_procedural, None);
@@ -4087,6 +4165,93 @@ enum Blend {
     /// Dual-source: premultiplied radiance plus per-channel transmittance of
     /// what lies behind (the air reddens the Sun and stars it covers).
     Transmittance,
+}
+
+/// The cloud pre-pass and the volume's bake: the Earth's full-screen
+/// triangle with the shared layout (they read sets 0 and 1 as the Earth
+/// pass does), writing their attachments opaque. `volume` is constant_id 0
+/// (cloud_volume.glsl VOLUME_PIPELINE).
+fn create_cloud_pipeline(
+    device: &Device,
+    layout: vk::PipelineLayout,
+    capture_statistics: bool,
+    fragment_spv: &[u8],
+    formats: &[vk::Format],
+    volume: i32,
+) -> RendererResult<vk::Pipeline> {
+    let vertex_code = read_spv(&mut Cursor::new(include_bytes!(concat!(env!("OUT_DIR"), "/earth.vert.spv"))))?;
+    let fragment_code = read_spv(&mut Cursor::new(fragment_spv))?;
+    unsafe {
+        let vertex = device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&vertex_code), None)?;
+        let fragment = match device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&fragment_code), None) {
+            Ok(module) => module,
+            Err(error) => {
+                device.destroy_shader_module(vertex, None);
+                return Err(error.into());
+            }
+        };
+        let entry_name = CString::new("main")?;
+        let entries = [vk::SpecializationMapEntry::default().constant_id(0).offset(0).size(4)];
+        let data = volume.to_ne_bytes();
+        let specialization = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vertex)
+                .name(&entry_name),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(fragment)
+                .name(&entry_name)
+                .specialization_info(&specialization),
+        ];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            .line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let attachment = vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(false)
+            .color_write_mask(vk::ColorComponentFlags::RGBA);
+        let color_attachments = vec![attachment; formats.len()];
+        let color_blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&color_attachments);
+        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+        let mut rendering_info = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(formats);
+        let pipeline_info = [vk::GraphicsPipelineCreateInfo::default()
+            .flags(if capture_statistics { vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR } else { vk::PipelineCreateFlags::empty() })
+            .push_next(&mut rendering_info)
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&rasterization)
+            .multisample_state(&multisample)
+            .color_blend_state(&color_blend)
+            .dynamic_state(&dynamic_state)
+            .layout(layout)
+            .render_pass(vk::RenderPass::null())];
+        let created = device.create_graphics_pipelines(vk::PipelineCache::null(), &pipeline_info, None);
+        device.destroy_shader_module(vertex, None);
+        device.destroy_shader_module(fragment, None);
+        match created {
+            Ok(mut pipelines) => Ok(pipelines.remove(0)),
+            Err((pipelines, error)) => {
+                for pipeline in pipelines {
+                    device.destroy_pipeline(pipeline, None);
+                }
+                Err(error.into())
+            }
+        }
+    }
 }
 
 /// Layout (star texture set + `StarFrame` push constants) and additive
@@ -6664,7 +6829,7 @@ impl OutputTarget {
             output_name: debug_output_name.unwrap_or("output").to_owned(),
             capture_supported,
             query_base: 0,
-            last_gpu_ticks: [0; 4],
+            last_gpu_ticks: [0; 5],
             // Presented-frame counter; queries are written+read only when
             // `query_clock % TIMESTAMP_SAMPLE_EVERY == 0`, otherwise the last
             // sample is reused by status_fields.
@@ -6672,6 +6837,7 @@ impl OutputTarget {
             query_pending: false,
             slow_waits: SlowWaitTracker::default(),
             hdr: None,
+            cloud: None,
             last_meter: None,
         })
     }
@@ -6759,6 +6925,12 @@ impl OutputTarget {
                 self.hdr = Some(HdrTarget::create(&device.device, device.memory_properties, &pipeline.post, self.scene_extent)?);
                 self.last_meter = None;
             }
+            if self.cloud.as_ref().map(|cloud| cloud.extent) != Some(self.scene_extent) {
+                if let Some(old) = self.cloud.take() {
+                    old.destroy(&device.device);
+                }
+                self.cloud = Some(CloudLayer::create(&device.device, device.memory_properties, &pipeline.cloud_shared, self.scene_extent)?);
+            }
             let hdr = self.hdr.as_ref().expect("HDR target created above");
             // Non-blocking acquire: timeout 0 polls the compositor for an
             // image without stalling the render thread or churning the
@@ -6836,6 +7008,89 @@ impl OutputTarget {
                 .level_count(1)
                 .base_array_layer(0)
                 .layer_count(1);
+            let mut shader_frame = ShaderFrame::from_uniforms(uniforms, self.viewport, body_selector);
+            scale_scene_coordinates(&mut shader_frame, self.extent, self.scene_extent);
+            // The otherwise unused .w lane carries the camera pre-exposure.
+            shader_frame.camera_position_distance[3] = camera.preexposure;
+            shader_frame.material_state[1] = night_lane(shader_frame.material_state[1], camera.night_ev, camera.preexposure);
+            // The aurora rides on the night gain; it keeps its display brightness.
+            shader_frame.material_state[2] *= aurora_display_gain(nadir_moonlight(&shader_frame))
+                * aurora_night_compensation(camera.night_ev, camera.preexposure);
+            let viewport = [vk::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: self.scene_extent.width as f32,
+                height: self.scene_extent.height as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            }];
+            // The cloud pre-pass, over the Earth's own scissor, before every
+            // textured Earth draw: that pipeline reads its cloud shadows
+            // from set 2 (the meter's draws work theirs out inline).
+            let earth_scissor = self.earth_scissor(uniforms, body_selector)
+                .map(|output_scissor| (output_scissor, scaled_render_scissor(output_scissor, self.extent, self.scene_extent)));
+            let textured_sets = match (device.day_color_textures.as_ref(), device.virtual_texture.as_ref()) {
+                (Some(textures), Some(virtual_texture)) if body_selector < 1.0 => Some([textures.descriptor_set, virtual_texture.descriptor_set]),
+                _ => None,
+            };
+            let cloud_set = match (self.cloud.as_mut(), textured_sets, earth_scissor) {
+                (Some(cloud), Some(sets), Some((_, scissor))) => {
+                    let material_bits = shader_frame.material_state[0] as u32;
+                    // Close enough for the cloud volume (cloud_volume.glsl
+                    // VOLUME_FAR_KM) somewhere in view: the pixel under the
+                    // camera is the finest one can be.
+                    let [x, y, z, _] = shader_frame.camera_position_distance;
+                    let altitude_km = ((x * x + y * y + z * z).sqrt() / REFERENCE_SURFACE_RADIUS - 1.0) * crate::atmosphere::EARTH_RADIUS_KM;
+                    let nadir_pixel_km = (altitude_km - 1.0).max(0.0) * 2.0 * shader_frame.projection_tangents[0]
+                        / shader_frame.canvas_rect[2].max(1.0);
+                    let volume = nadir_pixel_km < CLOUD_VOLUME_FAR_KM && material_bits & 4 != 0 && material_bits & 32 == 0;
+                    let set_bytes = |frame: &ShaderFrame| std::slice::from_raw_parts(
+                        (frame as *const ShaderFrame).cast::<u8>(),
+                        size_of::<ShaderFrame>(),
+                    ).to_vec();
+                    let volume_baked = volume && cloud.ensure_bake(&device.device, device.memory_properties).is_ok();
+                    let bytes = set_bytes(&shader_frame);
+                    device.device.cmd_bind_descriptor_sets(
+                        command_buffer,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        pipeline.layout,
+                        0,
+                        &[sets[0], sets[1], cloud.descriptor_set],
+                        &[],
+                    );
+                    device.device.cmd_push_constants(command_buffer, pipeline.layout, vk::ShaderStageFlags::FRAGMENT, 0, &bytes);
+                    if volume_baked {
+                        cloud.record_bake_begin(&device.device, command_buffer);
+                        let bake = cloud.bake_extent;
+                        device.device.cmd_set_viewport(command_buffer, 0, &[vk::Viewport {
+                            x: 0.0, y: 0.0, width: bake.width as f32, height: bake.height as f32, min_depth: 0.0, max_depth: 1.0,
+                        }]);
+                        device.device.cmd_set_scissor(command_buffer, 0, &[vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: bake }]);
+                        device.device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipeline.cloud_bake);
+                        device.device.cmd_draw(command_buffer, 3, 1, 0, 0);
+                        cloud.record_bake_end(&device.device, command_buffer);
+                    } else {
+                        cloud.record_bake_idle(&device.device, command_buffer);
+                    }
+                    cloud.record_begin(&device.device, command_buffer);
+                    device.device.cmd_set_viewport(command_buffer, 0, &viewport);
+                    device.device.cmd_set_scissor(command_buffer, 0, &[scissor]);
+                    let layer_pipeline = if volume_baked { pipeline.cloud_layer_volume } else { pipeline.cloud_layer };
+                    device.device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, layer_pipeline);
+                    device.device.cmd_draw(command_buffer, 3, 1, 0, 0);
+                    cloud.record_end(&device.device, command_buffer);
+                    Some(cloud.descriptor_set)
+                }
+                _ => None,
+            };
+            if sample_gpu {
+                device.device.cmd_write_timestamp(
+                    command_buffer,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    device.timestamp_pool,
+                    self.query_base + 1,
+                );
+            }
             hdr.record_begin(&device.device, command_buffer);
             // The opaque star pass overwrites every pixel of the scene target,
             // so the prior contents are never read; DONT_CARE skips a
@@ -6856,26 +7111,10 @@ impl OutputTarget {
             device
                 .device
                 .cmd_begin_rendering(command_buffer, &rendering_info);
-            let viewport = [vk::Viewport {
-                x: 0.0,
-                y: 0.0,
-                width: self.scene_extent.width as f32,
-                height: self.scene_extent.height as f32,
-                min_depth: 0.0,
-                max_depth: 1.0,
-            }];
             let scissor = [vk::Rect2D {
                 offset: vk::Offset2D { x: 0, y: 0 },
                 extent: self.scene_extent,
             }];
-            let mut shader_frame = ShaderFrame::from_uniforms(uniforms, self.viewport, body_selector);
-            scale_scene_coordinates(&mut shader_frame, self.extent, self.scene_extent);
-            // The otherwise unused .w lane carries the camera pre-exposure.
-            shader_frame.camera_position_distance[3] = camera.preexposure;
-            shader_frame.material_state[1] = night_lane(shader_frame.material_state[1], camera.night_ev, camera.preexposure);
-            // The aurora rides on the night gain; it keeps its display brightness.
-            shader_frame.material_state[2] *= aurora_display_gain(nadir_moonlight(&shader_frame))
-                * aurora_night_compensation(camera.night_ev, camera.preexposure);
             let bytes = std::slice::from_raw_parts(
                 (&shader_frame as *const ShaderFrame).cast::<u8>(),
                 size_of::<ShaderFrame>(),
@@ -6959,29 +7198,23 @@ impl OutputTarget {
                     command_buffer,
                     vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
                     device.timestamp_pool,
-                    self.query_base + 1,
+                    self.query_base + 2,
                 );
             }
             let mut meter_draw = None;
-            if let Some(output_scissor) = self.earth_scissor(uniforms, body_selector) {
-                let earth_scissor = scaled_render_scissor(output_scissor, self.extent, self.scene_extent);
+            if let Some((output_scissor, earth_scissor)) = earth_scissor {
                 device
                     .device
                     .cmd_set_scissor(command_buffer, 0, &[earth_scissor]);
-                let earth_pipeline = if body_selector >= 1.0 {
-                    // Jupiter has no virtual-texture bundle; always render the
-                    // procedural gas-giant material.
-                    pipeline.earth_procedural
-                } else if let (Some(textures), Some(virtual_texture)) = (
-                    device.day_color_textures.as_ref(),
-                    device.virtual_texture.as_ref(),
-                ) {
+                // Jupiter has no virtual-texture bundle and renders the
+                // procedural gas-giant material, as does a missing bundle.
+                let earth_pipeline = if let (Some([textures, virtual_texture]), Some(cloud)) = (textured_sets, cloud_set) {
                     device.device.cmd_bind_descriptor_sets(
                         command_buffer,
                         vk::PipelineBindPoint::GRAPHICS,
                         pipeline.layout,
                         0,
-                        &[textures.descriptor_set, virtual_texture.descriptor_set],
+                        &[textures, virtual_texture, cloud],
                         &[],
                     );
                     pipeline.earth_textured
@@ -7036,7 +7269,7 @@ impl OutputTarget {
                     command_buffer,
                     vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
                     device.timestamp_pool,
-                    self.query_base + 2,
+                    self.query_base + 3,
                 );
             }
             hdr.record_resolve(&device.device, command_buffer);
@@ -7106,7 +7339,7 @@ impl OutputTarget {
                     command_buffer,
                     vk::PipelineStageFlags::BOTTOM_OF_PIPE,
                     device.timestamp_pool,
-                    self.query_base + 3,
+                    self.query_base + 4,
                 );
             }
             if let Some(capture_buffer) = capture_buffer {
@@ -7326,6 +7559,9 @@ impl OutputTarget {
         }
         if let Some(hdr) = self.hdr.as_ref() {
             hdr.destroy(device);
+        }
+        if let Some(cloud) = self.cloud.as_ref() {
+            cloud.destroy(device);
         }
         device.destroy_fence(self.in_flight, None);
         device.destroy_semaphore(self.image_available, None);
@@ -7772,9 +8008,52 @@ mod tests {
             Some(PathBuf::from("/r/weather-files/clouds_texture-clouds-props.bgra")));
     }
 
+    /// earth_textured.frag with its cloud model included, as glslc sees it.
+    fn earth_with_includes() -> String {
+        include_str!("../shaders/earth_textured.frag")
+            .replace("#include \"cloud_model.glsl\"", include_str!("../shaders/cloud_model.glsl"))
+    }
+
+    #[test]
+    fn cloud_passes_share_the_earth_pass_constants_and_model() {
+        let earth = include_str!("../shaders/earth_textured.frag");
+        let constant = |source: &str, name: &str| -> String {
+            let start = source.find(&format!("const {name}")).unwrap_or_else(|| panic!("{name} missing"));
+            source[start..start + source[start..].find(';').unwrap()].to_owned()
+        };
+        for shader in [include_str!("../shaders/cloud_layer.frag"), include_str!("../shaders/cloud_bake.frag")] {
+            assert!(shader.contains("#include \"cloud_model.glsl\""));
+            assert!(shader.contains("#include \"cloud_volume.glsl\""));
+            for name in ["float surface_radius", "float KM_PER_UNIT", "float R_GROUND", "float inv_two_pi", "float inv_pi"] {
+                assert_eq!(constant(shader, name), constant(earth, name), "{name}");
+            }
+            // The push constants are the Earth pass's ShaderFrame.
+            let block = |source: &str| {
+                let start = source.find("uniform FrameData {").unwrap();
+                source[start..start + source[start..].find("} frame;").unwrap()]
+                    .lines().map(|line| line.split("//").next().unwrap().trim().to_owned())
+                    .filter(|line| !line.is_empty()).collect::<Vec<_>>()
+            };
+            assert_eq!(block(shader), block(earth));
+        }
+        let layer = include_str!("../shaders/cloud_layer.frag");
+        for name in ["float cloud_radius", "vec3 RAYLEIGH_SCATTERING", "vec3 AEROSOL_EXTINCTION",
+                     "float AEROSOL_ALBEDO", "float AEROSOL_SCALE", "float AEROSOL_G", "float PI"] {
+            assert_eq!(constant(layer, name), constant(earth, name), "{name}");
+        }
+        // The bake's grid and the pre-pass's reads of it agree with the
+        // renderer's sizing and its far-view cut-off.
+        let volume = include_str!("../shaders/cloud_volume.glsl");
+        assert!(volume.contains("const float BAKE_MARGIN = 0.25;"));
+        assert!(volume.contains(&format!("const float VOLUME_FAR_KM = {CLOUD_VOLUME_FAR_KM};")));
+        let extent = cloud_layer::bake_extent(vk::Extent2D { width: 3440, height: 1440 });
+        assert_eq!((extent.width, extent.height), (2580, 1080));
+    }
+
     #[test]
     fn clouds_come_from_imagery_and_stars_are_independent_of_weather() {
-        let earth = include_str!("../shaders/earth_textured.frag");
+        let earth = earth_with_includes();
+        let earth = earth.as_str();
         let cloud_start = earth.find("float sample_cloud_density(").unwrap();
         let cloud_end = earth[cloud_start..].find("float city_signal_at(").unwrap() + cloud_start;
         // Model weather fields drive lightning only; clouds come from observed
