@@ -377,7 +377,7 @@ void main() {
             vec3 albedo = bodies.companion.colour.rgb * true_albedo;
             if (mod(floor(flags / 4.0), 2.0) > 0.5) {
                 vec3 map = textureGrad(companion_texture, uv, uv_dx, uv_dy).rgb;
-                float map_mean = dot(textureLod(companion_texture, vec2(0.5), 12.0).rgb, vec3(0.2126, 0.7152, 0.0722));
+                float map_mean = dot(map_whole_mean(companion_texture), vec3(0.2126, 0.7152, 0.0722));
                 albedo = map * (true_albedo / max(map_mean, 0.02));
                 if (mod(floor(flags / 2.0), 2.0) > 0.5) {
                     // Ice giants: their true colour, half the map's banding.

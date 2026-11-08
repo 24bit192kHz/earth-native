@@ -29,6 +29,7 @@ Card {
         elide: Text.ElideRight
     }
     Text {
+        visible: !root.here.body
         width: parent.width
         text: Fmt.coord(root.here.lat, root.here.lon)
             + (Fmt.isNum(root.here.place_km) && root.here.place ? "  " + Fmt.num(root.here.place_km, 0) + " km from " + root.here.place : "")
@@ -38,6 +39,7 @@ Card {
         elide: Text.ElideRight
     }
     Text {
+        visible: !root.here.body
         width: parent.width
         text: "local " + (root.here.local_time || "--") + "  " + Fmt.utcOffset(root.here.utc_offset_h)
         color: Theme.ink
@@ -46,6 +48,7 @@ Card {
         elide: Text.ElideRight
     }
     Text {
+        visible: !root.here.body
         width: parent.width
         text: "sun " + Fmt.sunText(root.here.sun_elev)
         color: Theme.dim
@@ -54,6 +57,7 @@ Card {
         elide: Text.ElideRight
     }
     Text {
+        visible: !root.here.body
         width: parent.width
         text: "cloud " + Fmt.pct(root.cloud.cover) + "  top " + Fmt.num(root.cloud.top_km, 1)
             + " km  ice " + Fmt.num(root.cloud.ice, 1)
@@ -64,8 +68,10 @@ Card {
     }
     Text {
         width: parent.width
-        text: "cam " + Fmt.coord(root.cam.lat, root.cam.lon) + "  " + Fmt.num(root.cam.alt_km, 0)
-            + " km  hdg " + Fmt.num(root.cam.heading, 0) + "°"
+        text: root.here.body
+            ? "alt " + Fmt.num(root.cam.alt_km, 0) + " km"
+            : "cam " + Fmt.coord(root.cam.lat, root.cam.lon) + "  " + Fmt.num(root.cam.alt_km, 0)
+                + " km  hdg " + Fmt.num(root.cam.heading, 0) + "°"
         color: Theme.dim
         font.family: Theme.mono
         font.pixelSize: Theme.fontSmall

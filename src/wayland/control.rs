@@ -1079,6 +1079,12 @@ impl NativeApp {
     }
 
     fn here_json(&mut self, lat: f64, lon: f64) -> Value {
+        // Everything below (places, zones, weather) is about the Earth.
+        let body = self.renderer.body();
+        if body != crate::body::Body::Earth {
+            let info = body.info();
+            return json!({"body": body.name(), "place": info.display, "kind": format!("{:?}", body.kind()).to_lowercase()});
+        }
         let scene = self.scene_unix();
         let view_km = self.view_km();
         let describe = self.gazetteer.as_ref().map(|g| g.describe(lat, lon, view_km));
@@ -1150,7 +1156,8 @@ impl NativeApp {
         let pitch = -(f.dot(up)).clamp(-1.0, 1.0).asin().to_degrees();
         let focus_w = self.cached_projection.as_ref().map_or(1.0, |c| c.focus_size.x / c.bounds.size.x);
         let fov = 2.0 * (view.tan_half_fov_x * focus_w).atan().to_degrees();
-        json!({"lat": lat, "lon": lon, "alt_km": (r / SCENE_EARTH_RADIUS - 1.0) * EARTH_EQUATORIAL_RADIUS_KM as f32,
+        let radius_km = self.renderer.body().info().radii_km[0] as f32;
+        json!({"lat": lat, "lon": lon, "alt_km": (r / SCENE_EARTH_RADIUS - 1.0) * radius_km,
                "heading": heading, "pitch": pitch, "fov": fov, "distance_re": r / SCENE_EARTH_RADIUS})
     }
 

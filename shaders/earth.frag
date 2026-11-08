@@ -157,7 +157,7 @@ vec3 planet_textured(vec3 normal, vec2 uv, vec2 planet_dx, vec2 planet_dy, vec3 
     // its geometric albedo p (NASA) and its photometric law, A = p (2k + 1)
     // / 2 for Minnaert's k (Lambert: 1.5 p), A = p for the Lommel-Seeliger
     // regolith of Mercury (as the Moon's map is scaled, stars_textured.frag).
-    float map_mean = dot(textureLod(planet_texture, vec2(0.5), 12.0).rgb, vec3(0.2126, 0.7152, 0.0722));
+    float map_mean = dot(map_whole_mean(planet_texture), vec3(0.2126, 0.7152, 0.0722));
     float true_albedo = body == 1 ? 0.538 * 1.4 : body == 2 ? 0.142 : body == 3 ? 0.170 * 1.25
         : body == 4 ? 0.499 * 1.4 : body == 5 ? 0.689 * 1.3 : body == 6 ? 0.488 * 1.35
         : body == 7 ? 0.442 * 1.35 : 0.12;
@@ -252,7 +252,7 @@ vec3 generic_body(vec3 normal, vec2 uv, vec2 planet_dx, vec2 planet_dy, vec3 sun
     vec3 albedo = tint * true_albedo;
     if (bodies.drawn.look.x > 0.5) {
         vec3 map = textureGrad(planet_texture, uv, planet_dx, planet_dy).rgb;
-        vec3 whole = textureLod(planet_texture, vec2(0.5), 12.0).rgb;
+        vec3 whole = map_whole_mean(planet_texture);
         float map_mean = dot(whole, vec3(0.2126, 0.7152, 0.0722));
         albedo = map * (true_albedo / max(map_mean, 0.02));
         // A grey mosaic (most moons: single-filter or clear) takes the
@@ -425,7 +425,7 @@ void main() {
                     * occluder_visibility(surface, sun);
                 if (bodies.drawn.shine.w > 0.0) {
                     vec3 albedo = textureGrad(planet_texture, planet_uv, planet_dx, planet_dy).rgb;
-                    float map_mean = dot(textureLod(planet_texture, vec2(0.5), 12.0).rgb, vec3(0.2126, 0.7152, 0.0722));
+                    float map_mean = dot(map_whole_mean(planet_texture), vec3(0.2126, 0.7152, 0.0722));
                     colour += albedo * (0.12 / max(map_mean, 0.02)) * bodies.drawn.shine_colour.rgb
                         * (bodies.drawn.shine.w * max(dot(body_normal, bodies.drawn.shine.xyz), 0.0));
                 }

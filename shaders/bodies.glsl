@@ -40,6 +40,23 @@ layout(set = 3, binding = 0, std140) uniform BodyPoints {
 // Airless regoliths barely limb-darken: Lunar-Lambert with McEwen's (1996)
 // phase function L(alpha). Bodies with atmospheres or haze follow
 // Minnaert's law mu0^k mu^(k-1), which gives their limb darkening.
+// The whole map's mean colour from its 8 x 4 top mip (power-of-two maps,
+// pipeline/body_maps.py), area-weighted: each lookup lands between texels,
+// so four cover a row pair exactly. The bare centre of that level (as this
+// was) averages only the 90 degrees around longitude 0: wrong by a factor
+// on maps with a bright and a dark half (Iapetus, Pluto).
+vec3 map_whole_mean(sampler2D map) {
+    vec3 middle = vec3(0.0);
+    vec3 poles = vec3(0.0);
+    for (int i = 0; i < 4; i++) {
+        float u = (float(i) + 0.5) / 4.0;
+        middle += textureLod(map, vec2(u, 0.5), 12.0).rgb;
+        poles += textureLod(map, vec2(u, 0.125), 12.0).rgb + textureLod(map, vec2(u, 0.875), 12.0).rgb;
+    }
+    // Area of the +-45 degree band and of the two caps.
+    return (middle * 0.7071 + poles * 0.1464) / 4.0;
+}
+
 float body_photometry(float k, float mu0, float mu, float phase_degrees) {
     mu0 = max(mu0, 0.0);
     mu = max(mu, 0.05);

@@ -340,7 +340,10 @@ pub(super) fn planet_axes(celestial: &CelestialState, body: Body) -> [V; 3] {
     let z = unit(asset_to_j2000(celestial, pole_asset));
     let reference = if z[2].abs() < 0.99 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
     let x = unit(cross(reference, z));
-    let y = cross(z, x);
+    // Left-handed like the Earth's mirrored scene, so the same yaw drags the
+    // surface the same way on screen (a right-handed y turned every
+    // non-Earth body the opposite way to the Earth).
+    let y = cross(x, z);
     [x, y, z]
 }
 
@@ -621,6 +624,37 @@ impl NativeApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dragging right must carry the surface under the pointer to the right
+    /// on every body, as on the Earth.
+    #[test]
+    fn a_drag_moves_every_body_the_same_way_as_the_earth() {
+        let celestial = crate::astronomy::celestial_state(1_794_000_000).unwrap();
+        let screen_x_after_drag = |to_scene: &dyn Fn(CameraPose) -> CameraPose| {
+            let mut camera = crate::camera::OrbitCamera::default();
+            camera.set_orbit_angles(20.0, 10.0);
+            let before = to_scene(camera.pose());
+            // A surface point at the middle of the screen, on the near side.
+            let point = before.position + before.forward * (before.position.length() * 0.7);
+            camera.orbit_mouse(40.0, 0.0);
+            let after = to_scene(camera.pose());
+            (point - after.position).dot(after.right)
+        };
+        let earth = screen_x_after_drag(&|pose| pose);
+        assert!(earth > 0.0, "{earth}");
+        for name in ["jupiter", "pluto", "europa", "uranus", "venus"] {
+            let body = Body::parse(name).unwrap();
+            let axes = planet_axes(&celestial, body);
+            let turn = |vector: Vec3| vec3(j2000_to_scene(&celestial, from_local(&axes, v(vector))));
+            let x = screen_x_after_drag(&|pose: CameraPose| {
+                let up_axis = vec3(j2000_to_scene(&celestial, axes[2]));
+                let forward = turn(pose.forward);
+                let right = up_axis.cross(forward).normalized();
+                CameraPose { position: turn(pose.position), forward, right, up: forward.cross(right).normalized() }
+            });
+            assert!(x > 0.0, "{name}: {x} (the Earth: {earth})");
+        }
+    }
 
     #[test]
     fn scene_and_j2000_round_trip() {
