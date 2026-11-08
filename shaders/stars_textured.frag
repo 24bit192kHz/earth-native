@@ -12,18 +12,11 @@ layout(set = 0, binding = 10) uniform sampler2D moon_albedo;
 // moon_body.glsl); 1x1 flat / zero when not installed.
 layout(set = 0, binding = 21) uniform sampler2D moon_relief;
 layout(set = 0, binding = 22) uniform sampler2D moon_height;
-// The bodies seen but not drawn by the body pass (vulkan/body_points.rs):
-// the other planets, and away from the Earth the Earth and the Moon.
-struct BodyPoint {
-    vec4 direction_radius;  // from the camera (scene frame); angular radius
-    vec4 sun_direction;     // from the body to the Sun
-    vec4 radiance_flux;     // sunlit disc radiance at normal incidence; whole-disc irradiance
-};
-layout(set = 3, binding = 0, std140) uniform BodyPoints {
-    uvec4 count;
-    BodyPoint points[16];
-} bodies;
-
+// The companion globe's map (the planet a moon circles; vulkan.rs
+// PinnedPlanetTextures) and Saturn's ring strip (resident when Saturn is
+// drawn or is the companion).
+layout(set = 0, binding = 12) uniform sampler2D companion_texture;
+layout(set = 0, binding = 15) uniform sampler2D ring_texture;
 layout(push_constant) uniform FrameData {
     vec4 camera_position_distance;
     vec4 camera_forward;
@@ -51,6 +44,7 @@ const float inv_pi = 0.3183098861837907;
 const float scene_earth_radius = 0.78;
 
 #include "moon_body.glsl"
+#include "bodies.glsl"
 
 vec2 spherical_uv(vec3 direction) {
     return vec2(
@@ -147,6 +141,35 @@ float celestial_disc(float cosine_angle, float angular_radius, float edge) {
 }
 
 
+// One body of the sky list: a point of light spread over the lens's blur
+// (a Gaussian holding its whole flux), or once it spans a pixel a disc lit
+// by the Sun, in the renderer's radiance units like the drawn body.
+vec3 draw_point(vec3 colour, uint i, vec3 ray, vec3 camera, float pixel_angle, float exposure, int body) {
+    vec3 direction = bodies.points[i].direction_radius.xyz;
+    float radius = bodies.points[i].direction_radius.w;
+    float along = dot(ray, direction);
+    if (along <= 0.0) return colour;
+    float angle = length(cross(ray, direction));
+    float sigma = 0.7 * pixel_angle;
+    if (angle > radius + 6.0 * pixel_angle) return colour;
+    vec3 radiance = bodies.points[i].radiance_flux.rgb;
+    vec3 through_air = body == 0 ? limb_transmission(camera, direction) : vec3(1.0);
+    if (radius > 0.75 * pixel_angle) {
+        float coverage = clamp(0.5 - (angle - radius) / pixel_angle, 0.0, 1.0);
+        float rho = clamp(angle / radius, 0.0, 1.0);
+        vec3 tangent = ray - direction * along;
+        float tangent_length = length(tangent);
+        vec3 outward = tangent_length > 1.0e-9 ? tangent / tangent_length : stable_perpendicular(direction);
+        vec3 normal = normalize(-direction * sqrt(max(1.0 - rho * rho, 0.0)) + outward * rho);
+        float incidence = max(dot(normal, bodies.points[i].sun_direction.xyz), 0.0);
+        return mix(colour, radiance * incidence * through_air * exposure, coverage);
+    }
+    float luminance = max(dot(radiance, vec3(0.2126, 0.7152, 0.0722)), 1.0e-12);
+    float spread = 2.0 * sigma * sigma;
+    return colour + radiance / luminance * through_air
+        * (bodies.points[i].radiance_flux.w / spread * exp(-angle * angle / spread) * exposure);
+}
+
 void main() {
     vec2 output_uv = in_uv;
     vec2 global_xy = frame.viewport_rect.xy + output_uv * frame.viewport_rect.zw;
@@ -167,7 +190,8 @@ void main() {
         : frame.sun_direction.w == 3.0 ? 0.78 * (3376.2 / 3396.19)
         : frame.sun_direction.w == 4.0 ? 0.78 * (54364.0 / 60268.0)
         : frame.sun_direction.w == 6.0 ? 0.78 * (24973.0 / 25559.0)
-        : frame.sun_direction.w == 7.0 ? 0.78 * (24341.0 / 24764.0) : 0.78;
+        : frame.sun_direction.w == 7.0 ? 0.78 * (24341.0 / 24764.0)
+        : frame.sun_direction.w >= 9.0 ? 0.78 * min(1.0, min(bodies.drawn.shape.x, bodies.drawn.shape.y)) : 0.78;
     opaque_radius -= 0.001;
     float hidden = closest * closest - dot(camera, camera) + opaque_radius * opaque_radius;
     // Panorama UV: U=0.5-atan(Y,X)/(2*pi), V=0.5-asin(Z)/pi.
@@ -302,33 +326,97 @@ void main() {
             colour += vec3(0.93, 0.96, 1.0) * (mean_radiance * 1.2e-6 * pow(corona_r, -3.0) * exposure);
         }
     }
-    // The other bodies: each a point of light spread over the lens's blur
-    // (a Gaussian holding its whole flux), or once it spans a pixel a disc
-    // lit by the Sun, in the renderer's radiance units like the drawn body.
-    for (uint i = 0u; i < min(bodies.count.x, 16u); ++i) {
-        vec3 direction = bodies.points[i].direction_radius.xyz;
-        float radius = bodies.points[i].direction_radius.w;
-        float along = dot(ray, direction);
-        if (along <= 0.0) continue;
-        float angle = length(cross(ray, direction));
-        float sigma = 0.7 * pixel_angle;
-        if (angle > radius + 6.0 * pixel_angle) continue;
-        vec3 radiance = bodies.points[i].radiance_flux.rgb;
-        vec3 through_air = body == 0 ? limb_transmission(camera, direction) : vec3(1.0);
-        if (radius > 0.75 * pixel_angle) {
-            float coverage = clamp(0.5 - (angle - radius) / pixel_angle, 0.0, 1.0);
-            float rho = clamp(angle / radius, 0.0, 1.0);
-            vec3 tangent = ray - direction * along;
-            float tangent_length = length(tangent);
-            vec3 outward = tangent_length > 1.0e-9 ? tangent / tangent_length : stable_perpendicular(direction);
-            vec3 normal = normalize(-direction * sqrt(max(1.0 - rho * rho, 0.0)) + outward * rho);
-            float incidence = max(dot(normal, bodies.points[i].sun_direction.xyz), 0.0);
-            colour = mix(colour, radiance * incidence * through_air * exposure, coverage);
-        } else {
-            float luminance = max(dot(radiance, vec3(0.2126, 0.7152, 0.0722)), 1.0e-12);
-            float spread = 2.0 * sigma * sigma;
-            colour += radiance / luminance * through_air
-                * (bodies.points[i].radiance_flux.w / spread * exp(-angle * angle / spread) * exposure);
+    // The companion globe (the planet a moon circles, Charon from Pluto),
+    // ray traced as an oblate spheroid with its map, lit like the drawn
+    // body (earth.frag) under its own sunlight, Saturn with its rings. Its
+    // geometry and map gradients sit in uniform control flow (the block is
+    // uniform), above the shading branches.
+    vec4 companion = bodies.companion.centre_radius;
+    float companion_t = 1.0e30;
+    float companion_coverage = 0.0;
+    vec3 companion_light = vec3(0.0);
+    if (companion.w > 0.0) {
+        vec3 ax = bodies.companion.axis_x.xyz;
+        vec3 ay = bodies.companion.axis_y.xyz;
+        vec3 az = bodies.companion.axis_z.xyz;
+        float polar = bodies.companion.axis_x.w;
+        vec3 scale_ = vec3(companion.w, companion.w, companion.w * polar);
+        vec3 origin = vec3(dot(ax, -companion.xyz), dot(ay, -companion.xyz), dot(az, -companion.xyz));
+        vec3 local_ray = vec3(dot(ax, ray), dot(ay, ray), dot(az, ray));
+        vec3 o = origin / scale_;
+        vec3 d = local_ray / scale_;
+        float stretch = length(d);
+        d /= stretch;
+        float b = dot(o, d);
+        vec3 miss = o - d * b;
+        float miss_length = length(miss);
+        float root = sqrt(max(1.0 - miss_length * miss_length, 0.0));
+        float near_t = (-b - root);
+        vec3 unit_point = o + d * near_t;
+        float lon = atan(unit_point.y, unit_point.x);
+        vec2 uv = vec2(0.5 + lon / 6.28318530718, 0.5 - asin(clamp(unit_point.z, -1.0, 1.0)) / 3.14159265359);
+        vec2 uv_dx = dFdx(uv);
+        vec2 uv_dy = dFdy(uv);
+        uv_dx.x -= floor(uv_dx.x + 0.5);
+        uv_dy.x -= floor(uv_dy.x + 0.5);
+        float centre_distance = length(companion.xyz);
+        float edge = (miss_length - 1.0) * companion.w / max(centre_distance, 1.0e-6) / max(pixel_angle, 1.0e-7);
+        float flags = bodies.companion.colour.w;
+        float solar_au = 1.0 / sqrt(max(bodies.companion.sun.w, 1.0e-12));
+        if (b < 0.0 && miss_length < 1.0 + 2.0 * pixel_angle * centre_distance / companion.w) {
+            companion_coverage = clamp(0.5 - edge, 0.0, 1.0);
+            companion_t = near_t / stretch;
+            vec3 normal_local = normalize(unit_point / vec3(1.0, 1.0, polar));
+            vec3 normal = normalize(ax * normal_local.x + ay * normal_local.y + az * normal_local.z);
+            vec3 sun_c = bodies.companion.sun.xyz;
+            float mu0 = dot(normal, sun_c);
+            float mu = dot(normal, -ray);
+            float phase_degrees = degrees(acos(clamp(dot(sun_c, -ray), -1.0, 1.0)));
+            float day = smoothstep(-0.004, 0.004, mu0);
+            float true_albedo = bodies.companion.axis_y.w;
+            vec3 albedo = bodies.companion.colour.rgb * true_albedo;
+            if (mod(floor(flags / 4.0), 2.0) > 0.5) {
+                vec3 map = textureGrad(companion_texture, uv, uv_dx, uv_dy).rgb;
+                float map_mean = dot(textureLod(companion_texture, vec2(0.5), 12.0).rgb, vec3(0.2126, 0.7152, 0.0722));
+                albedo = map * (true_albedo / max(map_mean, 0.02));
+                if (mod(floor(flags / 2.0), 2.0) > 0.5) {
+                    // Ice giants: their true colour, half the map's banding.
+                    float shade = dot(albedo, vec3(0.2126, 0.7152, 0.0722)) / max(true_albedo, 1.0e-3);
+                    vec3 tint = bodies.companion.colour.rgb / dot(bodies.companion.colour.rgb, vec3(0.2126, 0.7152, 0.0722));
+                    albedo = tint * true_albedo * mix(1.0, shade, 0.5);
+                }
+            }
+            companion_light = albedo * body_photometry(bodies.companion.axis_z.w, mu0, mu, phase_degrees) * day
+                * bodies.companion.sun.w;
+        }
+        if (mod(flags, 2.0) > 0.5) {
+            // Saturn's rings, in its equatorial plane (seen nearly edge-on
+            // from the moons that orbit in it).
+            vec3 sun_local = vec3(dot(ax, bodies.companion.sun.xyz), dot(ay, bodies.companion.sun.xyz), dot(az, bodies.companion.sun.xyz));
+            vec4 ring = ring_layer(ring_texture, origin, local_ray, normalize(sun_local), companion.w,
+                companion_coverage > 0.0 ? companion_t : -1.0, solar_au, polar);
+            if (ring.a > 0.0) {
+                float ring_t = -origin.z / local_ray.z;
+                companion_light = mix(companion_light, ring.rgb / max(ring.a, 1.0e-3), ring.a);
+                companion_coverage = max(companion_coverage, ring.a);
+                companion_t = min(companion_t, ring_t);
+            }
+        }
+    }
+    // The sky list: behind the companion first, then the companion over
+    // them, then whatever is in front of it (a moon crossing its planet).
+    uint listed = min(bodies.count.x, 64u);
+    for (uint i = 0u; i < listed; ++i) {
+        if (bodies.points[i].sun_direction.w >= companion_t || companion_coverage <= 0.0) {
+            colour = draw_point(colour, i, ray, camera, pixel_angle, exposure, body);
+        }
+    }
+    if (companion_coverage > 0.0) {
+        colour = mix(colour, companion_light * exposure, companion_coverage);
+        for (uint i = 0u; i < listed; ++i) {
+            if (bodies.points[i].sun_direction.w < companion_t) {
+                colour = draw_point(colour, i, ray, camera, pixel_angle, exposure, body);
+            }
         }
     }
     // Behind the Earth's limb only the Moon's own edge shows.

@@ -39,9 +39,15 @@ driven by NASA imagery, live NOAA data and exact ephemerides.
 - **The view from the ISS.** A camera riding the real ISS orbit with a
   window-camera look: auto exposure, a glowing Sun, bloom,
   vignetting and grain.
-- **Every planet.** Mercury, Venus, Mars, Jupiter, Saturn (with rings),
-  Uranus and Neptune plus the Moon — each with its IAU axis and rotation,
-  real flattening and its own limb-darkening law.
+- **Every planet, every known moon.** Mercury, Venus, Mars, Jupiter,
+  Saturn (with rings), Uranus and Neptune, the Moon, the Sun, Pluto, all
+  461 moons in JPL's satellite table, the dwarf planets and the largest
+  asteroids — each where JPL Horizons puts it, with its IAU axis and
+  rotation, its true shape (Phobos' 13 × 11 × 9 km) and its own light law.
+  Fly to any of them: 23 moons and dwarf planets carry NASA/USGS surface
+  maps (Io's volcanoes, Europa's cracks, Ceres' bright spots, Pluto's
+  heart), their planets hang textured in their skies, moons cast their
+  shadows on their planets and are lit by them at night.
 - **Built to sit in the background.** Block-compressed maps, streamed
   virtual textures, motion-gated redraws (20 fps while riding the ISS, 8 on
   the globe), idle CPU priority, and sleep detection on supported Wayland
@@ -135,7 +141,7 @@ or build it yourself: see [docs/DATA.md](docs/DATA.md).
 
 ```sh
 earth-native status                  # one-line state: outputs, fps, GPU time, data ages
-earth-native body saturn             # fly there: earth moon mercury venus mars jupiter saturn uranus neptune
+earth-native body saturn             # fly there: any planet, moon, dwarf planet, asteroid or the Sun (titan, io, pluto, s/2003 j 23, 606 ...)
 earth-native body saturn instant     # switch at once (scripts and tests)
 earth-native control                 # take the monitor under the cursor for interaction
 earth-native time unix 1712600280    # jump to a moment (here: the 2024 eclipse); `time live` to return

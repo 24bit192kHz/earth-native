@@ -138,6 +138,13 @@ pub fn configure_environment() -> Option<PathBuf> {
             env::set_var("EARTH_NATIVE_EARTHVT", path);
         }
     }
+    // The moons' and small bodies' ephemerides (pipeline/ephemeris_kit.py).
+    if env::var_os(crate::ephemeris::EPHEMERIS_ENV).is_none() {
+        let file = textures.join("ephemeris.bin");
+        if file.is_file() {
+            env::set_var(crate::ephemeris::EPHEMERIS_ENV, file);
+        }
+    }
     // Point at the weather feed's manifest even before it exists, so a feed
     // started later is picked up by `earth-native weather reload`.
     if env::var_os("EARTH_NATIVE_WEATHER_MANIFEST").is_none() {

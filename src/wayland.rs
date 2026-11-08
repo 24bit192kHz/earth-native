@@ -981,7 +981,7 @@ impl NativeApp {
             let direction = self.debug_scene.sun_direction;
             [direction.x, direction.y, direction.z]
         } else if self.celestial_sun.is_none() {
-            celestial.body_sun_directions[body.id() as usize]
+            crate::solar_system::state(&celestial, body).map_or(celestial.sun_direction, |state| state.sun_direction)
         } else {
             self.celestial_sun.unwrap_or(celestial.sun_direction)
         };
@@ -994,7 +994,7 @@ impl NativeApp {
         let sun_distance_earth_radii = if debug_sun_active {
             MEAN_SUN_DISTANCE_EARTH_RADII as f32
         } else if self.celestial_sun_distance_earth_radii.is_none() {
-            celestial.body_sun_distances_earth_radii[body.id() as usize]
+            crate::solar_system::state(&celestial, body).map_or(celestial.sun_distance_earth_radii, |state| state.sun_distance_earth_radii)
         } else {
             self.celestial_sun_distance_earth_radii
                 .unwrap_or(celestial.sun_distance_earth_radii)
@@ -1033,6 +1033,11 @@ impl NativeApp {
             let half_diagonal = 1.0 / (1.0 + 4.0 * f64::from(view.tan_half_fov_x).powi(2) + 4.0 * f64::from(view.tan_half_fov_y).powi(2)).sqrt();
             let forward = [f64::from(pose.forward.x), f64::from(pose.forward.y), f64::from(pose.forward.z)];
             travel::body_points(&celestial, body, travel::camera_j2000_km(&celestial, body, pose.position), pixel_angle, (forward, half_diagonal))
+        };
+        let (drawn_body, companion) = if body == crate::body::Body::Earth {
+            (crate::vulkan::DrawnBody::default(), crate::vulkan::Companion::default())
+        } else {
+            travel::scene_bodies(&celestial, body, travel::camera_j2000_km(&celestial, body, pose.position))
         };
         let projection = ProjectionParameters {
             tan_half_fov_x: view.tan_half_fov_x,
@@ -1086,7 +1091,7 @@ impl NativeApp {
             moon_world_to_body: if body == crate::body::Body::Earth {
                 moon_world_to_body
             } else {
-                celestial.body_world_to_fixed[body.id() as usize]
+                crate::solar_system::state(&celestial, body).map_or(moon_world_to_body, |state| state.world_to_fixed)
             },
             greenwich_sidereal_radians,
             moon_illuminated_fraction,
@@ -1101,6 +1106,8 @@ impl NativeApp {
             star_aberration: celestial.earth_velocity_over_c,
             body_points,
             body_point_count,
+            drawn_body,
+            companion,
         };
         if self.is_interactive(Instant::now()) {
             self.renderer.steer_exposure();
@@ -1159,7 +1166,7 @@ impl NativeApp {
             let direction = self.debug_scene.sun_direction;
             [direction.x, direction.y, direction.z]
         } else if self.celestial_sun.is_none() {
-            celestial.body_sun_directions[body.id() as usize]
+            crate::solar_system::state(&celestial, body).map_or(celestial.sun_direction, |state| state.sun_direction)
         } else {
             self.celestial_sun.unwrap_or(celestial.sun_direction)
         };
@@ -1592,9 +1599,9 @@ impl NativeApp {
             self.displayed_celestial_fields();
         let body = self.renderer.body();
         if body != crate::body::Body::Earth {
-            sun = self.celestial_sun.unwrap_or(self.celestial_state.body_sun_directions[body.id() as usize]);
+            sun = self.celestial_sun.unwrap_or(crate::solar_system::state(&self.celestial_state, body).map_or(self.celestial_state.sun_direction, |state| state.sun_direction));
             sun_distance = self.celestial_sun_distance_earth_radii
-                .unwrap_or(self.celestial_state.body_sun_distances_earth_radii[body.id() as usize]);
+                .unwrap_or(crate::solar_system::state(&self.celestial_state, body).map_or(self.celestial_state.sun_distance_earth_radii, |state| state.sun_distance_earth_radii));
             sun_state = if self.celestial_sun.is_some() { "manual" } else { "live" };
             moon_state = "hidden";
         }
@@ -1609,7 +1616,22 @@ impl NativeApp {
                 moon_distance as f64,
             ) * 60.0;
         format!(
-            "time_mode={} active_unix_utc={} astronomy={} sun={} sun_yaw={:.3} sun_pitch={:.3} sun_distance_earth_radii={sun_distance:.3} sun_apparent_diameter_arcmin={sun_apparent_diameter_arcminutes:.3} moon={} moon_yaw={:.3} moon_pitch={:.3} moon_distance_earth_radii={moon_distance:.3} moon_apparent_diameter_arcmin={moon_apparent_diameter_arcminutes:.3} moon_illumination={illumination:.6} moon_phase_radians={phase:.6}",
+            "ephemeris={} time_mode={} active_unix_utc={} astronomy={} sun={} sun_yaw={:.3} sun_pitch={:.3} sun_distance_earth_radii={sun_distance:.3} sun_apparent_diameter_arcmin={sun_apparent_diameter_arcminutes:.3} moon={} moon_yaw={:.3} moon_pitch={:.3} moon_distance_earth_radii={moon_distance:.3} moon_apparent_diameter_arcmin={moon_apparent_diameter_arcminutes:.3} moon_illumination={illumination:.6} moon_phase_radians={phase:.6}",
+            {
+                // The moons' and small bodies' source: the Horizons file
+                // (inside its window: "file"; outside: extrapolated) or JPL's
+                // mean elements ("approximate").
+                let body = self.renderer.body();
+                match crate::ephemeris::installed() {
+                    Some(file) => {
+                        let jd = self.celestial_state.tt_days + 2_451_545.0;
+                        let inside = jd >= file.window_jd.0 && jd <= file.window_jd.1;
+                        let exact = crate::solar_system::state(&self.celestial_state, body).is_none_or(|state| state.exact);
+                        format!("{}({}){}", if inside { "file" } else { "file-outside-window" }, file.len(), if exact { "" } else { ",body-approximate" })
+                    }
+                    None => "approximate".to_owned(),
+                }
+            },
             match self.time.mode { control::TimeMode::Live => "live", control::TimeMode::Paused => "fixed", control::TimeMode::Running => "running" },
             self.active_unix_seconds,
             self.astronomy_status(),
@@ -2602,7 +2624,7 @@ impl NativeApp {
             self.globe_turn = None;
         }
         if pressed && ctrl_held && (key == 105 || key == 106) {
-            let bodies = crate::body::Body::TOUR;
+            let bodies = crate::body::Body::tour();
             let current = self.renderer.body();
             let current_index = bodies.iter().position(|body| *body == current).unwrap_or(0);
             let next_index = if key == 106 {

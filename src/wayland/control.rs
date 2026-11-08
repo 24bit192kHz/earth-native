@@ -1312,8 +1312,16 @@ impl NativeApp {
             "search" => {
                 let q = request.get("q").and_then(Value::as_str).unwrap_or("");
                 let limit = num(request, "limit").unwrap_or(8.0).clamp(1.0, 50.0) as usize;
+                // The bodies one can fly to (body.rs: planets, moons, dwarf
+                // planets, asteroids, the Sun), beside the places on Earth.
+                let bodies: Vec<Value> = crate::body::Body::search(q, limit)
+                    .into_iter()
+                    .map(|body| json!({"name": body.name(), "display": body.display_name(), "kind": body.description(),
+                        "radius_km": body.equatorial_radius_km()}))
+                    .collect();
                 match self.gazetteer.as_ref() {
-                    Some(g) => json!({"ok": true, "results": g.search(q, limit).into_iter().map(|(score, p)| place_json(p, score)).collect::<Vec<_>>()}),
+                    Some(g) => json!({"ok": true, "results": g.search(q, limit).into_iter().map(|(score, p)| place_json(p, score)).collect::<Vec<_>>(), "bodies": bodies}),
+                    None if !bodies.is_empty() => json!({"ok": true, "results": [], "bodies": bodies}),
                     None => fail("no gazetteer installed (pipeline gazetteer.py)"),
                 }
             }

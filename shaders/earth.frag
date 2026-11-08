@@ -43,6 +43,8 @@ layout(push_constant) uniform FrameData {
     vec4 material_state;
 } frame;
 
+#include "bodies.glsl"
+
 // Calibrated to the main 5.5x capture. The actor bounds that define the
 // camera scale include a wider shell than the visible Earth surface.
 const float surface_radius = 0.78;
@@ -97,6 +99,14 @@ float polar_ratio(int body) {
     return 1.0;
 }
 
+// The globe's radii over its equatorial radius: the planets' oblate
+// spheroids, and from the block the triaxial moons and small bodies (ids 9
+// and up; Phobos 13 x 11.4 x 9.1 km, Haumea 1161 x 852 x 513 km).
+vec3 body_axes(int body) {
+    if (body >= 9) return vec3(1.0, max(bodies.drawn.shape.x, 0.05), max(bodies.drawn.shape.y, 0.05));
+    return vec3(1.0, 1.0, polar_ratio(body));
+}
+
 // Disk-resolved photometry, in albedo-times-cosine units like Lambert.
 // Airless regoliths (Moon, Mercury) barely limb-darken: Lunar-Lambert with
 // McEwen's (1996) phase function L(alpha). Bodies with atmospheres follow
@@ -116,9 +126,9 @@ float photometry(int body, float mu0, float mu, float phase_degrees) {
 
 // The oblate globe as a unit sphere in stretched coordinates; the miss
 // distance form keeps it exact from far away (flights between planets).
-float planet_intersection(vec3 camera, vec3 ray, float ratio) {
-    vec3 origin = world_to_body(camera) / vec3(1.0, 1.0, ratio);
-    vec3 direction = world_to_body(ray) / vec3(1.0, 1.0, ratio);
+float planet_intersection(vec3 camera, vec3 ray, vec3 axes) {
+    vec3 origin = world_to_body(camera) / axes;
+    vec3 direction = world_to_body(ray) / axes;
     float stretch = length(direction);
     direction /= stretch;
     float b = dot(origin, direction);
@@ -182,6 +192,92 @@ vec3 planet_textured(vec3 normal, vec2 uv, vec2 planet_dx, vec2 planet_dy, vec3 
     // exposure (metered) adapts, as Voyager's and Cassini's did.
     float solar_au = frame.celestial_distances.x * (6378.137 / 149597870.7);
     return albedo * lit / max(solar_au * solar_au, 1.0e-6);
+}
+
+// Solar granulation: convection cells ~1000 km across (2 x 10^3 around the
+// limb's quarter) with dark lanes, ~13% contrast at disc centre (white
+// light), fading toward the limb and when a cell is under two pixels.
+float granulation(vec3 normal, float footprint) {
+    vec3 p = normal * 700.0;
+    vec3 cell = floor(p);
+    float nearest = 8.0;
+    float second = 8.0;
+    for (int x = -1; x <= 1; ++x) for (int y = -1; y <= 1; ++y) for (int z = -1; z <= 1; ++z) {
+        vec3 c = cell + vec3(x, y, z);
+        vec3 jitter = fract(sin(vec3(dot(c, vec3(127.1, 311.7, 74.7)), dot(c, vec3(269.5, 183.3, 246.1)), dot(c, vec3(113.5, 271.9, 124.6)))) * 43758.5453);
+        float d = length(c + jitter - p);
+        if (d < nearest) { second = nearest; nearest = d; } else if (d < second) { second = d; }
+    }
+    float lane = smoothstep(0.0, 0.25, second - nearest);
+    float resolved = 1.0 - smoothstep(0.25, 0.5, footprint * 700.0);
+    return 1.0 + 0.13 * resolved * (lane - 0.75);
+}
+
+// Sunlight left at `point` (scene units from the drawn body's centre)
+// after the bodies that can eclipse it (bodies.drawn.occluders: a moon's
+// planet, or a planet's big moons whose shadows cross it).
+float occluder_visibility(vec3 point, vec3 sun) {
+    float visible = 1.0;
+    for (int i = 0; i < 4; ++i) {
+        vec4 occluder = bodies.drawn.occluders[i];
+        if (occluder.w > 0.0) {
+            visible *= eclipse_visibility(occluder.xyz - point, occluder.w, sun, frame.celestial_sun_view.w);
+        }
+    }
+    return visible;
+}
+
+// The drawn body when it is one of the ids without a built-in branch (9 and
+// up): the map (if resident) scaled to the true albedo and, when grey,
+// tinted by the body's colour (its B-V); or the mean albedo and colour.
+// Shaded by its photometric law, eclipsed by its planet or a planet's big
+// moons (penumbra and annulus), and on the night side lit by its planet
+// (planetshine). The Sun is emissive instead: its photosphere's radiance
+// with wavelength-dependent limb darkening and granulation.
+vec3 generic_body(vec3 normal, vec2 uv, vec2 planet_dx, vec2 planet_dy, vec3 sun, vec3 ray, vec3 point) {
+    if (bodies.drawn.look.z > 0.5) {
+        // 1 / (R_sun / AU)^2: the photosphere's mean radiance in sunlight
+        // units (as stars_textured.frag's disc). Linear limb darkening
+        // I(mu) = 1 - u (1 - mu) with u at ~610, 550, 465 nm (Neckel &
+        // Labs 1994: 0.63, 0.70, 0.79), normalised to the disc mean 1 - u/3.
+        const float mean_radiance = 46200.0;
+        vec3 u = vec3(0.63, 0.70, 0.79);
+        float mu = max(dot(normal, -ray), 0.0);
+        vec3 limb = (1.0 - u * (1.0 - mu)) / (1.0 - u / 3.0);
+        float footprint = max(length(fwidth(normal)), 1.0e-6);
+        return mean_radiance * limb * mix(1.0, granulation(normal, footprint), mu);
+    }
+    float true_albedo = bodies.drawn.shape.z;
+    vec3 tint = bodies.drawn.colour.rgb;
+    vec3 albedo = tint * true_albedo;
+    if (bodies.drawn.look.x > 0.5) {
+        vec3 map = textureGrad(planet_texture, uv, planet_dx, planet_dy).rgb;
+        vec3 whole = textureLod(planet_texture, vec2(0.5), 12.0).rgb;
+        float map_mean = dot(whole, vec3(0.2126, 0.7152, 0.0722));
+        albedo = map * (true_albedo / max(map_mean, 0.02));
+        // A grey mosaic (most moons: single-filter or clear) takes the
+        // body's colour from its B-V; a colour map (Io, Triton; balanced
+        // to it in pipeline/body_maps.py) keeps its own.
+        if (max(whole.r, max(whole.g, whole.b)) - min(whole.r, min(whole.g, whole.b)) < 0.01) {
+            albedo = dot(albedo, vec3(0.2126, 0.7152, 0.0722)) * tint;
+        }
+    }
+    float sunlight = dot(normal, sun);
+    float terminator_width = frame.celestial_sun_view.w;
+    float day = smoothstep(-terminator_width, terminator_width, sunlight);
+    float phase_degrees = degrees(acos(clamp(dot(sun, -ray), -1.0, 1.0)));
+    float lit = body_photometry(bodies.drawn.shape.w, sunlight, dot(normal, -ray), phase_degrees) * day;
+    float visible = occluder_visibility(point, sun);
+    float solar_au = frame.celestial_distances.x * (6378.137 / 149597870.7);
+    vec3 radiance = albedo * lit * visible / max(solar_au * solar_au, 1.0e-6);
+    // Planetshine: the planet's sunlit face (its whole-disc irradiance here)
+    // on the side facing it, Lambertian; the night side of Io, Europa or
+    // Titan is lit by Jupiter or Saturn as the Earth lights the Moon's.
+    if (bodies.drawn.shine.w > 0.0) {
+        float facing = max(dot(normal, bodies.drawn.shine.xyz), 0.0);
+        radiance += albedo * bodies.drawn.shine_colour.rgb * (bodies.drawn.shine.w * facing);
+    }
+    return radiance;
 }
 
 // The Saturn ring alpha/colour, sampled as a flat annulus in the planet's
@@ -297,9 +393,10 @@ void main() {
     // (0 Earth, 1 Jupiter, 2 Mercury, 3 Mars, 4 Saturn, 5 Venus, 6 Uranus,
     // 7 Neptune, 8 Moon).
     int body = int(frame.sun_direction.w + 0.5);
+    float pixel_angle = max(length(dFdx(ray)), length(dFdy(ray)));
     if (body >= 1) {
-        float ratio = polar_ratio(body);
-        float body_distance = planet_intersection(camera, ray, ratio);
+        vec3 axes = body_axes(body);
+        float body_distance = planet_intersection(camera, ray, axes);
         vec3 colour = vec3(0.0);
         float alpha = 0.0;
         // Equirect UV + wrap-folded gradients in uniform control flow (this
@@ -316,9 +413,27 @@ void main() {
         planet_dy.x -= floor(planet_dy.x + 0.5);
         if (body_distance > 0.0) {
             vec3 body_point = world_to_body(camera + ray * body_distance);
-            vec3 body_normal = normalize(body_to_world(body_point / vec3(1.0, 1.0, ratio * ratio)));
-            colour = planet_textured(body_normal, planet_uv, planet_dx, planet_dy, sun, ray, body);
+            vec3 body_normal = normalize(body_to_world(body_point / (axes * axes)));
+            vec3 surface = camera + ray * body_distance;
+            if (body >= 9) {
+                colour = generic_body(body_normal, planet_uv, planet_dx, planet_dy, sun, ray, surface);
+            } else {
+                // The planets: the shadows of their moons (Io's on Jupiter,
+                // Titan's on Saturn) and, for the Moon, the Earth's shadow
+                // and earthshine.
+                colour = planet_textured(body_normal, planet_uv, planet_dx, planet_dy, sun, ray, body)
+                    * occluder_visibility(surface, sun);
+                if (bodies.drawn.shine.w > 0.0) {
+                    vec3 albedo = textureGrad(planet_texture, planet_uv, planet_dx, planet_dy).rgb;
+                    float map_mean = dot(textureLod(planet_texture, vec2(0.5), 12.0).rgb, vec3(0.2126, 0.7152, 0.0722));
+                    colour += albedo * (0.12 / max(map_mean, 0.02)) * bodies.drawn.shine_colour.rgb
+                        * (bodies.drawn.shine.w * max(dot(body_normal, bodies.drawn.shine.xyz), 0.0));
+                }
+            }
             if (body == 4) colour *= ring_shadow(body_point);
+            // Moons crossing the disc (Io in front of Jupiter beside its
+            // shadow), nearer than the globe.
+            colour = bodies_in_front(colour, ray, pixel_angle, body_distance);
             alpha = 1.0;
         }
         // Saturn's ring composites over the planet (and shows alone where the

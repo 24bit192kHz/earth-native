@@ -473,6 +473,49 @@ the planet maps are processed photographs already. Uranus and Neptune are
 almost featureless, and their maps' faint gradients are below what BC1
 blocks can carry: Uranus is read four mips down and Neptune two.
 
+### Moons, dwarf planets, asteroids and the Sun
+
+Every body in `assets/bodies.csv` (all 461 moons of JPL's satellite table,
+Pluto, the dwarf planets Eris, Makemake, Haumea, Gonggong, Quaoar, Sedna,
+Orcus, the asteroids Ceres, Vesta, Pallas, Hygiea and Arrokoth) is placed
+from `ephemeris.bin` (`pipeline/ephemeris_kit.py`): JPL Horizons state
+vectors over a six-year window turned into osculating equinoctial elements
+about the planet (or the Sun; Pluto's small moons about the Pluto-Charon
+barycentre) at a quarter of the shortest periods, each orbit in its own
+frame. Checked against Horizons (`ephemeris.rs`
+`the_installed_file_matches_horizons`): 460 moons at four epochs, median
+0.013°, worst 0.25° (Jupiter's innermost ring moons); 45 fly-to bodies at
+eight random times, median 0.008°, worst 0.13°. Outside the window the
+nearest sample is carried on by two-body motion; without the file, JPL's
+mean elements (tens of degrees off for close moons: Mimas' resonance,
+Phobos' tidal decay). The Galilean moons and Pluto come from Astronomy
+Engine. Orientation: the IAU rotation models of NAIF's `pck00011.tpc`
+(parsed, `pck.rs`), nutation and precession terms included; sub-Earth
+points against Horizons, median 0.02°, worst 0.9° (Vesta). Moons without
+a model are taken as locked. Shapes: NAIF's triaxial radii.
+
+Light: the maps are scaled to each body's geometric albedo as the planets'
+(Lunar-Lambert for the airless bodies, Minnaert 0.85 for Titan's haze);
+grey mosaics take the body's colour from its B−V index. As points of
+light, brightness follows Horizons' laws (`photometry.rs`): the planets'
+fitted phase curves (Mallama & Hilton 2018: Mercury, Venus, Jupiter within
+0.00 mag of Horizons, Saturn with its rings' opening, Uranus with its
+pole's tilt), the moons' V(1,0) with the lunar phase law (Horizons applies
+none to most moons; at Phobos' 38° that is a magnitude), the Galilean moons',
+Pluto's and Charon's measured linear coefficients, H–G for the small bodies.
+From the Earth on 2026-11-06, 40 bodies: median 0.03 mag from Horizons.
+
+A moon's planet is a second textured, lit globe in the star pass (Saturn
+with its rings); the drawn body is eclipsed by its planet or a planet by
+its big moons (penumbra and annulus against the Sun's disc: Io's shadow on
+Jupiter), lit on its night side by its planet (planetshine), and moons
+crossing the planet's disc are drawn over it. The Sun is emissive:
+1/(R☉/AU)² sunlight units with wavelength-dependent limb darkening (Neckel
+& Labs, u = 0.63/0.70/0.79 at ~610/550/465 nm) and granulation once its
+~1000 km cells are resolved, exposed as a solar telescope's filter does.
+Not modelled: ringshine on Saturn's night side, the moons' volcanic and
+plume glows, Titan's detached haze, today's sunspots.
+
 ## Stars
 
 Stars are geometry, not an image: every Hipparcos star with V ≤ 8.0

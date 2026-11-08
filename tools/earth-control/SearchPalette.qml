@@ -14,6 +14,7 @@ Card {
     visible: ui.paletteOpen
 
     property var places: []
+    property var bodies: []
     property var events: []
     property var rows: []
     property int seq: 0
@@ -33,6 +34,8 @@ Card {
         {"key": "uranus", "label": "Body: Uranus", "text": "body uranus"},
         {"key": "neptune", "label": "Body: Neptune", "text": "body neptune"},
         {"key": "moon body", "label": "Body: the Moon", "text": "body moon"},
+        {"key": "sun", "label": "Body: the Sun", "text": "body sun"},
+        {"key": "pluto", "label": "Body: Pluto", "text": "body pluto"},
         {"key": "zoom in", "label": "Zoom in", "text": "camera zoom in"},
         {"key": "zoom out", "label": "Zoom out", "text": "camera zoom out"},
         {"key": "reset", "label": "Reset camera", "text": "camera reset"},
@@ -88,14 +91,17 @@ Card {
         var mine = root.seq;
         if (q.length < 2) {
             root.places = [];
+            root.bodies = [];
             root.rebuild();
             return;
         }
         root.client.send("search", {"q": q, "limit": 8}, function (msg) {
             if (mine !== root.seq)
                 return;
-            if (msg.ok)
+            if (msg.ok) {
                 root.places = msg.results || [];
+                root.bodies = msg.bodies || [];
+            }
             root.rebuild();
         });
     }
@@ -113,6 +119,10 @@ Card {
             var title = e.title || e.kind || "";
             if (q === "" || title.toLowerCase().indexOf(q) >= 0)
                 out.push({"group": "event", "label": title, "detail": Fmt.utcStamp(e.unix), "item": e});
+        }
+        for (var b = 0; b < root.bodies.length; b++) {
+            var body = root.bodies[b];
+            out.push({"group": "body", "label": "Fly to " + body.display, "detail": body.kind, "item": body});
         }
         for (var k = 0; k < root.places.length; k++) {
             var p = root.places[k];
@@ -133,6 +143,8 @@ Card {
                 root.client.send(row.item.cmd, row.item.args, null);
         } else if (row.group === "event") {
             root.client.send("watch", {"event": row.item}, null);
+        } else if (row.group === "body") {
+            root.client.send("text", {"line": "body " + row.item.name}, null);
         } else if (row.group === "place") {
             var p = row.item;
             root.client.send("goto", {"lat": p.lat, "lon": p.lon, "alt_km": p.view_alt_km || 420, "fly_s": 2.5}, null);

@@ -523,6 +523,11 @@ def main():
                 if after:
                     time.sleep(0.5)  # a frame of the new view first (flights start from it)
                 for command in after:
+                    # ["sleep", seconds] waits between commands (a flight's
+                    # arrival before a zoom).
+                    if command and command[0] == "sleep":
+                        time.sleep(float(command[1]))
+                        continue
                     cli(*command)
                 time.sleep(args.settle if settle is None else float(settle))
                 pmon_path = dest / f"{name}-pmon.txt"

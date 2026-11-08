@@ -45,13 +45,13 @@ pub struct CelestialState {
     /// From another planet the Sun sits at a different place against the
     /// fixed stars (planetary parallax), so switching bodies moves the Sun
     /// glow and the lighting to the currently correct position.
-    pub body_sun_directions: [[f32; 3]; crate::body::Body::COUNT],
+    pub body_sun_directions: [[f32; 3]; crate::body::Body::PLANETARY],
     /// Sun distance from each body in Earth radii (index = body id), setting
     /// the Sun's apparent size per planet.
-    pub body_sun_distances_earth_radii: [f32; crate::body::Body::COUNT],
+    pub body_sun_distances_earth_radii: [f32; crate::body::Body::PLANETARY],
     /// ECEF-to-body matrices from IAU poles and prime meridians. Earth uses
     /// ECEF directly; other planets rotate at their own sidereal rates.
-    pub body_world_to_fixed: [[[f32; 3]; 3]; crate::body::Body::COUNT],
+    pub body_world_to_fixed: [[[f32; 3]; 3]; crate::body::Body::PLANETARY],
     pub sun_angular_radius_radians: f32,
     pub moon_angular_radius_radians: f32,
     /// Row-major `world = eqj_to_world * eqj`: J2000 mean equator (ICRS, the
@@ -64,13 +64,19 @@ pub struct CelestialState {
     /// id; [0] is zero), km, in the Earth-fixed asset frame of
     /// `sun_direction`: where everything is for a camera anywhere in the
     /// solar system (flights between bodies, the planets in the sky).
-    pub body_positions_km: [[f64; 3]; crate::body::Body::COUNT],
+    pub body_positions_km: [[f64; 3]; crate::body::Body::PLANETARY],
     /// The Sun's centre relative to the Earth's, km, same frame.
     pub sun_position_km: [f64; 3],
     /// Io, Europa, Ganymede and Callisto relative to Jupiter's centre, km,
     /// in J2000 axes (Astronomy Engine's E5 theory, as seen without light
     /// time; within a few hundred km).
     pub jupiter_moons_j2000_km: [[f64; 3]; 4],
+    /// Pluto's centre relative to the Earth's, km, asset frame (Astronomy
+    /// Engine's Pluto, its barycentric orbit integrated).
+    pub pluto_position_km: [f64; 3],
+    /// Terrestrial time, days since J2000.0 (TDB to 2 ms): the rotation
+    /// models (pck.rs) and the moons' ephemerides (ephemeris.rs) run on it.
+    pub tt_days: f64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -157,7 +163,7 @@ pub fn celestial_state(unix_seconds: i64) -> Result<CelestialState, AstronomyErr
     // Sun sits at a different place against the fixed stars (planetary
     // parallax) and at a different distance, so switching bodies moves the
     // Sun glow and lighting to the currently correct position and size.
-    const COUNT: usize = crate::body::Body::COUNT;
+    const COUNT: usize = crate::body::Body::PLANETARY;
     let mut body_sun_directions = [[0.0_f32; 3]; COUNT];
     let mut body_sun_distances = [0.0_f32; COUNT];
     let mut body_world_to_fixed = [[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]; COUNT];
@@ -238,6 +244,9 @@ pub fn celestial_state(unix_seconds: i64) -> Result<CelestialState, AstronomyErr
         jupiter_moons_j2000_km[slot] = [moon.x, moon.y, moon.z].map(|c| c * ASTRONOMICAL_UNIT_KM);
     }
 
+    let pluto = geocentric_asset_vector(ffi::astro_body_t_BODY_PLUTO, "Pluto", time, rotation, sidereal_radians)?;
+    let pluto_position_km = pluto.direction.map(|c| c * pluto.distance_au * ASTRONOMICAL_UNIT_KM);
+
     let sun_radius = angular_radius(SUN_RADIUS_KM, sun.distance_au, "Sun angular radius")?;
     let moon_radius = angular_radius(MOON_RADIUS_KM, moon.distance_au, "Moon angular radius")?;
 
@@ -276,6 +285,8 @@ pub fn celestial_state(unix_seconds: i64) -> Result<CelestialState, AstronomyErr
         body_positions_km,
         sun_position_km,
         jupiter_moons_j2000_km,
+        pluto_position_km,
+        tt_days: time.tt,
     })
 }
 

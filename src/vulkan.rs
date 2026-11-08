@@ -36,7 +36,7 @@ use crate::{
 mod cloud_layer;
 mod post;
 mod body_points;
-pub use body_points::{BodyPoint, MAX_BODY_POINTS};
+pub use body_points::{BodyPoint, Companion, DrawnBody, MAX_BODY_POINTS};
 use body_points::{BodyPointsBuffer, BodyPointsShared};
 mod shader_stats;
 
@@ -257,8 +257,17 @@ pub struct FrameUniforms {
     /// Earth's barycentric velocity / c in J2000, for annual aberration.
     pub star_aberration: [f32; 3],
     /// Bodies seen but not drawn by the body pass (body_points.rs).
+    #[serde(serialize_with = "serialize_body_points")]
     pub body_points: [BodyPoint; MAX_BODY_POINTS],
     pub body_point_count: u32,
+    /// The drawn body's parameters for earth.frag's generic path (ids >= 9).
+    pub drawn_body: DrawnBody,
+    /// The planet seen from its moon, traced by the star pass.
+    pub companion: Companion,
+}
+
+fn serialize_body_points<S: serde::Serializer>(points: &[BodyPoint; MAX_BODY_POINTS], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(points.iter())
 }
 
 impl Default for FrameUniforms {
@@ -306,6 +315,8 @@ impl Default for FrameUniforms {
             star_aberration: [0.0; 3],
             body_points: [BodyPoint::default(); MAX_BODY_POINTS],
             body_point_count: 0,
+            drawn_body: DrawnBody::default(),
+            companion: Companion::default(),
         }
     }
 }
@@ -511,7 +522,7 @@ impl ShaderFrame {
             mirror_earth_texture_longitude(uniforms.sun_direction),
             mirror_earth_texture_longitude(uniforms.moon_direction),
         );
-        let body = crate::body::Body::ALL[body_selector as usize];
+        let body = crate::body::Body::from_index(body_selector as usize).unwrap_or_default();
         let scene_units_per_earth_radius = SCENE_EARTH_RADIUS
             * (crate::astronomy::EARTH_EQUATORIAL_RADIUS_KM / body.equatorial_radius_km()) as f32;
         let mut world_to_body = uniforms.moon_world_to_body;
@@ -836,7 +847,9 @@ struct ExposureController {
     /// Another body than the Earth is the subject, under this much sunlight
     /// (relative to 1 AU): exposed as a photographer would there, sunny 16
     /// scaled by the sunlight (log2 of 1/irradiance stops: Jupiter +4.7,
-    /// Neptune +9.8) with up to 1.5 stops more for a dark subject. Metered
+    /// Neptune +9.8) with up to 1.5 stops more for a dark subject and one
+    /// less for a snow-bright one (the photographer's snow rule: Enceladus,
+    /// Europa, Venus's clouds, which at sunny 16 clipped white). Metered
     /// to the day key outright, dark Mercury came out white like Venus.
     planet: Option<f32>,
     /// Between bodies (a flight), with no subject in frame: the camera
@@ -988,7 +1001,7 @@ impl ExposureController {
                 // (10x the sunlight, sunny 16 at -3.4) it held the camera
                 // 0.4 stop over its own cap.
                 let sunny_16 = -sunlight.max(1.0e-6).log2();
-                (Self::DAY_LUMINANCE_LOG2 - reading.log2_luminance).clamp(sunny_16, sunny_16 + 1.5).min(Self::MAX_EV)
+                (Self::DAY_LUMINANCE_LOG2 - reading.log2_luminance).clamp(sunny_16 - 1.0, sunny_16 + 1.5).min(Self::MAX_EV)
             } else {
                 Self::target_for(log2_luminance, sunlit, city)
             };
@@ -1314,20 +1327,27 @@ struct PinnedStarTexture {
     descriptor_set: vk::DescriptorSet,
 }
 
-/// The authored albedo texture for the currently selected planet plus
-/// Saturn's ring alpha, resident in VRAM only while that body is selected.
-/// Every other body's binding carries a 1x1 fallback so the shared descriptor
-/// set always holds a valid sampler; switching bodies swaps the resident
-/// texture for the new one and frees the old. Each real equirectangular map
-/// is tens to hundreds of MB, so pinning all five at once needlessly exhausts
-/// VRAM on a wallpaper.
+/// The authored albedo texture for the currently selected body, its
+/// companion (the planet a moon circles, traced by the star pass) and
+/// Saturn's ring alpha, resident in VRAM only while needed. Every other
+/// binding carries a 1x1 fallback so the shared descriptor set always holds
+/// a valid sampler; switching bodies swaps the resident textures for the new
+/// ones and frees the old. Each real equirectangular map is tens to hundreds
+/// of MB, so pinning them all at once needlessly exhausts VRAM on a
+/// wallpaper.
 struct PinnedPlanetTextures {
     /// The body whose albedo is currently resident.
     resident: crate::body::Body,
     /// Resident albedo for `resident` (1x1 fallback when the body has no
     /// preview or is Earth).
     albedo: PinnedBgraTexture,
-    /// Resident Saturn ring alpha (1x1 fallback unless Saturn is selected).
+    /// A real map (not the fallback) is resident for the body / companion.
+    albedo_is_map: bool,
+    companion_is_map: bool,
+    /// The companion's albedo (binding 12; 1x1 fallback when none).
+    companion: PinnedBgraTexture,
+    /// Resident Saturn ring alpha (1x1 fallback unless Saturn is drawn or
+    /// is the companion).
     ring: PinnedBgraTexture,
     /// 1x1 fallback bound to every non-resident planet binding.
     fallback: PinnedBgraTexture,
@@ -2368,9 +2388,9 @@ impl DebugCapture {
                 "body_id": body_selector, "viewport": viewport,
                 // The internal scene raster (EARTH_NATIVE_RENDER_SCALE).
                 "scene_extent": [scene_extent.width, scene_extent.height],
-                "body_radius_km": crate::body::Body::ALL[body_selector as usize].equatorial_radius_km(),
+                "body_radius_km": crate::body::Body::from_index(body_selector as usize).unwrap_or_default().equatorial_radius_km(),
                 "camera_altitude_km": (uniforms.camera_distance as f64 / SCENE_EARTH_RADIUS as f64 - 1.0)
-                    * crate::body::Body::ALL[body_selector as usize].equatorial_radius_km(),
+                    * crate::body::Body::from_index(body_selector as usize).unwrap_or_default().equatorial_radius_km(),
                 "pixel_order": format!("{:?}", self.pixel_order),
                 "scene_surface_radius": SCENE_EARTH_RADIUS,
                 "cloud_altitude_km": crate::atmosphere::CLOUD_ALTITUDE_KM,
@@ -3175,6 +3195,13 @@ impl Renderer {
         };
         self.exposure.sunrise = sunrise;
         self.exposure.planet = (!earth).then(|| {
+            if self.current_body == crate::body::Body::Sun {
+                // The Sun itself is the subject: its photosphere's mean
+                // radiance (46 200 x a white Lambert at 1 AU) at most at 0.8
+                // (the range's open end), as a solar telescope's filter
+                // exposes it: bright, with limb darkening and granulation.
+                return 46_200.0 / 0.8 * 2f32.powf(1.5);
+            }
             let solar_au = f64::from(uniforms.sun_distance_earth_radii) * crate::sky::GROUND_KM / 149_597_870.7;
             (1.0 / (solar_au * solar_au).max(1.0e-6)) as f32
         });
@@ -5226,6 +5253,53 @@ impl PinnedPlanetTextures {
         )
     }
 
+    fn wants_ring(body: crate::body::Body) -> bool {
+        body == crate::body::Body::Saturn || body.companion() == Some(crate::body::Body::Saturn)
+    }
+
+    /// Upload `body`'s albedo, its companion's and the ring (when needed).
+    fn load(
+        device: &Device,
+        resources: &StarTextureResources,
+        body: crate::body::Body,
+        planet_previews: &PlanetPreviews,
+        saturn_ring_preview: Option<&RingPreview>,
+    ) -> RendererResult<(PinnedBgraTexture, PinnedBgraTexture, PinnedBgraTexture)> {
+        let albedo = PinnedStarTexture::create_preview_or_fallback(device, resources, planet_previews.get(body), [0, 0, 0, 255], "planet albedo")?;
+        let companion = match PinnedStarTexture::create_preview_or_fallback(
+            device,
+            resources,
+            body.companion().and_then(|companion| planet_previews.get(companion)),
+            [0, 0, 0, 255],
+            "companion albedo",
+        ) {
+            Ok(texture) => texture,
+            Err(error) => {
+                unsafe { albedo.destroy(device) };
+                return Err(error);
+            }
+        };
+        let ring = match saturn_ring_preview.filter(|_| Self::wants_ring(body)) {
+            Some(preview) => {
+                let source = preview.texture();
+                source.map_payload().map_err(Into::into).and_then(|mapped| {
+                    PinnedBgraTexture::create_from_preview(device, resources, STAR_PANORAMA_FORMAT, vk::SamplerAddressMode::CLAMP_TO_EDGE, source, mapped.bytes(), "saturn ring")
+                })
+            }
+            None => Self::create_fallback(device, resources),
+        };
+        match ring {
+            Ok(ring) => Ok((albedo, companion, ring)),
+            Err(error) => {
+                unsafe {
+                    albedo.destroy(device);
+                    companion.destroy(device);
+                }
+                Err(error)
+            }
+        }
+    }
+
     fn create_for_body(
         device: &Device,
         resources: &StarTextureResources,
@@ -5234,44 +5308,19 @@ impl PinnedPlanetTextures {
         saturn_ring_preview: Option<&RingPreview>,
     ) -> RendererResult<Self> {
         let fallback = Self::create_fallback(device, resources)?;
-        let albedo = match PinnedStarTexture::create_preview_or_fallback(
-            device,
-            resources,
-            planet_previews.get(body),
-            [0, 0, 0, 255],
-            "planet albedo",
-        ) {
-            Ok(texture) => texture,
+        let (albedo, companion, ring) = match Self::load(device, resources, body, planet_previews, saturn_ring_preview) {
+            Ok(textures) => textures,
             Err(error) => {
                 unsafe { fallback.destroy(device) };
-                return Err(error);
-            }
-        };
-        let ring = if body == crate::body::Body::Saturn {
-            match saturn_ring_preview {
-                Some(preview) => {
-                    let source = preview.texture();
-                    let mapped = source.map_payload()?;
-                    PinnedBgraTexture::create_from_preview(device, resources, STAR_PANORAMA_FORMAT, vk::SamplerAddressMode::CLAMP_TO_EDGE, source, mapped.bytes(), "saturn ring")
-                }
-                None => Self::create_fallback(device, resources),
-            }
-        } else {
-            Self::create_fallback(device, resources)
-        };
-        let ring = match ring {
-            Ok(texture) => texture,
-            Err(error) => {
-                unsafe {
-                    albedo.destroy(device);
-                    fallback.destroy(device);
-                }
                 return Err(error);
             }
         };
         Ok(Self {
             resident: body,
             albedo,
+            albedo_is_map: planet_previews.get(body).is_some(),
+            companion_is_map: body.companion().and_then(|companion| planet_previews.get(companion)).is_some(),
+            companion,
             ring,
             fallback,
             resources: *resources,
@@ -5280,8 +5329,8 @@ impl PinnedPlanetTextures {
 
     /// Descriptor infos for bindings 11..=15: binding 11 carries whichever
     /// body's albedo is resident (the shader reads it for every non-Earth
-    /// body), 15 Saturn's ring; 12..=14 are legacy slots kept as fallbacks so
-    /// the descriptor layout is unchanged.
+    /// body), 12 its companion's, 15 Saturn's ring; 13 and 14 are legacy
+    /// slots kept as fallbacks so the descriptor layout is unchanged.
     fn descriptor_infos(&self) -> [vk::DescriptorImageInfo; 5] {
         let info = |texture: &PinnedBgraTexture| {
             vk::DescriptorImageInfo::default()
@@ -5289,20 +5338,20 @@ impl PinnedPlanetTextures {
                 .image_view(texture.view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
         };
-        let resident_id = self.resident.id() as usize;
+        let not_earth = self.resident != crate::body::Body::Earth;
         [
-            info(if resident_id != 0 { &self.albedo } else { &self.fallback }),
+            info(if not_earth { &self.albedo } else { &self.fallback }),
+            info(&self.companion),
             info(&self.fallback),
             info(&self.fallback),
-            info(&self.fallback),
-            info(if resident_id == 4 { &self.ring } else { &self.fallback }),
+            info(&self.ring),
         ]
     }
 
-    /// Make `body`'s albedo (and Saturn's ring) resident, freeing the previous
-    /// one. The descriptor set is shared by every output, so the GPU must be
-    /// idle before the old texture is destroyed; the one-off stall only
-    /// happens on a body switch.
+    /// Make `body`'s albedo, its companion's and (when needed) Saturn's ring
+    /// resident, freeing the previous ones. The descriptor set is shared by
+    /// every output, so the GPU must be idle before the old textures are
+    /// destroyed; the one-off stall only happens on a body switch.
     fn swap(
         &mut self,
         device: &Device,
@@ -5314,43 +5363,25 @@ impl PinnedPlanetTextures {
         if body == self.resident {
             return Ok(());
         }
-        let albedo = PinnedStarTexture::create_preview_or_fallback(
-            device,
-            &self.resources,
-            planet_previews.get(body),
-            [0, 0, 0, 255],
-            "planet albedo",
-        )?;
-        let ring = (|| -> RendererResult<PinnedBgraTexture> {
-            match saturn_ring_preview.filter(|_| body == crate::body::Body::Saturn) {
-                Some(preview) => {
-                    let source = preview.texture();
-                    let mapped = source.map_payload()?;
-                    PinnedBgraTexture::create_from_preview(device, &self.resources, STAR_PANORAMA_FORMAT, vk::SamplerAddressMode::CLAMP_TO_EDGE, source, mapped.bytes(), "saturn ring")
-                }
-                None => Self::create_fallback(device, &self.resources),
-            }
-        })();
-        let ring = match ring {
-            Ok(ring) => ring,
-            Err(error) => {
-                unsafe { albedo.destroy(device) };
-                return Err(error);
-            }
-        };
+        let (albedo, companion, ring) = Self::load(device, &self.resources, body, planet_previews, saturn_ring_preview)?;
         if let Err(error) = unsafe { device.queue_wait_idle(self.resources.queue) } {
             unsafe {
                 albedo.destroy(device);
+                companion.destroy(device);
                 ring.destroy(device);
             }
             return Err(error.into());
         }
         let infos = {
             let old_albedo = std::mem::replace(&mut self.albedo, albedo);
+            let old_companion = std::mem::replace(&mut self.companion, companion);
             let old_ring = std::mem::replace(&mut self.ring, ring);
             self.resident = body;
+            self.albedo_is_map = planet_previews.get(body).is_some();
+            self.companion_is_map = body.companion().and_then(|companion| planet_previews.get(companion)).is_some();
             unsafe {
                 old_albedo.destroy(device);
+                old_companion.destroy(device);
                 old_ring.destroy(device);
             }
             self.descriptor_infos()
@@ -5371,6 +5402,7 @@ impl PinnedPlanetTextures {
 
     unsafe fn destroy(&self, device: &Device) {
         self.albedo.destroy(device);
+        self.companion.destroy(device);
         self.ring.destroy(device);
         self.fallback.destroy(device);
     }
@@ -7902,7 +7934,13 @@ impl OutputTarget {
                 // The other bodies in view (set 3), written after this
                 // output's fence: the GPU is done with last frame's.
                 if let Some(bodies) = self.bodies.as_ref() {
-                    bodies.write(&uniforms.body_points[..(uniforms.body_point_count as usize).min(MAX_BODY_POINTS)]);
+                    // Which maps are resident only the renderer knows.
+                    let (mut drawn, mut companion) = (uniforms.drawn_body, uniforms.companion);
+                    drawn.look[0] = if texture.planets.albedo_is_map { 1.0 } else { 0.0 };
+                    if texture.planets.companion_is_map {
+                        companion.colour[3] += 4.0;
+                    }
+                    bodies.write(&uniforms.body_points[..(uniforms.body_point_count as usize).min(MAX_BODY_POINTS)], drawn, companion);
                     device.device.cmd_bind_descriptor_sets(
                         command_buffer,
                         vk::PipelineBindPoint::GRAPHICS,
@@ -7996,6 +8034,19 @@ impl OutputTarget {
                 } else {
                     pipeline.earth_procedural
                 };
+                // earth.frag reads the bodies' block (set 3: the drawn
+                // body's parameters); the catalogue stars' own layout
+                // disturbed every set, so bind it again here.
+                if let Some(bodies) = self.bodies.as_ref() {
+                    device.device.cmd_bind_descriptor_sets(
+                        command_buffer,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        pipeline.layout,
+                        3,
+                        &[bodies.descriptor_set],
+                        &[],
+                    );
+                }
                 device.device.cmd_bind_pipeline(
                     command_buffer,
                     vk::PipelineBindPoint::GRAPHICS,
@@ -8615,7 +8666,7 @@ mod tests {
     #[test]
     fn solar_parallax_uses_selected_body_kilometres() {
         let uniforms = FrameUniforms { camera_position: [0.0, 4.0, 0.0], ..FrameUniforms::default() };
-        for body in crate::body::Body::ALL {
+        for body in crate::body::Body::all().take(crate::body::Body::PLANETARY) {
             let frame = ShaderFrame::from_uniforms(uniforms, LogicalRect::default(), body.id());
             let camera_km = 4.0 / SCENE_EARTH_RADIUS as f64 * body.equatorial_radius_km();
             let sun_km = uniforms.sun_distance_earth_radii as f64 * crate::astronomy::EARTH_EQUATORIAL_RADIUS_KM;
@@ -9361,9 +9412,10 @@ mod tests {
     }
 
     /// A planet is shot at sunny 16 for its own sunlight, a dark one up to
-    /// 1.5 stops over: Venus's clouds (0.72 AU) at its sunny 16, dark
+    /// 1.5 stops over, a bright one a stop under: Venus's clouds (0.72 AU)
+    /// a stop under its sunny 16, dark
     /// Mercury near perihelion (0.31 AU) at -3.37 + 1.5, below the Earth's
-    /// floor, and dim Neptune (29.9 AU) at its sunny 16.
+    /// floor, and dim Neptune (29.9 AU) metered inside its range.
     #[test]
     fn a_planet_is_exposed_for_its_own_sunlight() {
         let settle = |au: f32, log2_luminance: f32| {
@@ -9377,11 +9429,17 @@ mod tests {
             controller.ev
         };
         let sunny_16 = |au: f32| 2.0 * au.log2();
-        assert!((settle(0.722, 2.0) - sunny_16(0.722)).abs() < 0.05);
+        // Venus's clouds: the snow rule, a stop under sunny 16.
+        assert!((settle(0.722, 2.0) - (sunny_16(0.722) - 1.0)).abs() < 0.05);
         let mercury = settle(0.311, -6.0);
         assert!((mercury - (sunny_16(0.311) + 1.5)).abs() < 0.05, "{mercury}");
         assert!(mercury < ExposureController::MIN_EV);
-        assert!((settle(29.878, -8.0) - sunny_16(29.878)).abs() < 0.05);
+        // A reading as bright as sunlit snow there: the floor, a stop under.
+        assert!((settle(29.878, -8.0) - (sunny_16(29.878) - 1.0)).abs() < 0.05);
+        // Neptune's own disc (true albedo 0.6 under 1/893 of the Sun's
+        // light, log2 -10.5) is metered inside the range.
+        let neptune = settle(29.878, -10.5);
+        assert!(neptune > sunny_16(29.878) - 1.0 && neptune < sunny_16(29.878) + 1.5, "{neptune}");
     }
 }
 

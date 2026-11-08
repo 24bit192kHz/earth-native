@@ -604,13 +604,14 @@ fn load_optional_planet(
 }
 
 /// Resident-on-demand albedo maps for every non-Earth body, indexed by
-/// `Body::id()`. Each is optional; a missing map renders as a black globe.
+/// `Body::index()`. Each is optional; a body without a map is drawn with
+/// its mean albedo and colour (body.rs).
 #[derive(Default)]
-pub struct PlanetPreviews([Option<PlanetPreview>; crate::body::Body::COUNT]);
+pub struct PlanetPreviews(Vec<Option<PlanetPreview>>);
 
 impl PlanetPreviews {
     pub fn get(&self, body: crate::body::Body) -> Option<&PlanetPreview> {
-        self.0[body.id() as usize].as_ref()
+        self.0.get(body.index()).and_then(Option::as_ref)
     }
 
     pub fn any(&self) -> bool {
@@ -622,7 +623,7 @@ impl PlanetPreviews {
 /// reuses the sky Moon's `EARTH_NATIVE_MOON`).
 pub fn load_optional_planet_previews() -> Result<PlanetPreviews, DayColorError> {
     use crate::body::Body;
-    let mut previews = PlanetPreviews::default();
+    let mut previews = PlanetPreviews((0..Body::count()).map(|_| None).collect());
     for (body, variable) in [
         (Body::Jupiter, JUPITER_ENV),
         (Body::Mercury, MERCURY_ENV),
@@ -633,9 +634,41 @@ pub fn load_optional_planet_previews() -> Result<PlanetPreviews, DayColorError> 
         (Body::Neptune, NEPTUNE_ENV),
         (Body::Moon, MOON_ENV),
     ] {
-        previews.0[body.id() as usize] = load_optional_planet(variable, env::var_os(variable))?;
+        previews.0[body.index()] = load_optional_planet(variable, env::var_os(variable))?;
+    }
+    // Every other body: `<name>.bc1` (or .bgra) beside the planets' maps
+    // (pipeline/body_maps.py), the name with every non-alphanumeric run as
+    // a hyphen ("s-2003-j-23"). A broken map is reported and skipped.
+    if let Some(dir) = env::var_os("EARTH_NATIVE_NASA_DATA").map(PathBuf::from) {
+        for body in Body::all().skip(Body::PLANETARY) {
+            let stem = map_stem(body.name());
+            let found = ["bc1", "bgra"].iter().map(|extension| dir.join(format!("{stem}.{extension}"))).find(|path| {
+                let mut sidecar = path.clone().into_os_string();
+                sidecar.push(".json");
+                path.is_file() && Path::new(&sidecar).is_file()
+            });
+            if let Some(path) = found {
+                match load_optional_planet("EARTH_NATIVE_NASA_DATA (body map)", Some(path.into_os_string())) {
+                    Ok(preview) => previews.0[body.index()] = preview,
+                    Err(error) => eprintln!("earth-native: {} map skipped: {error}", body.display_name()),
+                }
+            }
+        }
     }
     Ok(previews)
+}
+
+/// A body's map file stem: lowercase, every run of other characters a hyphen.
+pub fn map_stem(name: &str) -> String {
+    let mut stem = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            stem.push(c.to_ascii_lowercase());
+        } else if !stem.ends_with('-') {
+            stem.push('-');
+        }
+    }
+    stem.trim_matches('-').to_owned()
 }
 
 /// Load the authored Saturn ring alpha map when supplied. Unlike the planet

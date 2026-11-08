@@ -10,9 +10,9 @@ use ash::{vk, Device};
 
 use super::{find_memory_type, RendererResult};
 
-/// At most this many bodies a frame (seven planets, the Earth, the Moon and
-/// room for moons).
-pub const MAX_BODY_POINTS: usize = 16;
+/// At most this many bodies a frame (the planets, the brightest moons,
+/// dwarf planets and asteroids in view, brightest first).
+pub const MAX_BODY_POINTS: usize = 64;
 const MAX_TARGETS: u32 = 32;
 
 /// One body as the camera sees it, in the scene frame.
@@ -21,12 +21,63 @@ const MAX_TARGETS: u32 = 32;
 pub struct BodyPoint {
     /// Unit direction from the camera; w: angular radius (radians).
     pub direction_radius: [f32; 4],
-    /// Unit direction from the body to the Sun; w: unused.
+    /// Unit direction from the body to the Sun; w: its distance from the
+    /// camera in the drawn body's scene units (what is in front of what).
     pub sun_direction: [f32; 4],
     /// rgb: the sunlit disc's radiance at normal incidence (Lambert albedo
     /// x colour x sunlight at the body, in the renderer's units); w: the
     /// whole disc's irradiance at the camera, in sunlight-at-1-AU units.
     pub radiance_flux: [f32; 4],
+}
+
+/// The body the body pass draws, for the bodies earth.frag has no
+/// built-in branch for (ids 9 and up: the Sun, Pluto, moons, dwarf
+/// planets, asteroids): its shape, light and the bodies that shade it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
+pub struct DrawnBody {
+    /// x: b/a, y: c/a (triaxial radii over the equatorial a); z: the true
+    /// (Lambert-equivalent) albedo the map is scaled to; w: Minnaert's k,
+    /// or <= 0 for Lunar-Lambert.
+    pub shape: [f32; 4],
+    /// x: 1 when a map is resident (else the mean albedo and colour; a
+    /// grey map is tinted by `colour`, earth.frag); y: unused; z: 1 to
+    /// draw it emissive (the Sun); w: unused.
+    pub look: [f32; 4],
+    /// rgb: the body's mean colour (linear, luminance 1); w: unused.
+    pub colour: [f32; 4],
+    /// Up to four bodies that can eclipse it (its planet, or a planet's
+    /// big moons): xyz centre relative to the drawn body's centre in its
+    /// scene units (its radius is 0.78), w radius in the same units (0:
+    /// none).
+    pub occluders: [[f32; 4]; 4],
+    /// Light from its planet on it (planetshine): xyz unit direction to
+    /// the planet (scene frame), w the planet's irradiance there in
+    /// sunlight-at-1-AU units (0: none).
+    pub shine: [f32; 4],
+    /// rgb: the planet's colour (luminance 1); w: unused.
+    pub shine_colour: [f32; 4],
+}
+
+/// A second textured globe the star pass traces: the planet seen from its
+/// moon (or Charon from Pluto), filling much of the sky.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
+pub struct Companion {
+    /// xyz: centre relative to the camera in the drawn body's scene units;
+    /// w: equatorial radius in those units (0: none).
+    pub centre_radius: [f32; 4],
+    /// Rows: its +X, +Y, +Z axes in the scene frame (world to body).
+    /// x.w: polar over equatorial radius; y.w: true albedo; z.w: Minnaert k.
+    pub axis_x: [f32; 4],
+    pub axis_y: [f32; 4],
+    pub axis_z: [f32; 4],
+    /// xyz: unit direction from it to the Sun (scene); w: sunlight there
+    /// (1 / au^2).
+    pub sun: [f32; 4],
+    /// rgb: its colour (ice giants: replaces the map's); w: flags, 1 =
+    /// Saturn's rings, 2 = replace the map colour, 4 = a map is resident.
+    pub colour: [f32; 4],
 }
 
 /// The uniform block's layout (std140: arrays of vec4 only).
@@ -35,6 +86,8 @@ pub struct BodyPoint {
 struct BodyPointsBlock {
     count: [u32; 4],
     points: [BodyPoint; MAX_BODY_POINTS],
+    drawn: DrawnBody,
+    companion: Companion,
 }
 
 /// Set layout (set 3 of the shared layout) and its pool.
@@ -152,9 +205,10 @@ impl BodyPointsBuffer {
         }
     }
 
-    /// Writes this frame's bodies (at most `MAX_BODY_POINTS`).
-    pub fn write(&self, points: &[BodyPoint]) {
-        let mut block = BodyPointsBlock { count: [0; 4], points: [BodyPoint::default(); MAX_BODY_POINTS] };
+    /// Writes this frame's bodies (at most `MAX_BODY_POINTS`), the drawn
+    /// body's parameters and the companion globe.
+    pub fn write(&self, points: &[BodyPoint], drawn: DrawnBody, companion: Companion) {
+        let mut block = BodyPointsBlock { count: [0; 4], points: [BodyPoint::default(); MAX_BODY_POINTS], drawn, companion };
         let count = points.len().min(MAX_BODY_POINTS);
         block.points[..count].copy_from_slice(&points[..count]);
         block.count[0] = count as u32;
