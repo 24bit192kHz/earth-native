@@ -166,6 +166,10 @@ impl Ephemeris {
             return Err(EphemerisError::Format("not an ENEPHEM2 file"));
         }
         let count = u32_at(bytes, 8)? as usize;
+        // The entries must fit the file: the count sizes the map below.
+        if count > bytes.len().saturating_sub(HEADER) / ENTRY {
+            return Err(EphemerisError::Format("more entries than the file holds"));
+        }
         let mut tracks = HashMap::with_capacity(count);
         let mut window = (f64::INFINITY, f64::NEG_INFINITY);
         for index in 0..count {
@@ -380,6 +384,14 @@ mod tests {
         assert!(Ephemeris::parse(b"ENEPHEM1").is_err());
         let mut bytes = file(&[(601, 699, 4.0e7, 2_460_000.5, 1.0, [0.0, 0.0, 1.0], vec![[1.0e5, 0.0, 0.0, 0.0, 0.0, 0.0]; 2])]);
         bytes.truncate(bytes.len() - 4);
+        assert!(Ephemeris::parse(&bytes).is_err());
+    }
+
+    #[test]
+    fn a_header_count_beyond_the_file_is_refused_without_allocating() {
+        let mut bytes = b"ENEPHEM2".to_vec();
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        bytes.extend_from_slice(&[0; 4]);
         assert!(Ephemeris::parse(&bytes).is_err());
     }
 }
