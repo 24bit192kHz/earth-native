@@ -59,6 +59,7 @@ use crate::{
 
 pub mod x11;
 mod control;
+mod hypr_ipc;
 mod layer_fade;
 mod travel;
 mod visibility;

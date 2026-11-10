@@ -8,9 +8,6 @@
 //! module only finds the stranded outputs; on other compositors it is inert.
 
 use std::{
-    env,
-    io::{Read, Write},
-    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process,
     time::{Duration, Instant},
@@ -18,8 +15,9 @@ use std::{
 
 use serde_json::Value;
 
+use super::hypr_ipc::{request, socket_path};
+
 const CHECK_EVERY: Duration = Duration::from_secs(1);
-const SOCKET_TIMEOUT: Duration = Duration::from_millis(100);
 const NAMESPACE: &str = "earth-native";
 
 pub(super) struct LayerFadeWatch {
@@ -32,11 +30,7 @@ pub(super) struct LayerFadeWatch {
 
 impl LayerFadeWatch {
     pub(super) fn new(now: Instant) -> Self {
-        let socket = env::var_os("HYPRLAND_INSTANCE_SIGNATURE").and_then(|signature| {
-            let runtime = env::var_os("XDG_RUNTIME_DIR")?;
-            Some(PathBuf::from(runtime).join("hypr").join(signature).join(".socket.sock"))
-        });
-        Self { socket, next_check: now, suspects: Vec::new() }
+        Self { socket: socket_path(), next_check: now, suspects: Vec::new() }
     }
 
     /// Output names whose layer has been stranded for two checks in a row.
@@ -48,7 +42,10 @@ impl LayerFadeWatch {
             return Vec::new();
         }
         self.next_check = now + CHECK_EVERY;
-        let current = query_stranded(socket).unwrap_or_default();
+        // No answer is not "nothing is stranded": the count carries on.
+        let Some(current) = query_stranded(socket) else {
+            return Vec::new();
+        };
         let (confirmed, suspects) = split_confirmed(current, &self.suspects);
         self.suspects = suspects;
         confirmed
@@ -59,16 +56,6 @@ impl LayerFadeWatch {
 /// confirmed output leaves the suspects, so a repair restarts its count.
 fn split_confirmed(current: Vec<String>, suspects: &[String]) -> (Vec<String>, Vec<String>) {
     current.into_iter().partition(|name| suspects.contains(name))
-}
-
-fn request(socket: &Path, command: &str) -> Option<Value> {
-    let mut stream = UnixStream::connect(socket).ok()?;
-    stream.set_read_timeout(Some(SOCKET_TIMEOUT)).ok()?;
-    stream.set_write_timeout(Some(SOCKET_TIMEOUT)).ok()?;
-    stream.write_all(command.as_bytes()).ok()?;
-    let mut reply = Vec::new();
-    stream.read_to_end(&mut reply).ok()?;
-    serde_json::from_slice(&reply).ok()
 }
 
 fn query_stranded(socket: &Path) -> Option<Vec<String>> {

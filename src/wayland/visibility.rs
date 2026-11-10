@@ -30,10 +30,8 @@
 use std::{
     collections::BTreeMap,
     env,
-    io::{Read, Write},
     os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
-    os::unix::net::UnixStream,
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -49,12 +47,12 @@ use wayland_protocols::wp::presentation_time::client::{
     wp_presentation::WpPresentation, wp_presentation_feedback::WpPresentationFeedback,
 };
 
+use super::hypr_ipc::{request, socket_path};
 use crate::vulkan::OutputView;
 
 /// The window list is read this often; a change is read again at once.
 const POLL_EVERY: Duration = Duration::from_secs(1);
 const POLL_AFTER_CHANGE: Duration = Duration::from_millis(250);
-const SOCKET_TIMEOUT: Duration = Duration::from_millis(100);
 /// A probe that answered asks again after this long (only a compositor that
 /// keeps drawing answers at once; a still one answers at its next frame).
 const REARM: Duration = Duration::from_millis(100);
@@ -107,8 +105,8 @@ pub struct ProbeToken {
 
 struct Probe {
     id: u64,
-    surface: WlSurface,
-    subsurface: WlSubsurface,
+    /// The probe's surface and subsurface (None only in unit tests).
+    handles: Option<(WlSurface, WlSubsurface)>,
     /// A feedback is out since then.
     asked: Option<Instant>,
     /// The output's frame count when it was asked.
@@ -119,8 +117,10 @@ struct Probe {
 
 impl Probe {
     fn destroy(self) {
-        self.subsurface.destroy();
-        self.surface.destroy();
+        if let Some((surface, subsurface)) = self.handles {
+            subsurface.destroy();
+            surface.destroy();
+        }
     }
 }
 
@@ -182,11 +182,7 @@ pub(super) struct OutputFacts<'a> {
 impl Visibility {
     pub(super) fn new(now: Instant) -> Self {
         // EARTH_NATIVE_DRAW_HIDDEN=1 keeps the old behaviour (draw it all).
-        let socket = env::var_os("EARTH_NATIVE_DRAW_HIDDEN").is_none().then(|| {
-            let signature = env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
-            let runtime = env::var_os("XDG_RUNTIME_DIR")?;
-            Some(PathBuf::from(runtime).join("hypr").join(signature).join(".socket.sock"))
-        }).flatten();
+        let socket = env::var_os("EARTH_NATIVE_DRAW_HIDDEN").is_none().then(socket_path).flatten();
         Self {
             socket,
             presentation: None,
@@ -237,12 +233,10 @@ impl Visibility {
             self.polls = self.polls.wrapping_add(1);
             let listed = request(&socket, "j/monitors").zip(request(&socket, "j/clients"));
             let mut changed = false;
-            for output in outputs {
-                let windows = match &listed {
-                    Some((monitors, clients)) => windows_on(monitors, clients, output.name, output.origin, output.size, self.rounding),
-                    // No answer: nothing is known to cover anything.
-                    None => Vec::new(),
-                };
+            // No answer: keep what is known; the probes still report any change.
+            for output in outputs.iter().filter(|_| listed.is_some()) {
+                let Some((monitors, clients)) = &listed else { break };
+                let windows = windows_on(monitors, clients, output.name, output.origin, output.size, self.rounding);
                 let debug = self.debug.then(|| format!("{windows:?}"));
                 let adopted = self.adopt(now, output, windows, compositor, qh);
                 if let (true, Some(windows)) = (adopted, debug) {
@@ -301,7 +295,7 @@ impl Visibility {
                         surface.commit();
                         let id = self.next_probe;
                         self.next_probe += 1;
-                        Probe { id, surface, subsurface, asked: None, asked_at_frame: 0, answered: None, covered: None }
+                        Probe { id, handles: Some((surface, subsurface)), asked: None, asked_at_frame: 0, answered: None, covered: None }
                     }).collect();
                     kept.push(Cover { address: window.address, rect: window.rect, fullscreen: window.fullscreen, probes });
                 }
@@ -333,8 +327,11 @@ impl Visibility {
                 if probe.asked.is_some() || probe.answered.is_some_and(|at| now.duration_since(at) < REARM) {
                     continue;
                 }
-                presentation.feedback(&probe.surface, qh, ProbeToken { output_id: *output_id, probe: probe.id });
-                probe.surface.commit();
+                let Some((surface, _)) = probe.handles.as_ref() else {
+                    continue;
+                };
+                presentation.feedback(surface, qh, ProbeToken { output_id: *output_id, probe: probe.id });
+                surface.commit();
                 probe.asked = Some(now);
                 probe.asked_at_frame = frames;
             }
@@ -617,16 +614,6 @@ pub(super) fn windows_on(monitors: &Value, clients: &Value, output: &str, origin
     }).collect()
 }
 
-fn request(socket: &Path, command: &str) -> Option<Value> {
-    let mut stream = UnixStream::connect(socket).ok()?;
-    stream.set_read_timeout(Some(SOCKET_TIMEOUT)).ok()?;
-    stream.set_write_timeout(Some(SOCKET_TIMEOUT)).ok()?;
-    stream.write_all(command.as_bytes()).ok()?;
-    let mut reply = Vec::new();
-    stream.read_to_end(&mut reply).ok()?;
-    serde_json::from_slice(&reply).ok()
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -696,6 +683,94 @@ mod tests {
         assert!(fullscreen[0].fullscreen);
         assert_eq!(fullscreen[0].rect, Rect { x: 0, y: 0, w: 1080, h: 2560 }, "a fullscreen window has no rounded corners");
         assert!(windows_on(&monitors, &clients, "HDMI-1", (0, 0), (1920, 1080), 0).is_empty());
+    }
+
+    fn probe(id: u64, covered: Option<bool>, asked: Option<Instant>, asked_at_frame: u64) -> Probe {
+        Probe { id, handles: None, asked, asked_at_frame, answered: None, covered }
+    }
+
+    fn probes(covered: Option<bool>, asked: Option<Instant>, asked_at_frame: u64) -> Vec<Probe> {
+        (1..=5).map(|id| probe(id, covered, asked, asked_at_frame)).collect()
+    }
+
+    /// A 1920x1080 output with one window.
+    fn watch(rect: Rect, fullscreen: bool, probes: Vec<Probe>, changed: Instant, frames: u64) -> Watch {
+        Watch {
+            size: (1920, 1080),
+            covers: vec![Cover { address: "0x1".into(), rect, fullscreen, probes }],
+            changed,
+            refresh_due: changed + REFRESH,
+            frames,
+            last_view: OutputView::Full,
+            last_steady: OutputView::Full,
+        }
+    }
+
+    const TILED: Rect = Rect { x: 1, y: 37, w: 1918, h: 1042 };
+    const WHOLE: Rect = Rect { x: 0, y: 0, w: 1920, h: 1080 };
+
+    #[test]
+    fn a_window_whose_probes_are_all_covered_leaves_only_the_rest() {
+        let start = Instant::now();
+        let watch = watch(TILED, false, probes(Some(true), None, 0), start, 0);
+        let OutputView::Region(rects) = watch.steady_view(start + Duration::from_secs(2)) else {
+            panic!("a covered window must leave a region");
+        };
+        let area: i64 = rects.iter().map(|rect| i64::from(rect[2]) * i64::from(rect[3])).sum();
+        assert_eq!(area, 1920 * 1080 - 1918 * 1042);
+    }
+
+    #[test]
+    fn one_probe_showing_through_means_the_window_is_not_cover() {
+        let start = Instant::now();
+        let mut all = probes(Some(true), None, 0);
+        all[2].covered = Some(false);
+        let watch = watch(TILED, false, all, start, 0);
+        assert_eq!(watch.steady_view(start + Duration::from_secs(2)), OutputView::Full);
+    }
+
+    #[test]
+    fn nothing_is_trusted_while_the_windows_settle() {
+        let start = Instant::now();
+        let watch = watch(TILED, false, probes(Some(true), None, 0), start, 0);
+        assert_eq!(watch.steady_view(start + Duration::from_millis(100)), OutputView::Full);
+    }
+
+    #[test]
+    fn a_fullscreen_window_hides_the_output() {
+        let start = Instant::now();
+        let watch = watch(WHOLE, true, probes(Some(true), None, 0), start, 0);
+        assert_eq!(watch.steady_view(start + Duration::from_secs(2)), OutputView::Hidden);
+    }
+
+    #[test]
+    fn probes_never_answered_while_frames_went_by_count_as_covered() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(2);
+        // Three frames of the wallpaper drawn since the question: nobody composes it.
+        let watch_drawn = watch(WHOLE, true, probes(None, Some(start), 10), start, 13);
+        assert_eq!(watch_drawn.steady_view(later), OutputView::Hidden);
+        // One frame is not enough to tell.
+        let watch_young = watch(WHOLE, true, probes(None, Some(start), 10), start, 11);
+        assert_eq!(watch_young.steady_view(later), OutputView::Full);
+    }
+
+    #[test]
+    fn a_probe_showing_through_wakes_the_frame_at_once() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(2);
+        let mut visibility = Visibility::new(start);
+        visibility.watches.insert(7, watch(WHOLE, true, probes(Some(true), None, 0), start, 0));
+        assert!(!visibility.wake);
+        visibility.answer(ProbeToken { output_id: 7, probe: 3 }, true, later);
+        assert!(visibility.wake);
+        assert_eq!(visibility.watches[&7].steady_view(later + Duration::from_millis(10)), OutputView::Full);
+        // And it stays whole after the settle time: that window is no cover now.
+        assert_eq!(visibility.watches[&7].steady_view(later + Duration::from_secs(5)), OutputView::Full);
+        // An answer that changes nothing wakes nobody.
+        visibility.wake = false;
+        visibility.answer(ProbeToken { output_id: 7, probe: 4 }, false, later);
+        assert!(!visibility.wake);
     }
 
     #[test]
