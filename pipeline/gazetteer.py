@@ -42,6 +42,7 @@ DOWNLOADS = {
         "ne_10m_geography_regions_points", "ne_10m_lakes")},
 }
 USER_AGENT = "earth-native-gazetteer/1"
+FETCH_LIMIT = 500_000_000   # the largest source is tens of megabytes
 GRID_W, GRID_H = 4096, 2048
 EARTH_KM = 6371.0
 
@@ -54,7 +55,9 @@ def fetch(raw: Path, name: str) -> Path:
     for attempt in range(4):
         try:
             with urlopen(Request(DOWNLOADS[name], headers={"User-Agent": USER_AGENT}), timeout=120) as response:
-                data = response.read()
+                data = response.read(FETCH_LIMIT + 1)
+                if len(data) > FETCH_LIMIT:
+                    raise ValueError(f"{name} exceeds the download size limit")
             break
         except OSError as error:
             if attempt == 3:
@@ -62,8 +65,14 @@ def fetch(raw: Path, name: str) -> Path:
             print(f"  retry {name}: {error}", file=sys.stderr, flush=True)
             time.sleep(3 + 5 * attempt)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_bytes(data)
-    tmp.replace(path)
+    try:
+        with open(tmp, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
     return path
 
 

@@ -43,6 +43,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 import urllib.request
 
 import numpy as np
@@ -187,15 +188,31 @@ def colour_from_b_v(b_v):
     return rgb / (rgb @ [0.2126, 0.7152, 0.0722])
 
 
-def fetch(url, path):
+FETCH_LIMIT = 4_000_000_000        # the largest source map so far is 0.36 GB
+FETCH_DEADLINE_SECONDS = 6 * 3600
+
+
+def fetch(url, path, limit=FETCH_LIMIT, deadline_seconds=FETCH_DEADLINE_SECONDS):
     if path.is_file() and path.stat().st_size > 0:
         return path
     temporary = path.with_suffix(path.suffix + ".part")
     request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(request, timeout=600) as response, open(temporary, "wb") as handle:
-        while chunk := response.read(1 << 20):
-            handle.write(chunk)
-    temporary.replace(path)
+    deadline = time.monotonic() + deadline_seconds
+    try:
+        with urllib.request.urlopen(request, timeout=600) as response, open(temporary, "wb") as handle:
+            total = 0
+            while chunk := response.read(1 << 20):
+                total += len(chunk)
+                if total > limit:
+                    raise ValueError("download exceeds size limit")
+                if time.monotonic() > deadline:
+                    raise TimeoutError("download exceeded its deadline")
+                handle.write(chunk)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
     return path
 
 

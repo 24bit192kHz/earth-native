@@ -51,7 +51,9 @@ def main():
                 req = urllib.request.Request(url.format(r=r, c=c), headers={"User-Agent": UA})
                 data = urllib.request.urlopen(req, timeout=60).read()
                 tmp = f"{a.out}/{r}/{c}.jpg.part"
-                open(tmp, "wb").write(data); os.rename(tmp, f"{a.out}/{r}/{c}.jpg")
+                with open(tmp, "wb") as handle:
+                    handle.write(data)
+                os.rename(tmp, f"{a.out}/{r}/{c}.jpg")
                 return 1
             except urllib.error.HTTPError as e:
                 if e.code == 404:
