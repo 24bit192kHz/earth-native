@@ -657,14 +657,33 @@ def select_ranges(index):
     # Skin temperature (the sea surface over open water): bounds the clear
     # infrared reference there (`cloud_cover`).
     wanted[("TMP", "surface")] = "skin"
+    # Wind 10 m above the surface: how rough the sea is, for the sunglint
+    # (`wind_texels`). Optional: a cycle without it is still a cycle.
+    optional = {("UGRD", "10 m above ground"): "u10", ("VGRD", "10 m above ground"): "v10"}
     found = {}
     for row, following in zip(rows, rows[1:]):
-        name = wanted.get(tuple(row[3:5]))
+        name = wanted.get(tuple(row[3:5])) or optional.get(tuple(row[3:5]))
         if name:
             found[name] = (int(row[1]), int(following[1]) - 1)
-    if set(found) != set(wanted.values()):
+    if not set(wanted.values()) <= set(found):
         raise ValueError("GFS cycle is missing a required field")
     return found
+
+
+WIND_FULL_SPEED = 30.0   # m/s at 255 in the wind texture's first channel
+WIND_COMPONENT_RANGE = 60.0   # u and v: -60..+60 m/s over 0..255
+
+
+def wind_texels(u, v):
+    """The 10 m wind as texture bytes, (720, 1440, 3) uint8: speed / 30 m/s,
+    then the eastward and northward components as 0.5 + value / 120 (so 128
+    is calm)."""
+    u = np.asarray(u, np.float32)
+    v = np.asarray(v, np.float32)
+    speed = np.clip(np.hypot(u, v) / WIND_FULL_SPEED, 0, 1)
+    east = np.clip(0.5 + u / (2 * WIND_COMPONENT_RANGE), 0, 1)
+    north = np.clip(0.5 + v / (2 * WIND_COMPONENT_RANGE), 0, 1)
+    return np.round(np.stack((speed, east, north), axis=-1) * 255).astype(np.uint8)
 
 
 def decode_grib(payload, expected_utc=None):
@@ -1638,12 +1657,31 @@ def weather():
                 low_cloud = np.clip(fields["low"] / 100, 0, 1)
                 atomic_bytes(DATA / "weather" / "gfs-low-cloud.npy", _npy(low_cloud.astype(np.float16)))
                 atomic_bytes(DATA / "weather" / "gfs-skin.npy", _npy(np.clip(fields["skin"], 150, 350).astype(np.float32)))
+                if "u10" in fields and "v10" in fields:
+                    atomic_bytes(DATA / "weather" / "gfs-wind.npy",
+                                 _npy(np.stack((fields["u10"], fields["v10"]), axis=-1).astype(np.float16)))
+                else:
+                    (DATA / "weather" / "gfs-wind.npy").unlink(missing_ok=True)
             try:
                 aurora, aurora_utc = aurora_field()
             except Exception as error:  # optional: never a failure
                 print(f"OVATION unavailable, aurora disabled: {error}", file=sys.stderr, flush=True)
                 aurora, aurora_utc = np.zeros((720, 1440), dtype=np.uint8), 0
             generation = DATA / "weather" / f"{candidate:%Y%m%dT%H}-{int(now.timestamp())}"
+            # The cycle's 10 m wind, for the renderer's sea roughness
+            # (wind.bgra, named in the manifest as wind_texture).
+            wind_meta = {}
+            try:
+                wind = np.load(DATA / "weather" / "gfs-wind.npy").astype(np.float32)
+                if wind.shape != (720, 1440, 2):
+                    raise ValueError("cached wind malformed")
+                wind_asset = preview(generation, "wind", wind_texels(wind[..., 0], wind[..., 1]))
+                wind_meta = {"wind_texture": str(generation / wind_asset["file"]), "wind_sha256": wind_asset["sha256"],
+                             "wind_unix_utc": int(candidate.timestamp()),
+                             "wind_channels": {"r": "10 m wind speed / 30 m/s", "g": "0.5 + eastward wind / 120 m/s",
+                                               "b": "0.5 + northward wind / 120 m/s"}}
+            except (OSError, ValueError) as error:
+                print(f"10 m wind unavailable, the sea keeps one roughness: {error}", file=sys.stderr, flush=True)
             clouds_meta = retained_cloud_metadata(existing, now)
             convection = None
             try:
@@ -1762,7 +1800,7 @@ def weather():
                         "width": 1440, "height": 720,
                         "lightning": "GOES-GLM-observed+simulated" if lightning is not None else "simulated-from-CAPE-and-precipitation",
                         "channels": {"r": "cloud fraction * (1-exp(-75 * column cloud water kg/m2))", "g": "CAPE / 4000 J/kg", "b": "log1p(precipitation mm/h) / log(51)", "a": "OVATION aurora probability / 100 percent"},
-                        **clouds_meta}
+                        **wind_meta, **clouds_meta}
             atomic_json(existing_path, metadata)
             # Never removed: this generation, the one current.json's fields
             # point at, and a cloud observation retained after fetch failures
@@ -1786,7 +1824,7 @@ def weather():
 
 GENERATION_FILES = {"fields.bgra", "fields.bgra.json", "clouds.bgra", "clouds.bgra.json",
                     "clouds-props.bgra", "clouds-props.bgra.json", "clouds-detail.bc4", "clouds-detail.bc4.json",
-                    "clouds-snow.bgra", "clouds-snow.bgra.json"}
+                    "clouds-snow.bgra", "clouds-snow.bgra.json", "wind.bgra", "wind.bgra.json"}
 
 
 def prune_generations(weather_dir, keep, now=None, settle_seconds=3600):

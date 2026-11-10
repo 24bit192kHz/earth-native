@@ -1237,3 +1237,61 @@ class LightningTests(unittest.TestCase):
         self.assertEqual(int(steered[301, 401, 2]), 50)                                # watched, silent: rain cut, no storm
         np.testing.assert_array_equal(steered[:, 800:], plain[:, 800:])               # unwatched: as without it
         np.testing.assert_array_equal(pipeline.steer_storms(packed, None, (density, watched))[:, 800:], packed[:, 800:])
+
+
+class SurfaceWindTests(unittest.TestCase):
+    INDEX = "\n".join([
+        "1:0:d=x:TCDC:entire atmosphere:anl:", "2:100:d=x:CAPE:surface:anl:",
+        "3:400:d=x:PRATE:surface:anl:",
+        "4:600:d=x:CWAT:entire atmosphere (considered as a single layer):anl:",
+        "5:900:d=x:LCDC:low cloud layer:anl:", "6:1000:d=x:TMP:surface:anl:",
+        "7:1200:d=x:UGRD:10 m above ground:anl:", "8:1500:d=x:VGRD:10 m above ground:anl:",
+        "9:1800:d=x:TMP:2 m above ground:anl:"])
+
+    def test_the_wind_fields_are_found_but_not_required(self):
+        ranges = pipeline.select_ranges(self.INDEX)
+        self.assertEqual(ranges["u10"], (1200, 1499))
+        self.assertEqual(ranges["v10"], (1500, 1799))
+        without = "\n".join(line for line in self.INDEX.splitlines() if "10 m above ground" not in line)
+        self.assertNotIn("u10", pipeline.select_ranges(without))
+        self.assertIn("skin", pipeline.select_ranges(without))
+
+    def test_wind_bytes_hold_speed_and_direction(self):
+        u = np.array([[0.0, 30.0, -60.0, 100.0]], np.float32)
+        v = np.array([[0.0, 0.0, 0.0, 0.0]], np.float32)
+        texels = pipeline.wind_texels(u, v)
+        self.assertEqual(texels.shape, (1, 4, 3))
+        self.assertEqual(texels[0, 0].tolist(), [0, 128, 128])      # calm
+        self.assertEqual(texels[0, 1].tolist(), [255, 191, 128])    # 30 m/s from the west
+        self.assertEqual(texels[0, 2].tolist(), [255, 0, 128])      # speed clamps at 30, direction at 60
+        self.assertEqual(texels[0, 3].tolist(), [255, 255, 128])
+
+    def test_a_new_cycle_writes_the_wind_and_names_it_in_the_manifest(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 10, 5, 12, 30, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as directory, patch.object(pipeline, "DATA", Path(directory)), \
+                patch.object(pipeline, "datetime") as clock, \
+                patch.object(pipeline, "download", return_value=self.INDEX.encode()), \
+                patch.object(pipeline, "decode_grib", return_value=np.full((720, 1440), 3.0)), \
+                patch.object(pipeline, "aurora_field", return_value=(np.zeros((720, 1440), np.uint8), 0)), \
+                patch.object(pipeline, "aerosol_field", side_effect=OSError("offline")), \
+                patch.object(pipeline, "sea_ice_field", side_effect=OSError("offline")), \
+                patch.object(pipeline, "live_clouds", side_effect=OSError("offline")):
+            clock.now.return_value = now
+            result = pipeline.weather()
+            wind = Path(result["wind_texture"])
+            self.assertEqual(wind.name, "wind.bgra")
+            self.assertEqual(wind.parent, Path(result["texture"]).parent)
+            self.assertEqual(result["wind_unix_utc"], result["valid_unix_utc"])
+            texels = np.frombuffer(wind.read_bytes(), np.uint8).reshape(720, 1440, 4)
+            # u = v = 3 m/s: speed 4.24 / 30, components 0.5 + 3 / 120; stored blue, green, red, alpha.
+            self.assertEqual(texels[100, 200].tolist(), [134, 134, 36, 255])
+            self.assertTrue((Path(directory) / "weather" / "gfs-wind.npy").is_file())
+            # The same cycle again: the cached wind is written into the new generation.
+            clock.now.return_value = now.replace(minute=45)
+            again = pipeline.weather()
+            self.assertNotEqual(again["wind_texture"], result["wind_texture"])
+            self.assertTrue(Path(again["wind_texture"]).is_file())
+
+    def test_generations_holding_wind_are_still_pruned(self):
+        self.assertTrue({"wind.bgra", "wind.bgra.json"} <= pipeline.GENERATION_FILES)
