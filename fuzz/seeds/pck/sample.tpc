@@ -1,0 +1,60 @@
+        \begindata
+
+        BODY10_POLE_RA         = (  286.13       0.          0. )
+        BODY10_POLE_DEC        = (   63.87       0.          0. )
+        BODY10_PM              = (   84.176     14.18440     0. )
+        BODY10_LONG_AXIS       = (    0.                        )
+
+\begintext
+
+Mercury
+
+     Old values:
+
+        Values are from the 2009 IAU report.
+
+
+        body199_pole_ra          = (  281.0097   -0.0328     0. )
+        body199_pole_dec         = (   61.4143   -0.0049     0. )
+        body199_pm               = (  329.5469    6.1385025  0. )
+
+        body199_long_axis        = (    0.                        )
+
+        body199_nut_prec_ra  = ( 0. 0. 0. 0. 0. )
+
+        body199_nut_prec_dec = ( 0. 0. 0. 0. 0. )
+
+        body199_nut_prec_pm  = (    0.00993822
+                                   -0.00104581
+                                   -0.00010280
+                                   -0.00002364
+                                   -0.00000532  )
+
+
+     Current values:
+
+\begindata
+
+        BODY199_POLE_RA          = (  281.0103   -0.0328     0. )
+        BODY199_POLE_DEC         = (   61.4155   -0.0049     0. )
+        BODY199_PM               = (  329.5988    6.1385108  0. )
+
+        BODY199_LONG_AXIS        = (    0.                        )
+
+        BODY199_NUT_PREC_RA  = ( 0. 0. 0. 0. 0. )
+
+        BODY199_NUT_PREC_DEC = ( 0. 0. 0. 0. 0. )
+
+        BODY199_NUT_PREC_PM  = (    0.01067257
+                                   -0.00112309
+                                   -0.00011040
+                                   -0.00002539
+                                   -0.00000571  )
+\begintext
+
+           The linear coefficients have been scaled up from degrees/day
+           to degrees/century, because the SPICELIB PCK reader expects
+           these units. The original constants were:
+
+                                    174.7910857      4.092335
+                                    349.5821714      8.184670

@@ -17,7 +17,7 @@ fn kernel() -> &'static HashMap<String, Vec<f64>> {
 
 /// `NAME = ( v1 v2 ... )` assignments inside `\begindata` blocks; text
 /// blocks (`\begintext`) are commentary and are skipped, as SPICE does.
-fn parse(text: &str) -> HashMap<String, Vec<f64>> {
+pub(crate) fn parse(text: &str) -> HashMap<String, Vec<f64>> {
     let mut data = String::new();
     let mut in_data = false;
     for line in text.lines() {

@@ -10,6 +10,8 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 astronomy-engine-bindings = "=2.1.19"
+jiff = { version = "0.2.38", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+libc = "0.2"
 memmap2 = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -44,6 +46,27 @@ bench = false
 [[bin]]
 name = "aurora_grid"
 path = "fuzz_targets/aurora_grid.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ephemeris"
+path = "fuzz_targets/ephemeris.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pck"
+path = "fuzz_targets/pck.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "places"
+path = "fuzz_targets/places.rs"
 test = false
 doc = false
 bench = false

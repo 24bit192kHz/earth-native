@@ -11,7 +11,7 @@ import time
 
 ROOT = Path(__file__).resolve().parent
 PROJECT = ROOT.parent
-RUST_TARGETS = ["earthvt", "ipc", "weather_state", "aurora_grid"]
+RUST_TARGETS = ["earthvt", "ipc", "weather_state", "aurora_grid", "ephemeris", "pck", "places"]
 TARGETS = RUST_TARGETS + ["sgp4"]
 
 

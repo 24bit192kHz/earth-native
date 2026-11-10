@@ -1,0 +1,5 @@
+Paris	Paris	Lutetia|Parisii	city	48.8566	2.3522	2100000	FR	France	Ile-de-France	Europe/Paris	0.9	120
+Tokyo	Tokyo		city	35.6762	139.6503	13960000	JP	Japan	Tokyo	Asia/Tokyo	1.0	300
+Reykjavik	Reykjavik		city	64.1466	-21.9426	131000	IS	Iceland	Capital Region	Atlantic/Reykjavik	0.6	80
+Mount Everest	Mount Everest	Chomolungma	peak	27.9881	86.9250	0	NP	Nepal		Asia/Kathmandu	0.4	50
+Nile Delta	Nile Delta		river	30.5	31.0	0	EG	Egypt		Africa/Cairo	0.3	400

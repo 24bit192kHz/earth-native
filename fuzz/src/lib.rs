@@ -24,3 +24,20 @@ pub mod weather {
         state.validate().is_ok()
     }
 }
+
+#[path = "../../src/ephemeris.rs"]
+pub mod ephemeris;
+#[path = "../../src/pck.rs"]
+pub mod pck;
+#[path = "../../src/places.rs"]
+pub mod places;
+
+// The text parsers as production calls them; these adapters add no API.
+pub fn pck_entries(text: &str) -> usize {
+    pck::parse(text).len()
+}
+
+pub fn place_lines(text: &str) -> usize {
+    let (places, skipped) = places::parse_places(text);
+    places.len() + skipped + places::parse_regions(text).len()
+}

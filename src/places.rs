@@ -672,7 +672,7 @@ fn is_sea_kind(kind: &str) -> bool {
     kind == "ocean" || kind == "sea" || kind == "lake"
 }
 
-fn parse_places(text: &str) -> (Vec<Place>, usize) {
+pub(crate) fn parse_places(text: &str) -> (Vec<Place>, usize) {
     let mut places = Vec::new();
     let mut skipped = 0;
     for (n, line) in text.lines().enumerate() {
@@ -740,7 +740,7 @@ fn parse_place_line(line: &str) -> Option<Place> {
 
 /// Parses regions.tsv. Lines that are not `id kind name [cc]` are ignored, so
 /// a header line is skipped automatically.
-fn parse_regions(text: &str) -> HashMap<u16, Region> {
+pub(crate) fn parse_regions(text: &str) -> HashMap<u16, Region> {
     let mut out = HashMap::new();
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').map(str::trim).collect();
