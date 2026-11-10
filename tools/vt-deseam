@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""Level the seams of the Sentinel-2 cloudless mosaic in a day VT level.
+
+Usage: vt-deseam --in OLD1.rgba --out NEW1.rgba [--workers 6] [--region W,S,E,N]
+  OLD1.rgba  65536x32768 RGBA, sRGB, alpha = water (earth-bake decode-vt-mip)
+  NEW1.rgba  the same with the seams levelled, written in place (8.6 GB)
+
+EOX's mosaic joins Sentinel-2 passes taken on different days,
+so the ground steps in brightness and colour along long straight lines: the
+edges of the orbit's swaths. They are found as what
+terrain almost never is: a step, sharp to a pixel, of one sign and straight for
+over 100 km along the orbit's ground track (known at every latitude). Only each
+step's own height is taken out:
+
+  minimise |grad C + J|^2 + kappa^2 |C|^2      (J: the steps found)
+
+C is the correction in log linear light. It cancels each step exactly on its
+line and fades away within DECAY_KM on either side, so the texture, rivers and
+roads across a seam stay as they were. A false detection can only tint a
+broad area by the size of the step it took.
+"""
+import argparse, math, os, shutil
+from concurrent.futures import ProcessPoolExecutor
+import numpy as np
+from scipy import fft as sfft
+
+W, H = 65536, 32768
+PPD = W / 360.0                 # texels per degree
+KM_PER_PX = 111.32 / PPD
+TILE, MARGIN = 2048, 256        # solved tile, overlap on each side
+BAND = 128                      # rows of one detection band (77 km)
+STEP_K = 12                     # texels averaged on each side of a step
+GUARD = 2                       # texels left out each side (the edge's own width)
+SHARP_FLOOR = 0.05              # a step over 2 texels, log linear light (5 %)
+SHARP_OVER_MEDIAN = 3.0         # and over the band's typical 2-texel step
+COHERENT_MIN = 0.75             # share of 10 km bins with the step's sign and size
+MIN_BANDS = 2                   # consecutive bands, >= 115 km
+DECAY_KM = 35.0
+MAX_LAT = 78.0
+TRACK_SEARCH = np.arange(-0.02, 0.0201, 0.005)   # around the orbit's slope
+INC = math.radians(98.62)       # Sentinel-2
+REV_DEG = 360.0 / 14.3          # the Earth's turn under one revolution
+
+LIN = ((np.arange(256) / 255.0 + 0.055) / 1.055) ** 2.4
+LIN[:11] = np.arange(11) / 255.0 / 12.92
+LIN = LIN.astype(np.float32)
+
+
+def to_srgb(x):
+    x = np.clip(x, 0.0, 1.0)
+    s = np.where(x <= 0.0031308, 12.92 * x, 1.055 * np.power(x, 1 / 2.4) - 0.055)
+    return np.round(s * 255.0).astype(np.uint8)
+
+
+def track_slope(lat_deg):
+    """dlon/dlat of the descending ground track (a straight line locally)."""
+    def lon(la):
+        u = math.pi - math.asin(max(-1.0, min(1.0, math.sin(math.radians(la)) / math.sin(INC))))
+        return math.degrees(math.atan2(math.cos(INC) * math.sin(u), math.cos(u))) % 360.0 - (u - math.pi) / (2 * math.pi) * REV_DEG
+    return (lon(lat_deg + 0.05) - lon(lat_deg - 0.05)) / 0.1
+
+
+def sheared_profile(L, valid, shear):
+    """Mean of L along lines x = x0 + shear * (y - yc); with x0 the first axis."""
+    rows, cols = L.shape
+    yc = (rows - 1) / 2
+    shift = np.rint(shear * (np.arange(rows) - yc)).astype(int)
+    pad = int(abs(shift).max()) + 1
+    index = (np.arange(cols)[None, :] + shift[:, None]).clip(0, cols - 1)
+    took = np.take_along_axis(valid, index, 1).astype(np.float32)
+    total = (np.take_along_axis(L, index, 1) * took).sum(0)
+    count = took.sum(0)
+    return np.divide(total, count, out=np.full(cols, np.nan, np.float32), where=count > 0.7 * rows), pad
+
+
+def box_step(p, k, g):
+    """Mean of p over (x+g, x+g+k] minus over [x-g-k, x-g), NaN if any is."""
+    finite = np.isfinite(p)
+    cs = np.concatenate([[0.0], np.cumsum(np.where(finite, p, 0.0), dtype=np.float64)])
+    cn = np.concatenate([[0], np.cumsum(finite)])
+    n = len(p)
+    out = np.full(n, np.nan)
+    i = np.arange(g + k, n - g - k - 1)
+    full = (cn[i + 1 + g + k] - cn[i + 1 + g] == k) & (cn[i - g] - cn[i - g - k] == k)
+    i = i[full]
+    out[i] = (cs[i + 1 + g + k] - cs[i + 1 + g]) / k - (cs[i - g] - cs[i - g - k]) / k
+    return out
+
+
+def line_bins(L, valid, x_mid, shear):
+    """Step across a line per 16-row bin of the band (log), NaN where masked."""
+    rows = L.shape[0]
+    yc = (rows - 1) / 2
+    steps = np.full(rows // 16, np.nan, np.float32)
+    for b in range(rows // 16):
+        row = np.arange(b * 16, b * 16 + 16)
+        e = np.rint(x_mid + shear * (row - yc)).astype(int)
+        if e.min() < 8 or e.max() >= L.shape[1] - 8:
+            continue
+        right = np.stack([L[row, e + d] for d in (1, 2, 3)], 1)
+        left = np.stack([L[row, e - d] for d in (2, 3, 4)], 1)
+        ok = np.stack([valid[row, e + d] for d in (1, 2, 3)] + [valid[row, e - d] for d in (2, 3, 4)], 1).all(1)
+        if ok.sum() >= 12:
+            steps[b] = np.median(right[ok].mean(1) - left[ok].mean(1))
+    return steps
+
+
+def scan_band(L, valid, shears):
+    """Candidates (x at the band's middle, shear, signed step, score) in one band.
+
+    A seam is a step sharp to a texel with one sign along its whole length;
+    terrain gives a big step here and there, of mixed sign."""
+    found = []
+    for shear in shears:
+        p, pad = sheared_profile(L, valid, float(shear))
+        sharp = box_step(p, 2, 1)
+        guard = pad + STEP_K + GUARD
+        absolute = np.abs(sharp)
+        absolute[:guard] = np.nan
+        absolute[-guard:] = np.nan
+        if not np.isfinite(absolute).any():
+            continue
+        floor = max(SHARP_FLOOR, SHARP_OVER_MEDIAN * float(np.nanmedian(absolute)))
+        order = np.argsort(np.nan_to_num(-absolute))
+        picked = []
+        for x in order:
+            if not absolute[x] > floor or len(picked) >= 48:
+                break
+            if any(abs(int(x) - q) < 4 for q in picked):
+                continue
+            picked.append(int(x))
+            bins = line_bins(L, valid, x, float(shear))
+            good = np.isfinite(bins)
+            if good.sum() < 6:
+                continue
+            same = (np.sign(bins[good]) == np.sign(sharp[x])) & (np.abs(bins[good]) > 0.3 * absolute[x])
+            coherent = float(same.mean())
+            if coherent >= COHERENT_MIN:
+                found.append((int(x), float(shear), float(np.median(bins[good])), coherent * float(absolute[x])))
+    return found
+
+
+def link_lines(bands):
+    """Group the bands' candidates into lines seen in consecutive bands.
+
+    bands: [(y_middle, candidates)]. Returns [(shear, x at y=0, y0, y1, z)]."""
+    lines = []
+    for y, candidates in bands:
+        for x, shear, step, z in candidates:
+            x0 = x - shear * y
+            for line in lines:
+                if abs(line["shear"] - shear) < 0.011 and abs(line["x0"] + line["shear"] * y - x) < 3.0 and y - line["y1"] <= BAND:
+                    if y > line["y1"]:
+                        line["n"] += 1
+                    line["y1"] = y
+                    line["z"] = max(line["z"], z)
+                    if z > line["best"]:
+                        line.update(best=z, shear=shear, x0=x0)
+                    break
+            else:
+                lines.append(dict(shear=shear, x0=x0, y0=y, y1=y, n=1, z=z, best=z, sign=np.sign(step)))
+    # A line is reported once per shear that saw it: keep the strongest.
+    lines = [l for l in lines if l["n"] >= MIN_BANDS]
+    lines.sort(key=lambda l: -l["z"])
+    kept = []
+    for l in lines:
+        ym = 0.5 * (l["y0"] + l["y1"])
+        if not any(abs(k["x0"] + k["shear"] * ym - l["x0"] - l["shear"] * ym) < (10 if k["sign"] == l["sign"] else 3)
+                   and min(l["y1"], k["y1"]) >= max(l["y0"], k["y0"]) for k in kept):
+            kept.append(l)
+    return kept
+
+
+def detect(L, valid, lat_top):
+    """Lines of steps in L along the descending ground track."""
+    rows = L.shape[0]
+    bands = []
+    for y0 in range(0, rows - BAND + 1, BAND // 2):
+        lat = lat_top - (y0 + BAND / 2) / PPD
+        if abs(lat) < MAX_LAT:
+            shears = -track_slope(lat) + TRACK_SEARCH           # rows go south
+            bands.append((y0 + BAND // 2, scan_band(L[y0:y0 + BAND], valid[y0:y0 + BAND], shears)))
+    return link_lines(bands)
+
+
+def step_along(L, valid, line, length):
+    """The step per 16-row bin along a line, per channel (log), NaN where absent."""
+    y0 = max(0, line["y0"] - BAND // 2)
+    y1 = min(length, line["y1"] + BAND // 2)
+    bins = list(range(y0, y1 - 15, 16))
+    steps = np.full((len(bins), 3), np.nan, np.float32)
+    for b, y in enumerate(bins):
+        rows = np.arange(y, y + 16)
+        edge = np.rint(line["x0"] + line["shear"] * rows).astype(int)
+        if edge.min() < 8 or edge.max() >= L.shape[1] - 9:
+            continue
+        ok = np.ones(len(rows), bool)
+        a = np.empty((len(rows), 3), np.float32)
+        for r, (row, e) in enumerate(zip(rows, edge)):
+            if not (valid[row, e - 5:e - 2].all() and valid[row, e + 3:e + 6].all()):
+                ok[r] = False
+                continue
+            a[r] = L[row, e + 3:e + 6].mean(0) - L[row, e - 5:e - 2].mean(0)
+        if ok.sum() >= 12:
+            steps[b] = np.median(a[ok], axis=0)
+    return bins, steps
+
+
+def smooth_steps(steps):
+    """Fill gaps and smooth a step along its line; zero where it fades out."""
+    present = np.isfinite(steps[:, 0])
+    if present.sum() < 3:
+        return None
+    x = np.arange(len(steps))
+    filled = np.stack([np.interp(x, x[present], steps[present, c]) for c in range(3)], 1)
+    k = np.array([1, 2, 3, 2, 1], np.float32)
+    k /= k.sum()
+    return np.stack([np.convolve(np.pad(filled[:, c], 2, "edge"), k, "valid") for c in range(3)], 1)
+
+
+def edge_shape(L, valid, line):
+    """How the line's step is spread over the texels across it, as measured.
+
+    A seam is 3-4 texels wide; cancelling it as a one-texel step left a thin
+    pale line where its own width stayed. Mean difference between neighbouring
+    texels across the line, offsets -4..3, sums to 1 (a single texel if the
+    measured shape is not a clean step)."""
+    y0 = max(0, line["y0"] - BAND // 2)
+    y1 = min(L.shape[0], line["y1"] + BAND // 2)
+    rows = np.arange(y0, y1)
+    edge = np.rint(line["x0"] + line["shear"] * rows).astype(int)
+    keep = (edge > 7) & (edge < L.shape[1] - 8)
+    rows, edge = rows[keep], edge[keep]
+    single = np.zeros(8, np.float32)
+    single[4] = 1.0
+    if len(rows) < 32:
+        return single
+    offsets = np.arange(-5, 5)
+    columns = edge[:, None] + offsets[None, :]
+    ok = valid[rows[:, None], columns].all(1)
+    if ok.sum() < 32:
+        return single
+    profile = L[rows[ok][:, None], columns[ok]].mean(-1).mean(0)
+    shape = np.diff(profile)[:8].astype(np.float32)
+    total = float(shape.sum())
+    if abs(total) < 0.02:
+        return single
+    shape /= total
+    if shape.max() > 1.2 or shape.min() < -0.35:
+        return single
+    return shape
+
+
+def add_line(J, L, valid, line):
+    """Accumulate one line's step gradient (J[c], forward difference along x)."""
+    length = L.shape[0]
+    bins, steps = step_along(L, valid, line, length)
+    s = smooth_steps(steps)
+    if s is None:
+        return 0
+    shape = edge_shape(L, valid, line)
+    n = 0
+    for b, y in enumerate(bins):
+        for row in range(y, min(y + 16, length)):
+            i = int(round(line["x0"] + line["shear"] * row))
+            if 8 <= i < L.shape[1] - 8:
+                for c in range(3):
+                    J[c][row, i - 5:i + 3] += s[b, c] * shape
+        n += 1
+    return n
+
+
+def solve(jx, jy, kappa):
+    """(DxT Dx + DyT Dy + k^2) C = -(DxT Jx + DyT Jy), Neumann boundaries."""
+    rhs = np.zeros_like(jx, np.float64)
+    rhs -= -jx                                   # Dx^T f[i] = f[i-1] - f[i]
+    rhs[:, 1:] -= jx[:, :-1]
+    rhs += jy
+    rhs[1:, :] -= jy[:-1, :]
+    rows, cols = rhs.shape
+    hat = sfft.dctn(rhs, type=2, norm="ortho", workers=1)
+    u = 2.0 - 2.0 * np.cos(np.pi * np.arange(cols) / cols)
+    v = 2.0 - 2.0 * np.cos(np.pi * np.arange(rows) / rows)
+    hat /= v[:, None] + u[None, :] + kappa * kappa
+    return sfft.idctn(hat, type=2, norm="ortho", workers=1).astype(np.float32)
+
+
+def weight(n, margin):
+    w = np.ones(n, np.float32)
+    ramp = (np.arange(margin) + 0.5) / margin
+    w[:margin] = ramp
+    w[-margin:] = ramp[::-1]
+    return w
+
+
+def process(rgba, lat_top):
+    """Correction (rows x cols x 3, log) and the lines found, for one tile."""
+    rows, cols = rgba.shape[:2]
+    lin = LIN[rgba[..., :3]]
+    L = np.log(lin.mean(-1) + 1.0e-3)
+    land = rgba[..., 3] < 128
+    valid = land & (rgba[..., :3].max(-1) > 2)
+    if valid.mean() < 0.02:
+        return None, []
+    Lc = np.log(lin + 1.0e-3)
+    lines = detect(L, valid, lat_top)
+    jx = [np.zeros((rows, cols), np.float64) for _ in range(3)]
+    jy = np.zeros((rows, cols), np.float64)
+    n = sum(add_line(jx, Lc, valid, line) for line in lines)
+    if not n:
+        return None, lines
+    kappa = KM_PER_PX / DECAY_KM
+    C = np.stack([solve(jx[c], jy, kappa) for c in range(3)], -1)
+    return C, lines
+
+
+def tile_job(args):
+    in_path, out_path, r0, c0 = args
+    src = np.memmap(in_path, np.uint8, "r", shape=(H, W, 4))
+    ry0, ry1 = max(r0 - MARGIN, 0), min(r0 + TILE + MARGIN, H)
+    cols = np.arange(c0 - MARGIN, c0 + TILE + MARGIN) % W
+    rgba = np.asarray(src[ry0:ry1][:, cols])
+    lat_top = 90.0 - ry0 / PPD
+    C, lines = process(rgba, lat_top)
+    np.save(f"{out_path}.parts/{r0}_{c0}.npy", np.zeros(0)) if C is None else np.save(
+        f"{out_path}.parts/{r0}_{c0}.npy", C.astype(np.float16))
+    return r0, c0, len(lines)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--in", dest="input", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--workers", type=int, default=6)
+    ap.add_argument("--region", help="W,S,E,N degrees (test)")
+    a = ap.parse_args()
+    rows = range(0, H, TILE)
+    cols = range(0, W, TILE)
+    if a.region:
+        w, s, e, n = (float(v) for v in a.region.split(","))
+        if not (-180 <= w < e <= 180):
+            ap.error("--region must not cross the antimeridian")
+        rows = [r for r in rows if r < (90 - s) * PPD and r + TILE > (90 - n) * PPD]
+        cols = [c for c in cols if c < (e + 180) * PPD and c + TILE > (w + 180) * PPD]
+    os.makedirs(a.out + ".parts", exist_ok=True)
+    jobs = [(a.input, a.out, r, c) for r in rows for c in cols]
+    print(f"{len(jobs)} tiles", flush=True)
+    total = 0
+    with ProcessPoolExecutor(a.workers) as pool:
+        for i, (r, c, n) in enumerate(pool.map(tile_job, jobs, chunksize=1), 1):
+            total += n
+            if i % 32 == 0 or i == len(jobs):
+                print(f"{i}/{len(jobs)} tiles, {total} lines", flush=True)
+    print("applying", flush=True)
+    apply_parts(a.input, a.out, list(rows), list(cols))
+    print("done", flush=True)
+
+
+def apply_parts(in_path, out_path, rows, cols):
+    """Blend the tiles' corrections (weights across the overlaps) and apply them."""
+    src = np.memmap(in_path, np.uint8, "r", shape=(H, W, 4))
+    shutil.copyfile(in_path, out_path)      # never reuse an earlier run's output
+    dst = np.memmap(out_path, np.uint8, "r+", shape=(H, W, 4))
+    wr = weight(TILE + 2 * MARGIN, 2 * MARGIN)
+    for r0 in rows:
+        for c0 in cols:
+            sum_c = np.zeros((TILE, TILE, 3), np.float32)
+            sum_w = np.zeros((TILE, TILE), np.float32)
+            any_c = False
+            for dr in (-TILE, 0, TILE):
+                for dc in (-TILE, 0, TILE):
+                    r1, c1 = r0 + dr, (c0 + dc) % W
+                    p = f"{out_path}.parts/{r1}_{c1}.npy"
+                    if not os.path.exists(p):
+                        continue
+                    C = np.load(p)
+                    if C.size == 0:
+                        continue
+                    any_c = True
+                    C = C.astype(np.float32)
+                    ry0 = max(r1 - MARGIN, 0)
+                    wy = weight(C.shape[0], 2 * MARGIN)
+                    wx = wr
+                    # this tile's overlap with (r0, c0), in the tile's own indices
+                    oy0, oy1 = max(r0, ry0), min(r0 + TILE, ry0 + C.shape[0])
+                    if oy1 <= oy0:
+                        continue
+                    ox = np.arange(c0, c0 + TILE)
+                    ix = (ox - (c1 - MARGIN)) % W
+                    inside = ix < C.shape[1]
+                    if not inside.any():
+                        continue
+                    t = C[oy0 - ry0:oy1 - ry0][:, ix[inside]]
+                    w = wy[oy0 - ry0:oy1 - ry0][:, None] * wx[ix[inside]][None, :]
+                    sum_c[oy0 - r0:oy1 - r0][:, inside] += t * w[..., None]
+                    sum_w[oy0 - r0:oy1 - r0][:, inside] += w
+            if not any_c:
+                continue
+            c = sum_c / np.maximum(sum_w, 1.0e-3)[..., None]
+            rgba = np.asarray(src[r0:r0 + TILE, c0:c0 + TILE])
+            land = (1.0 - rgba[..., 3] / 255.0)[..., None]
+            lin = LIN[rgba[..., :3]]
+            out = (lin + 1.0e-3) * np.exp(land * c) - 1.0e-3
+            res = rgba.copy()
+            res[..., :3] = to_srgb(out)
+            dst[r0:r0 + TILE, c0:c0 + TILE] = res
+    dst.flush()
+
+
+if __name__ == "__main__":
+    main()

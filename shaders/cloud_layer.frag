@@ -308,6 +308,29 @@ vec2 shadow_at(vec3 start, vec3 sun, float height_km) {
     return vec2(height_km < props.x ? opacity : 0.0, props.x);
 }
 
+// The top height (km) that carries a ray from the mean shell to its layer:
+// the observed top, averaged along the ray's track over the ground. A km of
+// height moves the lookup cot(elevation) km along that track, and the height
+// map's texels are 20 km: on a near-horizontal ray (cot ~ 11) a fall in the
+// tops cancelled the ray's own advance, so whole rows of pixels read one strip
+// of cloud (vertical curtains, cloud seen as through ribbed glass, until
+// 2026-11-08). Averaged over 24 km x cot, a 12 km step shifts the lookup at
+// most half as fast as the ray advances, so it cannot stall or fold. Looking
+// down the window shrinks to a point and this is the observed top itself.
+float parallax_top_km(vec3 shell_normal, vec3 ray) {
+    vec3 along = ray - shell_normal * dot(ray, shell_normal);
+    float sine = length(along);
+    float window_km = 24.0 * sine / max(-dot(ray, shell_normal), 0.05);
+    if (window_km < 4.0) return cloud_props(sphere_uv(shell_normal)).x;
+    along /= max(sine, 1.0e-6);
+    float sum = 0.0;
+    for (int i = 0; i < 8; ++i) {
+        float offset_km = ((float(i) + 0.5) / 8.0 - 0.5) * window_km;
+        sum += cloud_props(sphere_uv(normalize(shell_normal + along * (offset_km / R_GROUND)))).x;
+    }
+    return sum / 8.0;
+}
+
 // Single scattering of the air between heights a and b km, per km of
 // path at unit air mass (Rayleigh as the troposphere's 9.3 km scale height,
 // aerosol 3 km), for this ray's phase angles.
@@ -365,7 +388,7 @@ void main() {
     vec4 flat_cloud = vec4(0.0, 0.62, 0.0, 1.0);
     if (through_cloud && live_clouds() && volume < 1.0) {
         if (live_cloud_props()) {
-            float t_layer = sphere_intersection(camera, ray, surface_radius * (1.0 + props.x / R_GROUND));
+            float t_layer = sphere_intersection(camera, ray, surface_radius * (1.0 + parallax_top_km(cloud_normal, ray) / R_GROUND));
             if (t_layer > 0.0 && t_layer < earth_distance) cloud_normal = normalize(camera + ray * t_layer);
         }
         vec2 cloud_uv = sphere_uv(cloud_normal);

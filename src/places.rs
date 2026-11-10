@@ -21,6 +21,8 @@ pub const REGION_H: usize = 2048;
 
 /// Mean Earth radius in km, used for every great-circle distance.
 const EARTH_RADIUS_KM: f64 = 6371.0;
+/// How far away a city may be and still describe the area under the camera.
+const NEAR_KM: f64 = 300.0;
 
 /// The nearest-place index uses square cells of this many degrees.
 const CELL_DEG: f64 = 1.0;
@@ -86,6 +88,9 @@ pub struct Describe {
     /// Distance to `place`. When `place` is None, the distance to the nearest
     /// place in the whole gazetteer (infinity if there are no places).
     pub place_km: f32,
+    /// With no place in the view's radius, the city or town that best
+    /// describes the area (within `NEAR_KM`), and how far it is.
+    pub near: Option<(String, f32)>,
     /// Name of the region under the point, if the grid knows it.
     pub region: Option<String>,
     /// "sea" over an ocean or sea region, otherwise "land".
@@ -395,6 +400,8 @@ impl Gazetteer {
             }
         };
 
+        let near = if place.is_none() { self.best_town_within(lat, lon, NEAR_KM) } else { None };
+
         let sea = region.map_or(false, |r| is_sea_kind(&r.kind));
         let kind: &'static str = if sea { "sea" } else { "land" };
         let cc = match region {
@@ -407,6 +414,7 @@ impl Gazetteer {
         Describe {
             place: place.map(|p| p.name.clone()),
             place_km,
+            near,
             region: region.map(|r| r.name.clone()),
             kind,
             cc,
@@ -464,6 +472,24 @@ impl Gazetteer {
     }
 
     /// The place inside `radius_km` with the best rank-minus-distance score.
+    /// The city or town with the best `rank - 0.5 * distance / radius`, so a
+    /// big city a little further away beats a village next door. Regions and
+    /// other non-settlements are left out: "near Medina Region" says nothing.
+    fn best_town_within(&self, lat: f64, lon: f64, radius_km: f64) -> Option<(String, f32)> {
+        let mut best: Option<(f64, u32, f64)> = None;
+        for (idx, km) in self.within_km(lat, lon, radius_km) {
+            let place = &self.places[idx as usize];
+            if !matches!(place.kind.as_str(), "city" | "town" | "capital") {
+                continue;
+            }
+            let score = place.rank as f64 - 0.5 * km / radius_km;
+            if best.map_or(true, |(s, _, _)| score > s) {
+                best = Some((score, idx, km));
+            }
+        }
+        best.map(|(_, idx, km)| (self.places[idx as usize].name.clone(), km as f32))
+    }
+
     fn best_within(&self, lat: f64, lon: f64, radius_km: f64) -> Option<(u32, f32)> {
         let mut best: Option<(f64, u32, f64)> = None;
         for (idx, km) in self.within_km(lat, lon, radius_km) {
@@ -951,6 +977,23 @@ Broken;Broken;;city;not-a-number;0;0;XX;;;;0.1;420
         assert!(gaz().search("   ", 5).is_empty());
         assert!(gaz().search("a", 0).is_empty());
         assert!(gaz().search("a", 2).len() <= 2);
+    }
+
+    #[test]
+    fn near_names_a_settlement_only_when_no_place_is_in_range() {
+        let g = gaz();
+        // On Jeddah: it is the place, so there is no separate "near".
+        let on = g.describe(21.5433, 39.1728, 100.0);
+        assert_eq!(on.place.as_deref(), Some("Jeddah"));
+        assert!(on.near.is_none());
+        // 1.5 degrees north of Jeddah (167 km): outside the view's radius, within NEAR_KM.
+        let off = g.describe(23.0433, 39.1728, 100.0);
+        assert!(off.place.is_none());
+        let (name, km) = off.near.expect("a town within NEAR_KM");
+        assert_eq!(name, "Jeddah");
+        assert!((km - 167.0).abs() < 2.0, "{km}");
+        // Mid-Pacific: nothing to name.
+        assert!(g.describe(0.0, -140.0, 100.0).near.is_none());
     }
 
     #[test]

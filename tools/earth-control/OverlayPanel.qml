@@ -2,8 +2,11 @@ import QtQuick
 import Quickshell
 import Quickshell.Wayland
 
-// One full-output overlay surface on the controlled monitor. No exclusive zone.
+// One full-output surface on the controlled monitor. No exclusive zone.
 // The input mask covers only the widgets, so clicks elsewhere reach the wallpaper.
+// The cards belong to the wallpaper: they sit just above it and under every
+// window. What is summoned by key (search, key help, peek) comes on top; search
+// needs that too, since a Bottom surface can't take the keyboard.
 PanelWindow {
     id: win
 
@@ -20,8 +23,10 @@ PanelWindow {
     color: "transparent"
 
     WlrLayershell.namespace: "earth-control"
-    WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: (win.ui.paletteOpen || win.ui.helpOpen)
+    WlrLayershell.layer: (win.ui.paletteOpen || win.ui.helpOpen || win.ui.pickerOpen || win.ui.peeking)
+        ? WlrLayer.Overlay
+        : WlrLayer.Bottom
+    WlrLayershell.keyboardFocus: (win.ui.paletteOpen || win.ui.helpOpen || win.ui.pickerOpen)
         ? WlrKeyboardFocus.Exclusive
         : WlrKeyboardFocus.None
 
@@ -31,6 +36,7 @@ PanelWindow {
         Region { item: timeline }
         Region { item: palette.visible ? palette : emptyItem }
         Region { item: keyHelp.visible ? keyHelp : emptyItem }
+        Region { item: picker.visible ? picker : emptyItem }
     }
 
     Item {
@@ -60,14 +66,23 @@ PanelWindow {
         id: timeline
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
-        anchors.bottomMargin: 28
-        width: Math.min(parent.width - 2 * Theme.gutter, 960)
+        anchors.bottomMargin: Theme.s(20)
+        width: Math.min(parent.width - 2 * Theme.gutter, Theme.s(960))
         client: win.client
+        ui: win.ui
         st: win.client.snapshot
     }
 
     SearchPalette {
         id: palette
+        anchors.centerIn: parent
+        client: win.client
+        ui: win.ui
+        st: win.client.snapshot
+    }
+
+    DatePicker {
+        id: picker
         anchors.centerIn: parent
         client: win.client
         ui: win.ui

@@ -7,6 +7,7 @@ Card {
     id: root
 
     required property var client
+    required property var ui
     property var st: ({})
 
     readonly property double halfSpan: 86400
@@ -29,11 +30,21 @@ Card {
         }
         return out;
     }
-    readonly property string nextLabel: st.next_event
-        ? ("next: " + (st.next_event.title || st.next_event.kind) + "  " + Fmt.utcStamp(st.next_event.unix))
-        : "no upcoming event"
 
-    implicitWidth: 900
+    implicitWidth: Theme.s(900)
+    gap: Theme.s(6)
+
+    // Hovering the ruler names the event under the pointer, or the time there.
+    property real hoverX: -1
+    readonly property var hoverEvent: hoverX >= 0 ? nearestEvent(hoverX) : null
+    readonly property var hourTicks: {
+        var out = [];
+        var step = 21600;
+        var lo = shownUnix - halfSpan;
+        for (var t = Math.ceil(lo / step) * step; t <= shownUnix + halfSpan; t += step)
+            out.push(t);
+        return out;
+    }
 
     function xFor(unix) {
         return track.width / 2 + (unix - shownUnix) / (2 * halfSpan) * track.width;
@@ -59,7 +70,7 @@ Card {
 
     function nearestEvent(x) {
         var best = null;
-        var bestD = 9;
+        var bestD = Theme.s(10);
         for (var i = 0; i < eventsInWindow.length; i++) {
             var d = Math.abs(xFor(eventsInWindow[i].unix) - x);
             if (d < bestD) {
@@ -106,60 +117,84 @@ Card {
         onTriggered: root.sendAt(root.dragUnix)
     }
 
-    Row {
+    Item {
         width: parent.width
-        spacing: 8
+        height: Theme.s(24)
 
-        Text {
-            text: Fmt.utcStamp(root.shownUnix)
-            color: Theme.ink
-            font.family: Theme.mono
-            font.pixelSize: Theme.fontBody
-        }
-        Text {
-            text: Fmt.rateText(root.tm.mode, root.tm.rate)
-            color: root.isLive ? Theme.good : (root.tm.mode === "paused" ? Theme.warn : Theme.accent)
-            font.family: Theme.mono
-            font.pixelSize: Theme.fontBody
-        }
-        Rectangle {
-            width: liveTxt.implicitWidth + 16
-            height: 22
-            radius: 4
-            color: root.isLive ? Theme.accent : "transparent"
-            border.color: Theme.dim
-            border.width: 1
+        Row {
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Theme.s(10)
+
             Text {
-                id: liveTxt
-                anchors.centerIn: parent
-                text: "Live"
-                color: root.isLive ? Theme.cardBg : Theme.ink
+                anchors.verticalCenter: parent.verticalCenter
+                text: Fmt.utcStamp(root.shownUnix)
+                color: Theme.ink
                 font.family: Theme.mono
-                font.pixelSize: Theme.fontSmall
+                font.pixelSize: Theme.fontBody
             }
-            MouseArea {
-                anchors.fill: parent
-                onClicked: root.client.send("time", {"mode": "live"}, null)
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                text: Fmt.modeLabel(root.tm.mode, root.tm.rate)
+                color: root.isLive ? Theme.good : (root.tm.mode === "paused" ? Theme.warn : Theme.accent)
+                font.family: Theme.sans
+                font.pixelSize: Theme.fontBody
+                font.weight: Font.DemiBold
             }
         }
-        Rectangle {
-            width: pauseTxt.implicitWidth + 16
-            height: 22
-            radius: 4
-            color: root.tm.mode === "paused" ? Theme.warn : "transparent"
-            border.color: Theme.dim
-            border.width: 1
-            Text {
-                id: pauseTxt
-                anchors.centerIn: parent
-                text: "Pause"
-                color: root.tm.mode === "paused" ? Theme.cardBg : Theme.ink
-                font.family: Theme.mono
-                font.pixelSize: Theme.fontSmall
+
+        Row {
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Theme.s(5)
+
+            Pill {
+                label: "Go to date"
+                onClicked: {
+                    root.ui.paletteOpen = false;
+                    root.ui.pickerOpen = true;
+                }
             }
-            MouseArea {
-                anchors.fill: parent
+            Item {
+                width: Theme.s(8)
+                height: 1
+            }
+            Pill {
+                label: "-1h"
+                onClicked: root.client.send("time", {"step": -3600}, null)
+            }
+            Pill {
+                label: "+1h"
+                onClicked: root.client.send("time", {"step": 3600}, null)
+            }
+            Item {
+                width: Theme.s(8)
+                height: 1
+            }
+            Repeater {
+                model: [1, 60, 600, 3600]
+                delegate: Pill {
+                    required property int modelData
+                    label: modelData + "x"
+                    active: !root.isLive && root.tm.mode !== "paused" && root.tm.rate === modelData
+                    onClicked: root.client.send("time", {"rate": modelData}, null)
+                }
+            }
+            Item {
+                width: Theme.s(8)
+                height: 1
+            }
+            Pill {
+                label: "Pause"
+                active: root.tm.mode === "paused"
+                activeColor: Theme.warn
                 onClicked: root.client.send("time", {"mode": "pause"}, null)
+            }
+            Pill {
+                label: "Live"
+                active: root.isLive
+                activeColor: Theme.good
+                onClicked: root.client.send("time", {"mode": "live"}, null)
             }
         }
     }
@@ -167,32 +202,63 @@ Card {
     Item {
         id: track
         width: parent.width
-        height: 34
+        height: Theme.s(44)
+        readonly property int rulerTop: Theme.s(6)
+        readonly property int rulerHeight: Theme.s(22)
 
         Rectangle {
-            anchors.verticalCenter: parent.verticalCenter
+            y: track.rulerTop + track.rulerHeight / 2
             width: parent.width
             height: 1
             color: Theme.dim
             opacity: 0.5
         }
 
+        // Every six hours: a mark and its UTC time, the date at midnight.
+        Repeater {
+            model: root.hourTicks
+            delegate: Item {
+                required property double modelData
+                readonly property bool midnight: modelData % 86400 === 0
+                x: root.xFor(modelData)
+                visible: x >= 0 && x <= track.width
+                Rectangle {
+                    x: -width / 2
+                    y: track.rulerTop + (parent.midnight ? 0 : Theme.s(6))
+                    width: 1
+                    height: track.rulerHeight - (parent.midnight ? 0 : Theme.s(12))
+                    color: Theme.dim
+                    opacity: parent.midnight ? 0.9 : 0.55
+                }
+                Text {
+                    x: -implicitWidth / 2
+                    y: track.rulerTop + track.rulerHeight + Theme.s(1)
+                    text: parent.midnight ? Fmt.utcDay(parent.modelData) : Fmt.utcHM(parent.modelData)
+                    color: parent.midnight ? Theme.ink : Theme.dim
+                    font.family: Theme.mono
+                    font.pixelSize: Theme.s(9)
+                }
+            }
+        }
+
         Repeater {
             model: root.eventsInWindow
             delegate: Rectangle {
                 required property var modelData
-                x: root.xFor(modelData.unix) - 1
-                y: 6
-                width: 2
-                height: track.height - 12
+                x: root.xFor(modelData.unix) - width / 2
+                y: track.rulerTop
+                width: Theme.s(3)
+                height: track.rulerHeight
+                radius: width / 2
                 color: root.kindColor(modelData.kind)
             }
         }
 
         Rectangle {
-            x: track.width / 2 - 1
-            width: 2
-            height: track.height
+            x: track.width / 2 - width / 2
+            y: 0
+            width: Theme.s(2)
+            height: track.rulerTop + track.rulerHeight + Theme.s(3)
             color: root.dragging ? Theme.warn : Theme.accent
         }
 
@@ -200,6 +266,9 @@ Card {
             id: area
             anchors.fill: parent
             acceptedButtons: Qt.LeftButton
+            hoverEnabled: true
+            cursorShape: root.dragging ? Qt.ClosedHandCursor : (root.hoverEvent ? Qt.PointingHandCursor : Qt.OpenHandCursor)
+            onExited: root.hoverX = -1
             property real startX: 0
             property double startUnix: 0
 
@@ -210,6 +279,7 @@ Card {
                 root.dragging = true;
             }
             onPositionChanged: mouse => {
+                root.hoverX = mouse.x;
                 if (pressed)
                     root.dragUnix = startUnix - (mouse.x - startX) / track.width * 2 * root.halfSpan;
             }
@@ -234,10 +304,38 @@ Card {
 
     Text {
         width: parent.width
-        text: root.nextLabel
+        text: root.st.next_event
+            ? "Next: " + (root.st.next_event.title || root.st.next_event.kind) + "   "
+                + Fmt.utcStamp(root.st.next_event.unix) + "   " + Fmt.until(root.st.unix, root.st.next_event.unix)
+            : "No upcoming event"
         color: Theme.dim
-        font.family: Theme.mono
+        font.family: Theme.sans
         font.pixelSize: Theme.fontSmall
         elide: Text.ElideRight
+    }
+
+    // Floats over the header row, inside the card (the input mask stops there).
+    Rectangle {
+        parent: root
+        visible: root.hoverX >= 0 && !root.dragging
+        z: 10
+        x: Math.max(Theme.s(6), Math.min(root.width - width - Theme.s(6), root.pad + root.hoverX - width / 2))
+        y: Theme.s(6)
+        width: bubble.implicitWidth + Theme.s(14)
+        height: bubble.implicitHeight + Theme.s(8)
+        radius: Theme.s(4)
+        color: "#f40b1018"
+        border.color: Theme.accent
+        border.width: 1
+        Text {
+            id: bubble
+            anchors.centerIn: parent
+            text: root.hoverEvent
+                ? (root.hoverEvent.title || root.hoverEvent.kind) + "   " + Fmt.utcStamp(root.hoverEvent.unix)
+                : Fmt.utcStamp(root.unixAt(root.hoverX))
+            color: Theme.ink
+            font.family: Theme.sans
+            font.pixelSize: Theme.fontSmall
+        }
     }
 }

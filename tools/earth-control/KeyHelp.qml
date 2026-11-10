@@ -6,7 +6,7 @@ Card {
 
     required property var ui
 
-    implicitWidth: 380
+    implicitWidth: Theme.s(380)
     visible: ui.helpOpen
     focus: visible
 
@@ -24,35 +24,36 @@ Card {
     }
 
     Text {
-        width: parent.width
-        text: "earth-control keys"
+        text: "Keys and gestures"
         color: Theme.ink
-        font.family: Theme.mono
-        font.pixelSize: Theme.fontBody
-        font.bold: true
+        font.family: Theme.sans
+        font.pixelSize: Theme.fontLarge
+        font.weight: Font.DemiBold
     }
-
+    Item {
+        width: parent.width
+        height: Theme.s(3)
+    }
     Repeater {
         model: [
-            "?              toggle this help",
-            "/  or  Ctrl+K  search (panel must hold focus)",
-            "Super+Alt+K    open search from Hyprland",
-            "Super+Alt+I    peek panel for 6 s",
-            "Esc            close search or help",
-            "Enter          run selected item",
-            "Up / Down      move selection",
-            "drag bottom    scrub time",
-            "wheel bottom   step 1 hour",
-            "click tick     watch event"
+            ["?", "Show or hide this help"],
+            ["/  or  Ctrl+K", "Search, while the panel has focus"],
+            ["Super+Alt+K", "Open search from anywhere"],
+            ["Super+Alt+I", "Show the panel for 6 seconds"],
+            ["Esc", "Close search, help or the calendar"],
+            ["Enter", "Run the selected item"],
+            ["Up / Down", "Move the selection"],
+            ["Go to date", "Pick on a calendar, or type a date in search"],
+            ["Drag timeline", "Scrub time"],
+            ["Wheel on timeline", "Step one hour"],
+            ["Click a tick", "Watch that event"]
         ]
-        delegate: Text {
-            required property string modelData
+        delegate: Fact {
+            required property var modelData
             width: root.width - 2 * root.pad
-            text: modelData
-            color: Theme.dim
-            font.family: Theme.mono
-            font.pixelSize: Theme.fontSmall
-            elide: Text.ElideRight
+            label: modelData[1]
+            value: modelData[0]
+            tone: Theme.accent
         }
     }
 }

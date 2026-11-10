@@ -6,9 +6,9 @@ Rectangle {
 
     default property alias content: holder.data
     property int pad: Theme.pad
-    property int gap: 4
+    property int gap: Theme.s(5)
 
-    implicitWidth: 260
+    implicitWidth: Theme.s(260)
     implicitHeight: holder.implicitHeight + 2 * pad
     width: implicitWidth
     height: implicitHeight

@@ -12,57 +12,82 @@ Card {
     readonly property var dataInfo: st.data || ({})
     readonly property var perf: st.perf || ({})
 
-    implicitWidth: 260
+    implicitWidth: Theme.s(240)
 
-    Text {
-        width: parent.width
-        text: (root.st.view || "--") + "  alt " + Fmt.num(root.cam.alt_km, 0) + " km"
-        color: Theme.ink
-        font.family: Theme.mono
-        font.pixelSize: Theme.fontBody
-        elide: Text.ElideRight
+    function dotFor(state) {
+        return state === "good" ? Theme.good : (state === "warn" ? Theme.warn : (state === "bad" ? Theme.bad : "transparent"));
     }
-    Text {
-        width: parent.width
-        text: "fov " + Fmt.num(root.cam.fov, 1) + "°  pitch " + Fmt.num(root.cam.pitch, 0) + "°"
-        color: Theme.dim
-        font.family: Theme.mono
-        font.pixelSize: Theme.fontSmall
-        elide: Text.ElideRight
+    function modeColor() {
+        return tm.mode === "live" ? Theme.good : (tm.mode === "paused" ? Theme.warn : Theme.accent);
     }
-    Text {
+
+    Item {
         width: parent.width
-        text: Fmt.rateText(root.tm.mode, root.tm.rate)
-        color: root.tm.mode === "live" ? Theme.good : (root.tm.mode === "paused" ? Theme.warn : Theme.accent)
-        font.family: Theme.mono
-        font.pixelSize: Theme.fontLarge
-        elide: Text.ElideRight
+        height: Math.max(viewText.implicitHeight, modeText.implicitHeight)
+        Text {
+            id: viewText
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            text: Fmt.capitalise(root.st.view === "iss" ? "ISS" : root.st.view)
+            color: Theme.ink
+            font.family: Theme.sans
+            font.pixelSize: Theme.fontLarge
+            font.weight: Font.DemiBold
+        }
+        Text {
+            id: modeText
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            text: Fmt.modeLabel(root.tm.mode, root.tm.rate)
+            color: root.modeColor()
+            font.family: Theme.sans
+            font.pixelSize: Theme.fontBody
+            font.weight: Font.DemiBold
+        }
     }
-    Text {
+    Item {
         width: parent.width
-        text: "clouds " + (root.dataInfo.clouds || "--") + " "
-            + Fmt.ageSince(root.st.unix, root.dataInfo.clouds_unix) + " old"
-        color: Theme.dim
-        font.family: Theme.mono
-        font.pixelSize: Theme.fontSmall
-        elide: Text.ElideRight
+        height: Theme.s(3)
     }
-    Text {
+    Fact {
+        label: "Altitude"
+        value: Fmt.num(root.cam.alt_km, 0) + " km"
+    }
+    Fact {
+        label: "Lens"
+        value: Fmt.num(root.cam.fov, 1) + "°  pitch " + Fmt.num(root.cam.pitch, 0) + "°"
+    }
+    Rectangle {
         width: parent.width
-        text: "gfs " + Fmt.ageSince(root.st.unix, root.dataInfo.gfs_unix)
-            + "  aurora " + Fmt.ageSince(root.st.unix, root.dataInfo.aurora_unix)
-            + "  kp " + Fmt.num(root.dataInfo.kp, 1)
-        color: Theme.dim
-        font.family: Theme.mono
-        font.pixelSize: Theme.fontSmall
-        elide: Text.ElideRight
+        height: 1
+        color: Theme.cardBorder
+    }
+    Fact {
+        label: "Clouds"
+        value: Fmt.capitalise(root.dataInfo.clouds) + "  " + Fmt.ageSince(root.st.unix, root.dataInfo.clouds_unix)
+        dot: root.dotFor(Fmt.freshness(root.st.unix, root.dataInfo.clouds_unix, 7200, 21600))
+    }
+    Fact {
+        label: "Forecast"
+        value: Fmt.ageSince(root.st.unix, root.dataInfo.gfs_unix)
+        dot: root.dotFor(Fmt.freshness(root.st.unix, root.dataInfo.gfs_unix, 43200, 108000))
+    }
+    Fact {
+        label: "Aurora"
+        value: Fmt.ageSince(root.st.unix, root.dataInfo.aurora_unix)
+            + (Fmt.isNum(root.dataInfo.kp) ? "  Kp " + Fmt.num(root.dataInfo.kp, 1) : "")
+        dot: root.dotFor(Fmt.freshness(root.st.unix, root.dataInfo.aurora_unix, 3600, 21600))
+    }
+    Rectangle {
+        width: parent.width
+        height: 1
+        color: Theme.cardBorder
     }
     Text {
         width: parent.width
         text: root.client.hasState
-            ? Fmt.num(root.perf.fps, 0) + " fps  gpu " + Fmt.num(root.perf.gpu_ms, 1)
-                + " ms  EV " + Fmt.num(root.perf.exposure_ev, 1)
-            : "no renderer data"
+            ? Fmt.num(root.perf.fps, 0) + " fps   " + Fmt.num(root.perf.gpu_ms, 1) + " ms   EV " + Fmt.num(root.perf.exposure_ev, 1)
+            : "No renderer data"
         color: Theme.dim
         font.family: Theme.mono
         font.pixelSize: Theme.fontSmall

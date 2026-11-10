@@ -317,13 +317,27 @@ void main() {
         vec3 across = limb_transmission(camera, ray);
         float behind_air = max(dot(across * across, vec3(0.2126, 0.7152, 0.0722)), 0.004);
         colour += vec3(disc * limb * min(mean_radiance * exposure, 40.0 / behind_air));
-        // The corona is always there, ~1e-6 of the photosphere's radiance
-        // just off the limb and falling with about the cube of the distance;
-        // the lens glare drowns it until the Moon hides the disc (then the
-        // glare goes too, vulkan.rs). The Moon's disc is mixed over it below.
+        // The corona is always there; the lens glare drowns it until the Moon
+        // or the Earth hides the disc (then the glare goes too, vulkan.rs).
+        // Its brightness is Baumbach's fit to ten eclipses (1937), in millionths
+        // of the disc centre (mean_radiance / 0.8): the steep terms are the
+        // inner corona, the r^-2.5 term the dust's, which runs on into the
+        // zodiacal light. So it has no edge: until 2026-11-08 an r^-3 law was
+        // cut at 14 solar radii, which a night exposure showed as a flat white
+        // disc 7.5 degrees wide behind the Earth. Like the disc and its glare
+        // (vulkan.rs SUN_GLARE) it is shown as the adapted eye sees it, not
+        // through the night side's long exposure: at EV 18 the true corona is
+        // white out to 16 radii and grey across the whole sky. EV 9 keeps the
+        // inner corona white and sinks into black by about 10 radii, as at
+        // totality. The Moon's and the Earth's discs are drawn over it.
         float corona_r = sun_angle / max(sun_angular_radius, 1.0e-6);
-        if (body == 0 && corona_r > 1.0 && corona_r < 14.0) {
-            colour += vec3(0.93, 0.96, 1.0) * (mean_radiance * 1.2e-6 * pow(corona_r, -3.0) * exposure);
+        if (body == 0 && corona_r > 1.0 && corona_r < 40.0) {
+            const float CORONA_MAX_EXPOSURE = 512.0;
+            float r2 = corona_r * corona_r;
+            float r7 = r2 * r2 * r2 * corona_r;
+            float baumbach = 0.0532 / (r2 * sqrt(corona_r)) + 1.425 / r7 + 2.565 / (r7 * r7 * r2 * corona_r);
+            colour += vec3(0.93, 0.96, 1.0) * (1.0 - smoothstep(20.0, 40.0, corona_r))
+                * (mean_radiance / 0.8 * 1.0e-6 * baumbach * min(exposure, CORONA_MAX_EXPOSURE));
         }
     }
     // The companion globe (the planet a moon circles, Charon from Pluto),

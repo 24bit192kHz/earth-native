@@ -51,6 +51,7 @@ use crate::{
 
 pub mod x11;
 mod control;
+mod layer_fade;
 mod travel;
 
 const IDLE_FRAME_RATE: u32 = 15;
@@ -334,6 +335,7 @@ pub struct NativeApp {
     output_powers: BTreeMap<u32, ZwlrOutputPowerV1>,
     outputs: BTreeMap<u32, OutputState>,
     layers: BTreeMap<u32, LayerState>,
+    layer_fade: layer_fade::LayerFadeWatch,
     camera: OrbitCamera,
     /// The Moon view's orbit (`ViewMode::Moon`), in lunar radii.
     moon_camera: OrbitCamera,
@@ -347,6 +349,8 @@ pub struct NativeApp {
     fixed_camera: bool,
     /// What the live view shows; `camera` over IPC switches it.
     view_mode: ViewMode,
+    /// The close view C left for the wide one, which C returns to.
+    view_before_globe: Option<ViewMode>,
     pov_look: PovLook,
     /// Pitch the "auto" framing last chose, so looking around starts there.
     pov_auto_pitch: f32,
@@ -463,6 +467,7 @@ impl NativeApp {
             output_powers: BTreeMap::new(),
             outputs: BTreeMap::new(),
             layers: BTreeMap::new(),
+            layer_fade: layer_fade::LayerFadeWatch::new(now),
             camera: OrbitCamera::new(SCENE_EARTH_RADIUS),
             moon_camera: moon_orbit_camera(),
             artemis_look: artemis_default_look(),
@@ -470,6 +475,7 @@ impl NativeApp {
             artemis_moved_time: false,
             fixed_camera: false,
             view_mode: ViewMode::Onboard,
+            view_before_globe: None,
             pov_look: PovLook::default(),
             pov_auto_pitch: 0.0,
             iss_state: None,
@@ -847,6 +853,7 @@ impl NativeApp {
             return Ok(());
         }
         let now = Instant::now();
+        self.restore_stranded_layers(now);
         if self.layout_dirty {
             self.update_desktop_layout();
             self.layout_dirty = false;
@@ -1806,6 +1813,24 @@ impl NativeApp {
         layer.surface.commit();
     }
 
+    /// See `layer_fade`: moving a layer away and back makes Hyprland show it.
+    fn restore_stranded_layers(&mut self, now: Instant) {
+        for name in self.layer_fade.stranded_outputs(now) {
+            let layer = self
+                .outputs
+                .iter()
+                .find(|(_, output)| output.name.as_deref() == Some(name.as_str()))
+                .and_then(|(output_id, _)| self.layers.get(output_id));
+            let Some(layer) = layer.filter(|layer| layer.layer_surface.version() >= 2) else {
+                continue;
+            };
+            layer.layer_surface.set_layer(zwlr_layer_shell_v1::Layer::Bottom);
+            layer.surface.commit();
+            layer.layer_surface.set_layer(zwlr_layer_shell_v1::Layer::Background);
+            layer.surface.commit();
+        }
+    }
+
     fn update_desktop_layout(&mut self) {
         let output_rectangles: Vec<_> = self
             .outputs
@@ -2443,13 +2468,26 @@ impl NativeApp {
     /// planetary view, back to the ISS window over Earth).
     fn cycle_view(&mut self) -> &'static str {
         self.leave_artemis_time();
-        let to_globe = !self.fixed_camera && self.view_mode == ViewMode::Onboard
-            && self.renderer.body() == crate::body::Body::Earth;
-        if self.renderer.body() != crate::body::Body::Earth {
+        let earth = self.renderer.body() == crate::body::Body::Earth;
+        let from_close_view = matches!(self.view_mode, ViewMode::Onboard | ViewMode::FixedPov { .. });
+        let to_globe = earth && from_close_view && !(self.fixed_camera && self.view_mode == ViewMode::Onboard);
+        if !earth {
             self.renderer.set_body(crate::body::Body::Earth);
         }
+        let go_back = self.view_before_globe.take().filter(|_| earth && self.view_mode == ViewMode::Globe);
         self.fixed_camera = false;
-        self.view_mode = if to_globe { ViewMode::Globe } else { ViewMode::Onboard };
+        if to_globe {
+            // The wide view opens on what the close view is looking at; C
+            // again goes back there. Looking at the sky: under the ISS.
+            let close_view = self.view_mode;
+            if self.open_globe_on_view_centre() {
+                self.view_before_globe = Some(close_view);
+            } else {
+                self.view_mode = ViewMode::Globe;
+            }
+        } else {
+            self.view_mode = go_back.unwrap_or(ViewMode::Onboard);
+        }
         self.renderer.snap_exposure();
         self.mark_interactive();
         if to_globe { "globe" } else { "iss" }

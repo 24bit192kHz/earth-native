@@ -165,7 +165,7 @@ earth-native stop
 In control mode: drag (or the arrow keys) to look around from the ISS or to
 orbit the globe, **W/A/S/D** to fly over the Earth (from the window; on the
 globe they orbit faster) for as long as they are held, **Shift** for 4× the
-speed, scroll or Q/E to zoom, **C** to switch ISS window/globe (and to ride
+speed, scroll or Q/E to zoom, **C** to switch between the close view and the globe, centred on what you were looking at (and to ride
 the ISS again after flying), **R** to reset the look, **Ctrl+←/→** to tour
 the planets (each a flight there), Esc to hand the desktop back. In the Moon view drag orbits the
 Moon and scroll zooms (139 km to 139 000 km up); aboard Orion drag looks

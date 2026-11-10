@@ -999,6 +999,18 @@ impl NativeApp {
         self.mark_interactive();
     }
 
+    /// The fixed globe, straight away, centred on what is at the middle of
+    /// the view now (where `here` reads). False when that is empty sky.
+    pub(super) fn open_globe_on_view_centre(&mut self) -> bool {
+        let centre = self.cached_projection.as_ref().map(|c| c.focus).and_then(|focus| self.pick_global(focus));
+        let Some((lat, lon)) = centre else { return false };
+        self.look_at(lat, lon, None);
+        if let Some(turn) = self.globe_turn.take() {
+            self.camera.set_orbit_angles(turn.to.0, turn.to.1);
+        }
+        true
+    }
+
     fn json_goto(&mut self, request: &Value) -> Value {
         let fly = num(request, "fly_s").unwrap_or(2.4);
         if let Some(name) = request.get("place").and_then(Value::as_str) {
@@ -1115,7 +1127,8 @@ impl NativeApp {
             Some(d) => (d.place.clone(), d.place_km, d.region.clone(), d.kind, d.cc.clone()),
             None => (None, 0.0, None, "land", String::new()),
         };
-        json!({"lat": lat, "lon": lon, "place": place, "place_km": place_km, "region": region, "kind": kind, "country": cc,
+        let (near, near_km) = describe.as_ref().and_then(|d| d.near.clone()).map_or((None, 0.0), |(n, km)| (Some(n), km));
+        json!({"near": near, "near_km": near_km, "lat": lat, "lon": lon, "place": place, "place_km": place_km, "region": region, "kind": kind, "country": cc,
                "local_time": local_time, "utc_offset_h": offset_h, "sun_elev": sun_elev, "cloud": cloud})
     }
 

@@ -3,20 +3,32 @@ pragma Singleton
 import QtQuick
 
 QtObject {
-    readonly property color cardBg: "#cc0d1117"
-    readonly property color cardBorder: "#33ffffff"
-    readonly property color ink: "#e6edf3"
-    readonly property color dim: "#8b949e"
-    readonly property color accent: "#58a6ff"
-    readonly property color warn: "#d29922"
-    readonly property color bad: "#f85149"
-    readonly property color good: "#3fb950"
+    // Everything on the panel is sized from this one number.
+    readonly property real scale: 1.5
+    function s(v) {
+        return Math.round(v * scale);
+    }
 
-    readonly property string mono: "monospace"
-    readonly property int radius: 8
-    readonly property int pad: 10
-    readonly property int gutter: 16
-    readonly property int fontSmall: 11
-    readonly property int fontBody: 13
-    readonly property int fontLarge: 18
+    readonly property color cardBg: "#dd0b1018"
+    readonly property color cardBorder: "#30ffffff"
+    readonly property color inset: "#16ffffff"
+    readonly property color hover: "#22ffffff"
+    readonly property color ink: "#eef2f8"
+    readonly property color dim: "#a4b1c4"
+    readonly property color accent: "#6cb2ff"
+    readonly property color warn: "#e8b04a"
+    readonly property color bad: "#ff6b63"
+    readonly property color good: "#57d38c"
+    readonly property color day: "#f3bd62"
+    readonly property color night: "#8fb1e8"
+
+    readonly property string sans: "Inter"
+    readonly property string mono: "JetBrainsMono Nerd Font"
+
+    readonly property int radius: s(8)
+    readonly property int pad: s(12)
+    readonly property int gutter: s(16)
+    readonly property int fontSmall: s(11)
+    readonly property int fontBody: s(13)
+    readonly property int fontLarge: s(18)
 }

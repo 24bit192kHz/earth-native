@@ -9,72 +9,71 @@ Card {
     readonly property var here: st.here || ({})
     readonly property var cam: st.camera || ({})
     readonly property var cloud: here.cloud || ({})
+    readonly property bool sunUp: Fmt.isNum(here.sun_elev) && here.sun_elev >= 0
+    readonly property bool onLand: here.kind !== "sea"
+    // The place under the view, or on land the city that best describes it.
+    readonly property string title: here.place || (onLand && here.near ? "Near " + here.near : (here.region || "--"))
 
-    implicitWidth: 300
+    implicitWidth: Theme.s(290)
 
     Text {
         width: parent.width
-        text: root.here.place || root.here.region || "--"
+        text: root.title
         color: Theme.ink
-        font.family: Theme.mono
+        font.family: Theme.sans
         font.pixelSize: Theme.fontLarge
+        font.weight: Font.DemiBold
         elide: Text.ElideRight
     }
     Text {
         width: parent.width
-        text: [root.here.region, root.here.country, root.here.kind].filter(s => !!s).join(" · ") || "--"
+        text: root.title === root.here.region ? (root.onLand ? "Land" : "Open water") : (root.here.region || "")
         color: Theme.dim
-        font.family: Theme.mono
+        font.family: Theme.sans
         font.pixelSize: Theme.fontSmall
         elide: Text.ElideRight
     }
-    Text {
-        visible: !root.here.body
+    Item {
         width: parent.width
-        text: Fmt.coord(root.here.lat, root.here.lon)
-            + (Fmt.isNum(root.here.place_km) && root.here.place ? "  " + Fmt.num(root.here.place_km, 0) + " km from " + root.here.place : "")
-        color: Theme.ink
-        font.family: Theme.mono
-        font.pixelSize: Theme.fontBody
-        elide: Text.ElideRight
+        height: Theme.s(3)
     }
-    Text {
+    Fact {
         visible: !root.here.body
-        width: parent.width
-        text: "local " + (root.here.local_time || "--") + "  " + Fmt.utcOffset(root.here.utc_offset_h)
-        color: Theme.ink
-        font.family: Theme.mono
-        font.pixelSize: Theme.fontBody
-        elide: Text.ElideRight
+        label: "Position"
+        value: Fmt.coord(root.here.lat, root.here.lon)
     }
-    Text {
+    Fact {
         visible: !root.here.body
-        width: parent.width
-        text: "sun " + Fmt.sunText(root.here.sun_elev)
-        color: Theme.dim
-        font.family: Theme.mono
-        font.pixelSize: Theme.fontSmall
-        elide: Text.ElideRight
+        label: "Local time"
+        value: (root.here.local_time || "--") + "  " + Fmt.utcOffset(root.here.utc_offset_h)
     }
-    Text {
+    Fact {
         visible: !root.here.body
-        width: parent.width
-        text: "cloud " + Fmt.pct(root.cloud.cover) + "  top " + Fmt.num(root.cloud.top_km, 1)
-            + " km  ice " + Fmt.num(root.cloud.ice, 1)
-        color: Theme.dim
-        font.family: Theme.mono
-        font.pixelSize: Theme.fontSmall
-        elide: Text.ElideRight
+        label: "Sun"
+        value: Fmt.sunText(root.here.sun_elev)
+        tone: root.sunUp ? Theme.day : Theme.night
     }
-    Text {
+    Fact {
+        visible: !root.here.body
+        label: "Cloud"
+        value: Fmt.pct(root.cloud.cover) + "  top " + Fmt.num(root.cloud.top_km, 1) + " km"
+    }
+    Fact {
+        visible: !root.here.body && ((Fmt.isNum(root.here.place_km) && !!root.here.place) || !!root.here.near)
+        label: root.here.place || root.onLand ? "Distance" : "Nearest"
+        value: root.here.place
+            ? Fmt.num(root.here.place_km, 0) + " km away"
+            : (root.onLand ? "" : root.here.near + ", ") + Fmt.num(root.here.near_km, 0) + " km away"
+    }
+    Rectangle {
         width: parent.width
-        text: root.here.body
-            ? "alt " + Fmt.num(root.cam.alt_km, 0) + " km"
-            : "cam " + Fmt.coord(root.cam.lat, root.cam.lon) + "  " + Fmt.num(root.cam.alt_km, 0)
-                + " km  hdg " + Fmt.num(root.cam.heading, 0) + "°"
-        color: Theme.dim
-        font.family: Theme.mono
-        font.pixelSize: Theme.fontSmall
-        elide: Text.ElideRight
+        height: 1
+        color: Theme.cardBorder
+    }
+    Fact {
+        label: "Camera"
+        value: root.here.body
+            ? Fmt.num(root.cam.alt_km, 0) + " km"
+            : Fmt.num(root.cam.alt_km, 0) + " km  heading " + Fmt.num(root.cam.heading, 0) + "°"
     }
 }

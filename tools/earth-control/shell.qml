@@ -20,13 +20,14 @@ ShellRoot {
 
         property bool peeking: false
         property bool paletteOpen: false
+        property bool pickerOpen: false
         property bool helpOpen: false
     }
 
     // Monitor used when control is off (peek, palette, help). EARTH_CONTROL_MONITOR overrides it.
     readonly property string defaultMonitor: Quickshell.env("EARTH_CONTROL_MONITOR") || "DP-2"
     readonly property string wantMonitor: earthClient.controlOn ? earthClient.snapshot.control : root.defaultMonitor
-    readonly property bool panelWanted: earthClient.controlOn || uiState.peeking || uiState.paletteOpen || uiState.helpOpen
+    readonly property bool panelWanted: earthClient.controlOn || uiState.peeking || uiState.paletteOpen || uiState.helpOpen || uiState.pickerOpen
 
     Timer {
         id: peekTimer
@@ -67,6 +68,10 @@ ShellRoot {
 
         function palette() {
             uiState.paletteOpen = true;
+        }
+
+        function date() {
+            uiState.pickerOpen = true;
         }
 
         // Addition beyond SPEC section 5: opens the key help without a keyboard.

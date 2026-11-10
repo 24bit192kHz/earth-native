@@ -435,6 +435,15 @@ const float NIGHT_SKY_IRRADIANCE = 2.0e-8;
 // ephemeris position and both apparent radii exact (area overlap of two
 // discs, no limb darkening). Only near new Moon can this be below one; the
 // early-out is per-frame uniform, so other frames pay one dot product.
+// The Sun's height the city lights act on. Streetlights run on light sensors,
+// so they come on when it gets dark, whether the Sun has set or the Moon has
+// covered it. Sensors switch at 10-50 lux and full sun is about 100 000 lux,
+// so only the last 0.2 % of the disc counts: totality and just beside it. An
+// annular eclipse never gets that dark.
+float lamp_mu(float mu_sun, float sun_visible) {
+    return mix(mu_sun, min(mu_sun, -0.3), 1.0 - smoothstep(0.0002, 0.002, sun_visible));
+}
+
 float solar_visibility(vec3 p) {
     vec3 sun_dir = normalize(frame.sun_direction.xyz);
     vec3 moon_dir = moon_direction();
@@ -1667,6 +1676,8 @@ void main() {
         // Night: moonlight, starlight/airglow and city lights.
         vec3 moon_beam = light_transmittance(r_ground, mu_moon, MOON_ANGULAR_RADIUS) * moon_irradiance;
         float night = 1.0 - smoothstep(-0.05, 0.02, mu_sun);
+        float lamps_mu = lamp_mu(mu_sun, sun_visible);
+        float lamps_on = 1.0 - smoothstep(-0.05, 0.02, lamps_mu);
         vec3 night_light = NIGHT_TINT * night_gain(mu_sun);
         ground += albedo * (moon_beam * max(dot(shading_normal, moon), 0.0) + NIGHT_SKY_IRRADIANCE) * night_light;
         ground += water * cox_munk_glint(normal, moon, ray) * moon_beam * night_light;
@@ -1695,7 +1706,7 @@ void main() {
             float narrow = city_glow_at(map_uv, max(log2(texture_width * 0.0044), 0.0));
             float wide = city_glow_at(map_uv, max(log2(texture_width * 0.0120), 0.0));
             city += diffuse_lamp(lamps) * (narrow * 0.06 + wide * 0.04);
-            ground += city * CITY_RADIANCE * night * night_gain(mu_sun);
+            ground += city * CITY_RADIANCE * lamps_on * night_gain(lamps_mu);
             if (METER_MODE == 1) meter_city = dot(city, vec3(0.2126, 0.7152, 0.0722)) * CITY_RADIANCE * night;
         }
 
@@ -1819,11 +1830,13 @@ void main() {
             }
             float cloud_opacity = cloud_sample.x;
             float cloud_albedo = cloud_sample.y;
+            float cloud_visible = solar_visibility(cloud_normal * (surface_radius * r_cloud / R_GROUND));
+            float cloud_lamps_mu = lamp_mu(cloud_mu, cloud_visible);
             vec3 cloud_sun = light_transmittance(r_cloud, cloud_mu, SUN_ANGULAR_RADIUS) * sun_irradiance
-                * solar_visibility(cloud_normal * (surface_radius * r_cloud / R_GROUND));
+                * cloud_visible;
             vec3 cloud_sky = sky_irradiance_at(r_cloud, cloud_mu) * sun_irradiance;
             vec3 cloud_moon = light_transmittance(r_cloud, cloud_moon_mu, MOON_ANGULAR_RADIUS) * moon_irradiance;
-            float cloud_night = 1.0 - smoothstep(-0.12, 0.0, cloud_mu);
+            float cloud_night = 1.0 - smoothstep(-0.12, 0.0, cloud_lamps_mu);
             vec3 cloud_day = cloud_albedo * (cloud_sun * sun_factor + sky_light * cloud_sky);
             // As for the ground: the air above the tops scatters their light
             // forward, in their colour, not the grey 0.12 of the table. The
@@ -1844,7 +1857,7 @@ void main() {
                 float thick = 0.3 + 0.9 * cloud_sample.z;
                 if (scatter > 0.0) {
                     cloud_colour += lightning_light(cloud_uv, cloud_normal, max(length(px), length(py)), frame.celestial_state.w)
-                        * (cloud_night * scatter * thick * FLASH_RADIANCE * night_gain(cloud_mu));
+                        * (cloud_night * scatter * thick * FLASH_RADIANCE * night_gain(cloud_lamps_mu));
                 }
                 // City light under the cloud comes through it, diffused over
                 // about the cloud's thickness (a kilometre or two: the light
@@ -1858,7 +1871,7 @@ void main() {
                 // trims faint fog; VIIRS radiance is used as it is.)
                 float under_lights = night_log_radiance() ? city_signal_cloud : pow(city_signal_cloud, 1.4);
                 vec3 city_cloud = diffuse_lamp(lamp_shares(cloud_uv)) * ((1.0 - 0.8 * cloud_albedo) * under_lights)
-                    * cloud_night * CITY_RADIANCE * night_gain(cloud_mu);
+                    * cloud_night * CITY_RADIANCE * night_gain(cloud_lamps_mu);
                 cloud_colour += city_cloud;
                 if (METER_MODE == 1) meter_city_cloud = dot(city_cloud, vec3(0.2126, 0.7152, 0.0722));
             }

@@ -1,10 +1,13 @@
 module EarthControl
 singleton Theme 1.0 Theme.qml
 Card 1.0 Card.qml
+Fact 1.0 Fact.qml
+Pill 1.0 Pill.qml
 InfoCard 1.0 InfoCard.qml
 StatusCard 1.0 StatusCard.qml
 Timeline 1.0 Timeline.qml
 SearchPalette 1.0 SearchPalette.qml
 KeyHelp 1.0 KeyHelp.qml
+DatePicker 1.0 DatePicker.qml
 OverlayPanel 1.0 OverlayPanel.qml
 EarthClient 1.0 EarthClient.qml

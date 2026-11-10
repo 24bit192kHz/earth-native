@@ -9019,7 +9019,7 @@ mod tests {
         // night from the ISS burned every flash out to a white blob) and fades
         // smoothly where the cells asked end, so it is never cut.
         assert!(shader.contains("return abs(frame.material_state.y);"));
-        assert!(shader.contains("FLASH_RADIANCE * night_gain(cloud_mu));"));
+        assert!(shader.contains("FLASH_RADIANCE * night_gain(cloud_lamps_mu));"));
         assert!(shader.contains("float inside = 1.0 - smoothstep(1.0, 1.5,"));
         // A flash is on for its whole length or not at all: its chance is read
         // once, at the start of its slot (read at the current time the rate

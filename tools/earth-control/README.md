@@ -82,7 +82,8 @@ systemctl --user enable --now earth-control.service
 - One overlay surface, on the monitor named by `state.control` while control
   is on. Default monitor when control is off: `DP-2`. Override with the
   environment variable `EARTH_CONTROL_MONITOR`.
-- Layer overlay, transparent, no exclusive zone.
+- Layer bottom (above the wallpaper, under every window), overlay only while
+  search, key help or a peek is up. Transparent, no exclusive zone.
 - The surface exists only while control is on, during a 6 s peek, or while
   the palette or help is open. When hidden, there is no surface at all.
 - The input mask covers only the visible cards, so clicks elsewhere reach the
@@ -96,6 +97,8 @@ systemctl --user enable --now earth-control.service
 - `shell.qml`: entry point, IPC handler `earth`, visibility logic.
 - `EarthClient.qml`: socket client. Subscribes at 10 Hz, matches replies by id,
   times out pending requests after 15 s.
+- `Theme.qml`: colours, fonts and `scale`, the one number every size comes from.
+- `Fact.qml`, `Pill.qml`: a label and value row, a small button.
 - `OverlayPanel.qml`: the PanelWindow (layer-shell surface and input mask).
 - `InfoCard.qml`, `StatusCard.qml`, `Timeline.qml`, `Palette.qml`,
   `KeyHelp.qml`, `Card.qml`: UI pieces.
