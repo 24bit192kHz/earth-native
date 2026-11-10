@@ -679,6 +679,7 @@ fn mirror_earth_texture_longitude(direction: [f32; 3]) -> [f32; 3] {
     [direction[0], -direction[1], direction[2]]
 }
 
+#[cfg(test)]
 fn projected_sphere_half_ndc(
     camera_distance: f32,
     radius: f32,

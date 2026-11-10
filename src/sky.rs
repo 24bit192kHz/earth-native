@@ -52,6 +52,7 @@ pub fn air_density(h: f64) -> f64 {
 
 /// Column of air above `h` up to the top of the atmosphere, in km of
 /// sea-level air (8.413 from the ground).
+#[cfg(test)]
 pub fn air_column_above(h: f64) -> f64 {
     let h = h.max(0.0);
     let [h0, h1, h2] = AIR_SCALE_KM;

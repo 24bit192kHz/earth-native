@@ -3,7 +3,7 @@
 //!
 //! All times are Unix seconds (UTC) as `f64`. Every event is returned as an
 //! [`Event`], which can be serialised to the JSON shape used by the wire
-//! protocol (docs/CONTROL.md, `events`) with [`Event::to_json`].
+//! protocol (docs/CONTROL.md, `events`) with [`Event::to_value`].
 //!
 //! The calculations come from Astronomy Engine through the
 //! `astronomy-engine-bindings` crate.
@@ -57,9 +57,9 @@ pub struct Event {
 }
 
 impl Event {
-    /// Serialises the event as a single-line JSON object. Missing values are
-    /// written as `null`.
-    pub fn to_json(&self) -> String {
+    /// The event as the JSON object the control socket sends
+    /// (docs/CONTROL.md, `events`). Missing values are `null`.
+    pub fn to_value(&self) -> serde_json::Value {
         json!({
             "kind": self.kind,
             "unix": self.unix,
@@ -71,7 +71,6 @@ impl Event {
             "start": self.start,
             "end": self.end,
         })
-        .to_string()
     }
 }
 
@@ -611,7 +610,7 @@ mod tests {
     #[test]
     fn json_has_all_keys_and_nulls() {
         let e = simple_event("moon_phase", 1_000_000_000.0, "Full moon", "full");
-        let v: serde_json::Value = serde_json::from_str(&e.to_json()).unwrap();
+        let v = e.to_value();
         assert_eq!(v["kind"], "moon_phase");
         assert_eq!(v["subtype"], "full");
         assert_eq!(v["unix"], 1_000_000_000.0);

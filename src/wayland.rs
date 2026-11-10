@@ -2918,6 +2918,7 @@ fn direction_pitch(direction: [f32; 3]) -> f32 {
     direction[2].clamp(-1.0, 1.0).asin().to_degrees()
 }
 
+#[cfg(test)]
 fn active_timestamp(fixed_unix_seconds: Option<i64>, wall: (i64, i32)) -> (i64, i32) {
     fixed_unix_seconds.map_or(wall, |seconds| (seconds, 0))
 }

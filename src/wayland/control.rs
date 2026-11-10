@@ -1237,7 +1237,7 @@ impl NativeApp {
             }
         }
         let event = crate::events::next_events(scene_second as f64, 1, &["solar_eclipse", "lunar_eclipse"])
-            .into_iter().next().map(|e| event_json(&e));
+            .into_iter().next().map(|e| e.to_value());
         self.control_cache.next_event = Some((scene_second, event.clone()));
         event.unwrap_or(Value::Null)
     }
@@ -1387,7 +1387,7 @@ impl NativeApp {
         let mut events: Vec<Value> = match to {
             Some(to) => crate::events::events_between(from, to, &sky),
             None => crate::events::next_events(from, count, &sky),
-        }.iter().map(event_json).collect();
+        }.iter().map(crate::events::Event::to_value).collect();
         if kinds.iter().any(|k| k.starts_with("iss_")) {
             // Orbital sunrises and sunsets over the next orbit (the TLE is
             // good for days, not months).
@@ -1586,11 +1586,6 @@ fn iss_sunlit(position: Vec3, sun: Vec3) -> bool {
 fn place_json(p: &crate::places::Place, score: f32) -> Value {
     json!({"name": p.name, "kind": p.kind, "lat": p.lat, "lon": p.lon, "pop": p.pop, "cc": p.cc, "country": p.country,
            "admin1": p.admin1, "view_alt_km": p.view_alt_km, "score": score})
-}
-
-fn event_json(e: &crate::events::Event) -> Value {
-    json!({"kind": e.kind, "unix": e.unix, "title": e.title, "detail": e.detail, "subtype": e.subtype,
-           "lat": e.lat, "lon": e.lon, "start": e.start, "end": e.end})
 }
 
 fn moon_phase_name(unix: f64) -> &'static str {

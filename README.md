@@ -52,7 +52,10 @@ driven by NASA imagery, live NOAA data and exact ephemerides.
   virtual textures, motion-gated redraws (at least 20 fps while riding the
   ISS and 8 on the globe, more only while the picture moves faster than two
   pixels a frame, never above 60), idle CPU priority, and sleep detection on
-  supported Wayland compositors. On an RTX 3080 Ti driving 3440×1440 and
+  supported Wayland compositors. On Hyprland only what windows leave visible
+  is drawn: under two tiled windows a strip and the borders, under a
+  fullscreen one nothing (6-7 W of GPU power instead of 56-69 W with both
+  monitors covered). On an RTX 3080 Ti driving 3440×1440 and
   2560×1080 monitors with the high-resolution set and live NOAA clouds:
   about 860 MiB of VRAM and 1–3 % of one CPU core (measured 2026-11-09).
   GPU time varies with the scene and GPU clocks; see the

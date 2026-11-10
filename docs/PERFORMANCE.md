@@ -88,6 +88,43 @@ a convincing combined improvement. Cloud height variation and layered morphology
 remain the largest visual opportunity; improving them requires another measured
 experiment rather than simply increasing texture size or march counts.
 
+## Covered wallpaper — 2026-11-10
+
+Until this date the wallpaper drew every frame whole, also under opaque
+windows. On Hyprland it now draws only what windows leave visible
+(`src/wayland/visibility.rs`): the window list comes from the compositor
+once a second, and five one-pixel probe surfaces per window, asked through
+`wp_presentation` whether they were shown or discarded, tell an opaque
+window from a see-through one. An output is drawn whole, as a set of
+rectangles (the scissor of every pass), or not at all. Covered parts are
+refreshed once a second so a window that moves away uncovers a current
+picture; under a fullscreen window nothing is drawn. Other compositors keep
+drawing whole frames. `EARTH_NATIVE_DRAW_HIDDEN=1` turns it off;
+`earth-native status` reports `hidden_outputs` and `drawn_share` per output.
+
+Whole-card power from `nvidia-smi` (RTX 3080 Ti, 3440×1440 at 240 Hz plus
+2560×1080), the wallpaper running against the same desktop with the
+wallpaper process stopped (SIGSTOP), fullscreen or tiled opaque windows on
+both monitors, two runs each:
+
+| Build | Running, W | Stopped, W | The wallpaper's share |
+|---|---:|---:|---:|
+| Before (`5276140`) | 200 / 193 | 131 / 136 | 56-69 W |
+| After | 139.7 / 138.9 | 132.4 / 133.0 | 6-7 W |
+
+In the hidden test renderer (`tools/render-isolated`, 3440×1440) a whole
+frame took 3.46 ms of GPU time and the strip under a 36 px bar plus the
+borders of two tiled windows 0.52 ms. Captures of a partly drawn output
+matched whole-frame captures within the run-to-run noise. The other
+processes on the card were not controlled, so the watts are a difference
+between runs minutes apart, not a calibrated figure.
+
+The same day the virtual-texture reader stopped mapping its files
+(`read_exact_at` instead of `mmap`): the old process showed 5.3-7.2 GB
+resident after 24-33 hours, nearly all of it file pages of the maps (page
+cache the kernel could reclaim, but counted against the process); the new
+one started at 274 MB.
+
 ## Reproduce
 
 Save each release binary separately, so later builds cannot change a run's
