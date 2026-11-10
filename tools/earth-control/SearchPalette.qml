@@ -259,10 +259,10 @@ Card {
 
     Rectangle {
         width: parent.width
-        height: Theme.s(36)
-        radius: Theme.s(6)
+        height: Theme.s(40)
+        radius: Theme.s(10)
         color: Theme.inset
-        border.color: input.activeFocus ? Theme.accent : Theme.cardBorder
+        border.color: input.activeFocus ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.7) : Theme.hairline
         border.width: 1
 
         Text {
@@ -270,7 +270,7 @@ Card {
             anchors.verticalCenter: parent.verticalCenter
             visible: input.text === ""
             text: "Search places, worlds, eclipses, or a date like 2027-08-02"
-            color: Theme.dim
+            color: Theme.faint
             font.family: Theme.sans
             font.pixelSize: Theme.fontBody
         }
@@ -278,10 +278,11 @@ Card {
             id: input
             anchors.left: parent.left
             anchors.right: parent.right
-            anchors.margins: Theme.s(10)
+            anchors.margins: Theme.s(13)
             anchors.verticalCenter: parent.verticalCenter
             color: Theme.ink
             selectionColor: Theme.accent
+            selectedTextColor: Theme.onFill
             font.family: Theme.sans
             font.pixelSize: Theme.fontBody
             clip: true
@@ -313,7 +314,7 @@ Card {
             readonly property bool selected: index === list.currentIndex && !isHeader
             width: list.width
             height: isHeader ? Theme.s(26) : Theme.s(30)
-            radius: Theme.s(5)
+            radius: Theme.s(7)
             color: selected ? Theme.hover : "transparent"
 
             Rectangle {
@@ -329,14 +330,15 @@ Card {
                 anchors.left: parent.left
                 anchors.leftMargin: parent.isHeader ? Theme.s(4) : Theme.s(12)
                 anchors.verticalCenter: parent.verticalCenter
-                anchors.verticalCenterOffset: parent.isHeader ? Theme.s(3) : 0
+                anchors.verticalCenterOffset: parent.isHeader ? Theme.s(4) : 0
                 width: parent.width - Theme.s(170)
-                text: parent.modelData.label
+                text: parent.isHeader ? parent.modelData.label.toUpperCase() : parent.modelData.label
                 elide: Text.ElideRight
-                color: parent.isHeader ? Theme.dim : Theme.ink
+                color: parent.isHeader ? Theme.faint : Theme.ink
                 font.family: Theme.sans
-                font.pixelSize: parent.isHeader ? Theme.fontSmall : Theme.fontBody
-                font.weight: parent.isHeader ? Font.DemiBold : Font.Normal
+                font.pixelSize: parent.isHeader ? Theme.fontTiny : Theme.fontBody
+                font.weight: parent.isHeader ? Font.Medium : Font.Normal
+                font.letterSpacing: parent.isHeader ? Theme.s(0.7) : 0
             }
             Text {
                 visible: !parent.isHeader
@@ -347,9 +349,10 @@ Card {
                 horizontalAlignment: Text.AlignRight
                 text: parent.modelData.detail || ""
                 elide: Text.ElideRight
-                color: Theme.dim
-                font.family: Theme.mono
+                color: Theme.faint
+                font.family: Theme.sans
                 font.pixelSize: Theme.fontSmall
+                font.features: Theme.tabular
             }
             MouseArea {
                 anchors.fill: parent
@@ -376,10 +379,15 @@ Card {
         horizontalAlignment: Text.AlignHCenter
     }
 
+    Rectangle {
+        width: parent.width
+        height: 1
+        color: Theme.hairline
+    }
     Text {
         width: parent.width
-        text: "Up and Down select   Enter runs   Esc closes"
-        color: Theme.dim
+        text: "↑ ↓  select     ↵  run     esc  close"
+        color: Theme.faint
         font.family: Theme.sans
         font.pixelSize: Theme.fontSmall
     }

@@ -32,7 +32,7 @@ Card {
     }
 
     implicitWidth: Theme.s(900)
-    gap: Theme.s(6)
+    gap: Theme.s(8)
 
     // Hovering the ruler names the event under the pointer, or the time there.
     property real hoverX: -1
@@ -119,7 +119,7 @@ Card {
 
     Item {
         width: parent.width
-        height: Theme.s(24)
+        height: Theme.s(34)
 
         Row {
             anchors.left: parent.left
@@ -127,74 +127,98 @@ Card {
             spacing: Theme.s(10)
 
             Text {
+                id: clock
                 anchors.verticalCenter: parent.verticalCenter
-                text: Fmt.utcStamp(root.shownUnix)
+                text: Fmt.utcHM(root.shownUnix)
                 color: Theme.ink
-                font.family: Theme.mono
-                font.pixelSize: Theme.fontBody
-            }
-            Text {
-                anchors.verticalCenter: parent.verticalCenter
-                text: Fmt.modeLabel(root.tm.mode, root.tm.rate)
-                color: root.isLive ? Theme.good : (root.tm.mode === "paused" ? Theme.warn : Theme.accent)
                 font.family: Theme.sans
-                font.pixelSize: Theme.fontBody
+                font.pixelSize: Theme.fontHuge
                 font.weight: Font.DemiBold
+                font.features: Theme.tabular
+            }
+            Column {
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Theme.s(1)
+
+                Text {
+                    text: "UTC"
+                    color: Theme.faint
+                    font.family: Theme.sans
+                    font.pixelSize: Theme.fontTiny
+                    font.weight: Font.Medium
+                    font.letterSpacing: Theme.s(0.7)
+                }
+                Text {
+                    text: Fmt.utcDateLong(root.shownUnix)
+                    color: Theme.dim
+                    font.family: Theme.sans
+                    font.pixelSize: Theme.fontSmall
+                    font.features: Theme.tabular
+                }
+            }
+            Chip {
+                anchors.verticalCenter: parent.verticalCenter
+                filled: true
+                tone: root.isLive ? Theme.good : (root.tm.mode === "paused" ? Theme.warn : Theme.accent)
+                dot: tone
+                value: Fmt.modeLabel(root.tm.mode, root.tm.rate).toUpperCase()
             }
         }
 
         Row {
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
-            spacing: Theme.s(5)
+            spacing: Theme.s(8)
 
             Pill {
+                anchors.verticalCenter: parent.verticalCenter
+                implicitHeight: Theme.s(32)
+                radius: Theme.s(10)
                 label: "Go to date"
                 onClicked: {
                     root.ui.paletteOpen = false;
                     root.ui.pickerOpen = true;
                 }
             }
-            Item {
-                width: Theme.s(8)
-                height: 1
-            }
-            Pill {
-                label: "-1h"
-                onClicked: root.client.send("time", {"step": -3600}, null)
-            }
-            Pill {
-                label: "+1h"
-                onClicked: root.client.send("time", {"step": 3600}, null)
-            }
-            Item {
-                width: Theme.s(8)
-                height: 1
-            }
-            Repeater {
-                model: [1, 60, 600, 3600]
-                delegate: Pill {
-                    required property int modelData
-                    label: modelData + "x"
-                    active: !root.isLive && root.tm.mode !== "paused" && root.tm.rate === modelData
-                    onClicked: root.client.send("time", {"rate": modelData}, null)
+            Group {
+                Pill {
+                    flat: true
+                    label: "− 1 h"
+                    onClicked: root.client.send("time", {"step": -3600}, null)
+                }
+                Pill {
+                    flat: true
+                    label: "+ 1 h"
+                    onClicked: root.client.send("time", {"step": 3600}, null)
                 }
             }
-            Item {
-                width: Theme.s(8)
-                height: 1
+            Group {
+                Repeater {
+                    model: [1, 60, 600, 3600]
+                    delegate: Pill {
+                        required property int modelData
+                        flat: true
+                        label: modelData + "×"
+                        active: !root.isLive && root.tm.mode !== "paused" && root.tm.rate === modelData
+                        onClicked: root.client.send("time", {"rate": modelData}, null)
+                    }
+                }
             }
-            Pill {
-                label: "Pause"
-                active: root.tm.mode === "paused"
-                activeColor: Theme.warn
-                onClicked: root.client.send("time", {"mode": "pause"}, null)
-            }
-            Pill {
-                label: "Live"
-                active: root.isLive
-                activeColor: Theme.good
-                onClicked: root.client.send("time", {"mode": "live"}, null)
+            Group {
+                Pill {
+                    flat: true
+                    label: "Pause"
+                    active: root.tm.mode === "paused"
+                    activeColor: Theme.warn
+                    onClicked: root.client.send("time", {"mode": "pause"}, null)
+                }
+                Pill {
+                    flat: true
+                    label: "Live"
+                    active: root.isLive
+                    activeColor: Theme.good
+                    onClicked: root.client.send("time", {"mode": "live"}, null)
+                }
             }
         }
     }
@@ -210,8 +234,7 @@ Card {
             y: track.rulerTop + track.rulerHeight / 2
             width: parent.width
             height: 1
-            color: Theme.dim
-            opacity: 0.5
+            color: Theme.hairline
         }
 
         // Every six hours: a mark and its UTC time, the date at midnight.
@@ -227,16 +250,18 @@ Card {
                     y: track.rulerTop + (parent.midnight ? 0 : Theme.s(6))
                     width: 1
                     height: track.rulerHeight - (parent.midnight ? 0 : Theme.s(12))
-                    color: Theme.dim
-                    opacity: parent.midnight ? 0.9 : 0.55
+                    color: parent.midnight ? Theme.dim : Theme.faint
+                    opacity: parent.midnight ? 0.9 : 0.6
                 }
                 Text {
                     x: -implicitWidth / 2
                     y: track.rulerTop + track.rulerHeight + Theme.s(1)
                     text: parent.midnight ? Fmt.utcDay(parent.modelData) : Fmt.utcHM(parent.modelData)
-                    color: parent.midnight ? Theme.ink : Theme.dim
-                    font.family: Theme.mono
-                    font.pixelSize: Theme.s(9)
+                    color: parent.midnight ? Theme.ink : Theme.faint
+                    font.family: Theme.sans
+                    font.pixelSize: Theme.fontTiny
+                    font.weight: parent.midnight ? Font.DemiBold : Font.Normal
+                    font.features: Theme.tabular
                 }
             }
         }
@@ -246,20 +271,34 @@ Card {
             delegate: Rectangle {
                 required property var modelData
                 x: root.xFor(modelData.unix) - width / 2
-                y: track.rulerTop
-                width: Theme.s(3)
-                height: track.rulerHeight
+                y: track.rulerTop + track.rulerHeight / 2 - height / 2
+                width: Theme.s(9)
+                height: width
                 radius: width / 2
                 color: root.kindColor(modelData.kind)
+                border.width: Theme.s(2)
+                border.color: Theme.onFill
             }
         }
 
+        // The moment shown: a line with a head, in the mode's colour.
         Rectangle {
+            id: playhead
+            readonly property color tone: root.dragging ? Theme.warn : (root.isLive ? Theme.good : Theme.accent)
             x: track.width / 2 - width / 2
-            y: 0
+            y: Theme.s(2)
             width: Theme.s(2)
-            height: track.rulerTop + track.rulerHeight + Theme.s(3)
-            color: root.dragging ? Theme.warn : Theme.accent
+            height: track.rulerTop + track.rulerHeight + Theme.s(1)
+            radius: width / 2
+            color: tone
+            Rectangle {
+                anchors.horizontalCenter: parent.horizontalCenter
+                y: -Theme.s(3)
+                width: Theme.s(8)
+                height: width
+                radius: width / 2
+                color: playhead.tone
+            }
         }
 
         MouseArea {
@@ -302,16 +341,35 @@ Card {
         }
     }
 
-    Text {
+    Row {
         width: parent.width
-        text: root.st.next_event
-            ? "Next: " + (root.st.next_event.title || root.st.next_event.kind) + "   "
-                + Fmt.utcStamp(root.st.next_event.unix) + "   " + Fmt.until(root.st.unix, root.st.next_event.unix)
-            : "No upcoming event"
-        color: Theme.dim
-        font.family: Theme.sans
-        font.pixelSize: Theme.fontSmall
-        elide: Text.ElideRight
+        spacing: Theme.s(7)
+
+        Rectangle {
+            anchors.verticalCenter: parent.verticalCenter
+            width: Theme.s(6)
+            height: width
+            radius: width / 2
+            color: root.st.next_event ? root.kindColor(root.st.next_event.kind) : Theme.faint
+        }
+        Text {
+            anchors.verticalCenter: parent.verticalCenter
+            text: root.st.next_event ? (root.st.next_event.title || root.st.next_event.kind) : "No upcoming event"
+            color: Theme.ink
+            font.family: Theme.sans
+            font.pixelSize: Theme.fontSmall
+            font.weight: Font.Medium
+        }
+        Text {
+            visible: !!root.st.next_event
+            anchors.verticalCenter: parent.verticalCenter
+            text: root.st.next_event
+                ? Fmt.until(root.st.unix, root.st.next_event.unix) + "  ·  " + Fmt.dateLabel(root.st.next_event.unix) : ""
+            color: Theme.faint
+            font.family: Theme.sans
+            font.pixelSize: Theme.fontSmall
+            font.features: Theme.tabular
+        }
     }
 
     // Floats over the header row, inside the card (the input mask stops there).
@@ -323,9 +381,9 @@ Card {
         y: Theme.s(6)
         width: bubble.implicitWidth + Theme.s(14)
         height: bubble.implicitHeight + Theme.s(8)
-        radius: Theme.s(4)
-        color: "#f40b1018"
-        border.color: Theme.accent
+        radius: Theme.s(6)
+        color: "#f50d131e"
+        border.color: Theme.cardBorder
         border.width: 1
         Text {
             id: bubble

@@ -20,68 +20,90 @@ Card {
     readonly property string title: here.place || (onLand && here.near ? "Near " + here.near
         : (here.region || (st.body ? Fmt.capitalise(st.body) : "Earth")))
     readonly property string where: title === here.region ? (onLand ? "Land" : "Open water") : (here.region || "")
+    readonly property string away: !placed ? ""
+        : (here.place && Fmt.isNum(here.place_km) ? Fmt.num(here.place_km, 0) + " km away"
+            : (here.near && !onLand ? here.near + " " + Fmt.num(here.near_km, 0) + " km" : ""))
 
-    implicitWidth: Theme.s(290)
+    implicitWidth: Theme.s(300)
+    gap: Theme.s(10)
 
-    Text {
+    Column {
         width: parent.width
-        text: root.title
-        color: Theme.ink
-        font.family: Theme.sans
-        font.pixelSize: Theme.fontLarge
-        font.weight: Font.DemiBold
-        elide: Text.ElideRight
+        spacing: Theme.s(2)
+
+        Text {
+            width: parent.width
+            text: root.title
+            color: Theme.ink
+            font.family: Theme.sans
+            font.pixelSize: Theme.fontLarge
+            font.weight: Font.DemiBold
+            elide: Text.ElideRight
+        }
+        Text {
+            width: parent.width
+            text: [root.below ? "Under the camera" : "", root.where, root.away].filter(function (part) { return part !== ""; }).join("  ·  ")
+            visible: text !== ""
+            color: Theme.dim
+            font.family: Theme.sans
+            font.pixelSize: Theme.fontSmall
+            wrapMode: Text.WordWrap
+            maximumLineCount: 2
+            elide: Text.ElideRight
+        }
     }
-    Text {
+    Rectangle {
+        visible: root.placed
         width: parent.width
-        text: root.below ? "Under the camera" + (root.where ? "  ·  " + root.where : "") : root.where
-        visible: text !== ""
-        color: Theme.dim
-        font.family: Theme.sans
-        font.pixelSize: Theme.fontSmall
-        elide: Text.ElideRight
+        height: 1
+        color: Theme.hairline
     }
-    Item {
+    Grid {
+        visible: root.placed
         width: parent.width
-        height: Theme.s(3)
-    }
-    Fact {
-        visible: root.placed
-        label: "Position"
-        value: Fmt.coord(root.here.lat, root.here.lon)
-    }
-    Fact {
-        visible: root.placed
-        label: "Local time"
-        value: (root.here.local_time || "--") + "  " + Fmt.utcOffset(root.here.utc_offset_h)
-    }
-    Fact {
-        visible: root.placed
-        label: "Sun"
-        value: Fmt.sunText(root.here.sun_elev)
-        tone: root.sunUp ? Theme.day : Theme.night
-    }
-    Fact {
-        visible: root.placed && Fmt.isNum(root.cloud.cover)
-        label: "Cloud"
-        value: Fmt.pct(root.cloud.cover) + (root.cloud.cover >= 0.005 ? "  top " + Fmt.num(root.cloud.top_km, 1) + " km" : "")
-    }
-    Fact {
-        visible: root.placed && ((Fmt.isNum(root.here.place_km) && !!root.here.place) || !!root.here.near)
-        label: root.here.place || root.onLand ? "Distance" : "Nearest"
-        value: root.here.place
-            ? Fmt.num(root.here.place_km, 0) + " km away"
-            : (root.onLand ? "" : root.here.near + ", ") + Fmt.num(root.here.near_km, 0) + " km away"
+        columns: 2
+        columnSpacing: Theme.s(12)
+        rowSpacing: Theme.s(10)
+
+        Stat {
+            width: (parent.width - parent.columnSpacing) / 2
+            label: "Local time"
+            value: root.here.local_time || "--"
+            unit: Fmt.utcOffset(root.here.utc_offset_h)
+        }
+        Stat {
+            width: (parent.width - parent.columnSpacing) / 2
+            label: "Sun"
+            value: Fmt.isNum(root.here.sun_elev) ? Fmt.num(Math.abs(root.here.sun_elev), 0) + "°" : "--"
+            unit: Fmt.isNum(root.here.sun_elev) ? (root.sunUp ? "up" : "below horizon") : ""
+            tone: root.sunUp ? Theme.day : Theme.night
+            dot: root.sunUp ? Theme.day : Theme.night
+        }
+        Stat {
+            width: (parent.width - parent.columnSpacing) / 2
+            label: "Cloud"
+            value: Fmt.pct(root.cloud.cover)
+            unit: Fmt.isNum(root.cloud.cover) && root.cloud.cover >= 0.005 ? "tops " + Fmt.num(root.cloud.top_km, 1) + " km" : ""
+        }
+        Stat {
+            width: (parent.width - parent.columnSpacing) / 2
+            label: "Position"
+            value: Fmt.coordPretty(root.here.lat, root.here.lon)
+        }
     }
     Rectangle {
         width: parent.width
         height: 1
-        color: Theme.cardBorder
+        color: Theme.hairline
     }
-    Fact {
-        label: "Camera"
-        value: root.here.body
-            ? Fmt.num(root.cam.alt_km, 0) + " km"
-            : Fmt.num(root.cam.alt_km, 0) + " km  heading " + Fmt.num(root.cam.heading, 0) + "°"
+    Text {
+        width: parent.width
+        text: "Camera  " + Fmt.num(root.cam.alt_km, 0) + " km up"
+            + (root.here.body ? "" : "  ·  heading " + Fmt.num(root.cam.heading, 0) + "°")
+        color: Theme.faint
+        font.family: Theme.sans
+        font.pixelSize: Theme.fontSmall
+        font.features: Theme.tabular
+        elide: Text.ElideRight
     }
 }

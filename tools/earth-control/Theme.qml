@@ -9,26 +9,38 @@ QtObject {
         return Math.round(v * scale);
     }
 
-    readonly property color cardBg: "#dd0b1018"
-    readonly property color cardBorder: "#30ffffff"
-    readonly property color inset: "#16ffffff"
-    readonly property color hover: "#22ffffff"
-    readonly property color ink: "#eef2f8"
-    readonly property color dim: "#a4b1c4"
-    readonly property color accent: "#6cb2ff"
-    readonly property color warn: "#e8b04a"
-    readonly property color bad: "#ff6b63"
-    readonly property color good: "#57d38c"
-    readonly property color day: "#f3bd62"
-    readonly property color night: "#8fb1e8"
+    // Glass over the picture: dark enough to read on a sunlit cloud deck,
+    // clear enough that the Earth still shows through it.
+    readonly property color glassTop: "#d6111826"
+    readonly property color glassBottom: "#cc0a0f19"
+    readonly property color cardBg: "#d20d131e"
+    readonly property color cardBorder: "#2affffff"
+    readonly property color hairline: "#1effffff"
+    readonly property color inset: "#14ffffff"
+    readonly property color hover: "#26ffffff"
+    readonly property color ink: "#f2f5fa"
+    readonly property color dim: "#b3bfd1"
+    readonly property color faint: "#8492a8"
+    readonly property color accent: "#7fc1ff"
+    readonly property color warn: "#f2b758"
+    readonly property color bad: "#ff776b"
+    readonly property color good: "#62dea0"
+    readonly property color day: "#f7c672"
+    readonly property color night: "#a1bcf0"
+    // Text on a filled control.
+    readonly property color onFill: "#0a0f19"
 
     readonly property string sans: "Inter"
     readonly property string mono: "JetBrainsMono Nerd Font"
+    // Digits of one width, so numbers do not jitter as they change.
+    readonly property var tabular: ({ "tnum": 1 })
 
-    readonly property int radius: s(8)
-    readonly property int pad: s(12)
+    readonly property int radius: s(12)
+    readonly property int pad: s(14)
     readonly property int gutter: s(16)
+    readonly property int fontTiny: s(9)
     readonly property int fontSmall: s(11)
     readonly property int fontBody: s(13)
-    readonly property int fontLarge: s(18)
+    readonly property int fontLarge: s(19)
+    readonly property int fontHuge: s(24)
 }

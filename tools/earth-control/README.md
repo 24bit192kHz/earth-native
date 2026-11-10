@@ -98,10 +98,14 @@ systemctl --user enable --now earth-control.service
 - `EarthClient.qml`: socket client. Subscribes at 10 Hz, matches replies by id,
   times out pending requests after 15 s.
 - `Theme.qml`: colours, fonts and `scale`, the one number every size comes from.
-- `Fact.qml`, `Pill.qml`: a label and value row, a small button.
+- `Card.qml`: the pane of dark glass every piece sits on.
+- `Stat.qml`, `Chip.qml`: a reading (small-capital name over its value and
+  unit, an optional state dot) and a rounded tag (the time mode).
+- `Pill.qml`, `Group.qml`: a small button, and a frame for buttons that
+  belong together (`flat` Pills inside).
 - `OverlayPanel.qml`: the PanelWindow (layer-shell surface and input mask).
-- `InfoCard.qml`, `StatusCard.qml`, `Timeline.qml`, `Palette.qml`,
-  `KeyHelp.qml`, `Card.qml`: UI pieces.
+- `InfoCard.qml`, `StatusCard.qml`, `Timeline.qml`, `SearchPalette.qml`,
+  `DatePicker.qml`, `KeyHelp.qml`: UI pieces.
 - `Theme.qml` (styling tokens, singleton) and `Fmt.js` (formatting helpers).
 - `qmldir`: module declaration for the EarthControl components; `Theme` is a singleton. `Fmt.js` is imported directly by the cards that use it.
 

@@ -1,7 +1,8 @@
 import QtQuick
 import "Fmt.js" as Fmt
 
-// Top right: view, lens, time mode, data freshness and renderer performance.
+// Top right: the view and its lens, the time mode, how fresh the data are
+// and what the renderer costs.
 Card {
     id: root
 
@@ -12,10 +13,11 @@ Card {
     readonly property var dataInfo: st.data || ({})
     readonly property var perf: st.perf || ({})
 
-    implicitWidth: Theme.s(240)
+    implicitWidth: Theme.s(290)
+    gap: Theme.s(10)
 
     function dotFor(state) {
-        return state === "good" ? Theme.good : (state === "warn" ? Theme.warn : (state === "bad" ? Theme.bad : "transparent"));
+        return state === "good" ? Theme.good : (state === "warn" ? Theme.warn : (state === "bad" ? Theme.bad : Theme.faint));
     }
     function modeColor() {
         return tm.mode === "live" ? Theme.good : (tm.mode === "paused" ? Theme.warn : Theme.accent);
@@ -23,74 +25,93 @@ Card {
 
     Item {
         width: parent.width
-        height: Math.max(viewText.implicitHeight, modeText.implicitHeight)
+        height: Math.max(viewText.implicitHeight, modeChip.implicitHeight)
+
         Text {
             id: viewText
             anchors.left: parent.left
             anchors.verticalCenter: parent.verticalCenter
-            text: Fmt.capitalise(root.st.view === "iss" ? "ISS" : root.st.view)
+            text: root.st.view === "iss" ? "ISS" : (root.st.view === "pov" ? "Free camera" : Fmt.capitalise(root.st.view))
             color: Theme.ink
             font.family: Theme.sans
             font.pixelSize: Theme.fontLarge
             font.weight: Font.DemiBold
         }
-        Text {
-            id: modeText
+        Chip {
+            id: modeChip
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
-            text: Fmt.modeLabel(root.tm.mode, root.tm.rate)
-            color: root.modeColor()
-            font.family: Theme.sans
-            font.pixelSize: Theme.fontBody
-            font.weight: Font.DemiBold
+            filled: true
+            tone: root.modeColor()
+            dot: root.modeColor()
+            value: Fmt.modeLabel(root.tm.mode, root.tm.rate).toUpperCase()
         }
     }
-    Item {
+    Row {
         width: parent.width
-        height: Theme.s(3)
-    }
-    Fact {
-        label: "Altitude"
-        value: Fmt.num(root.cam.alt_km, 0) + " km"
-    }
-    Fact {
-        label: "Lens"
-        value: Fmt.num(root.cam.fov, 1) + "°  pitch " + Fmt.num(root.cam.pitch, 0) + "°"
+        spacing: Theme.s(12)
+
+        Stat {
+            width: (parent.width - 2 * parent.spacing) / 3
+            label: "Altitude"
+            value: Fmt.num(root.cam.alt_km, 0)
+            unit: "km"
+        }
+        Stat {
+            width: (parent.width - 2 * parent.spacing) / 3
+            label: "Lens"
+            value: Fmt.num(root.cam.fov, 1) + "°"
+        }
+        Stat {
+            width: (parent.width - 2 * parent.spacing) / 3
+            label: "Pitch"
+            value: Fmt.num(root.cam.pitch, 0) + "°"
+            unit: "down"
+        }
     }
     Rectangle {
         width: parent.width
         height: 1
-        color: Theme.cardBorder
+        color: Theme.hairline
     }
-    Fact {
-        label: "Clouds"
-        value: Fmt.capitalise(root.dataInfo.clouds) + "  " + Fmt.ageSince(root.st.unix, root.dataInfo.clouds_unix)
-        dot: root.dotFor(Fmt.freshness(root.st.unix, root.dataInfo.clouds_unix, 7200, 21600))
-    }
-    Fact {
-        label: "Forecast"
-        value: Fmt.ageSince(root.st.unix, root.dataInfo.gfs_unix)
-        dot: root.dotFor(Fmt.freshness(root.st.unix, root.dataInfo.gfs_unix, 43200, 108000))
-    }
-    Fact {
-        label: "Aurora"
-        value: Fmt.ageSince(root.st.unix, root.dataInfo.aurora_unix)
-            + (Fmt.isNum(root.dataInfo.kp) ? "  Kp " + Fmt.num(root.dataInfo.kp, 1) : "")
-        dot: root.dotFor(Fmt.freshness(root.st.unix, root.dataInfo.aurora_unix, 3600, 21600))
+    Row {
+        width: parent.width
+        spacing: Theme.s(12)
+
+        Stat {
+            width: (parent.width - 2 * parent.spacing) / 3
+            label: "Clouds"
+            value: Fmt.ageSince(root.st.unix, root.dataInfo.clouds_unix)
+            unit: root.dataInfo.clouds && root.dataInfo.clouds !== "live" ? root.dataInfo.clouds : ""
+            dot: root.dotFor(Fmt.freshness(root.st.unix, root.dataInfo.clouds_unix, 7200, 21600))
+        }
+        Stat {
+            width: (parent.width - 2 * parent.spacing) / 3
+            label: "Forecast"
+            value: Fmt.ageSince(root.st.unix, root.dataInfo.gfs_unix)
+            dot: root.dotFor(Fmt.freshness(root.st.unix, root.dataInfo.gfs_unix, 43200, 108000))
+        }
+        Stat {
+            width: (parent.width - 2 * parent.spacing) / 3
+            label: "Aurora"
+            value: Fmt.ageSince(root.st.unix, root.dataInfo.aurora_unix)
+            dot: root.dotFor(Fmt.freshness(root.st.unix, root.dataInfo.aurora_unix, 3600, 21600))
+        }
     }
     Rectangle {
         width: parent.width
         height: 1
-        color: Theme.cardBorder
+        color: Theme.hairline
     }
     Text {
         width: parent.width
         text: root.client.hasState
-            ? Fmt.num(root.perf.fps, 0) + " fps   " + Fmt.num(root.perf.gpu_ms, 1) + " ms   EV " + Fmt.num(root.perf.exposure_ev, 1)
+            ? Fmt.num(root.perf.fps, 0) + " fps   ·   " + Fmt.num(root.perf.gpu_ms, 1) + " ms   ·   EV " + Fmt.num(root.perf.exposure_ev, 1)
             : "No renderer data"
-        color: Theme.dim
-        font.family: Theme.mono
+        color: Theme.faint
+        font.family: Theme.sans
         font.pixelSize: Theme.fontSmall
+        font.features: Theme.tabular
         elide: Text.ElideRight
     }
 }

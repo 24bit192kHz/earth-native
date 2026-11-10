@@ -1,8 +1,10 @@
 module EarthControl
 singleton Theme 1.0 Theme.qml
 Card 1.0 Card.qml
-Fact 1.0 Fact.qml
 Pill 1.0 Pill.qml
+Stat 1.0 Stat.qml
+Chip 1.0 Chip.qml
+Group 1.0 Group.qml
 InfoCard 1.0 InfoCard.qml
 StatusCard 1.0 StatusCard.qml
 Timeline 1.0 Timeline.qml

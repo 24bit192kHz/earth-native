@@ -113,7 +113,25 @@ function modeLabel(mode, rate) {
         return "Live";
     if (t === "paused")
         return "Paused";
-    return t.replace("x", "") + "x";
+    return t.replace("x", "") + "\u00d7";
+}
+
+// "23.32° S  96.67° E".
+function coordPretty(lat, lon) {
+    if (!isNum(lat) || !isNum(lon))
+        return "--";
+    return Math.abs(lat).toFixed(2) + "° " + (lat >= 0 ? "N" : "S") + "   "
+        + Math.abs(lon).toFixed(2) + "° " + (lon >= 0 ? "E" : "W");
+}
+
+// "Tue 10 Nov 2026" from a UTC time.
+function utcDateLong(unix) {
+    if (!isNum(unix))
+        return "--";
+    var d = new Date(unix * 1000);
+    return ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d.getUTCDay()] + " " + d.getUTCDate() + " "
+        + ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getUTCMonth()]
+        + " " + d.getUTCFullYear();
 }
 
 // Time of day of the UTC clock as HH:MM.

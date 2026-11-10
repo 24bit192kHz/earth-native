@@ -1,21 +1,24 @@
 import QtQuick
 
-// Translucent dark card. Children are stacked in a padded column.
+// A pane of dark glass. Children are stacked in a padded column.
 Rectangle {
     id: card
 
     default property alias content: holder.data
     property int pad: Theme.pad
-    property int gap: Theme.s(5)
+    property int gap: Theme.s(6)
 
     implicitWidth: Theme.s(260)
     implicitHeight: holder.implicitHeight + 2 * pad
     width: implicitWidth
     height: implicitHeight
-    color: Theme.cardBg
+    radius: Theme.radius
     border.color: Theme.cardBorder
     border.width: 1
-    radius: Theme.radius
+    gradient: Gradient {
+        GradientStop { position: 0.0; color: Theme.glassTop }
+        GradientStop { position: 1.0; color: Theme.glassBottom }
+    }
 
     Column {
         id: holder
