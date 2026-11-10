@@ -248,7 +248,7 @@ more than 64 KiB without a newline is closed.
 | `iss` | `lat`, `lon`, `alt_km`, `speed_km_s`, `sunlit`, `next_sunrise`, `next_sunset` (Unix times or `null`); `null` without orbit data |
 | `sun` | `lat`, `lon` of the point under the Sun |
 | `moon` | `illumination` (0-1), `phase` (a name such as `"waxing gibbous"`) |
-| `here` | what is at the view's centre, or `null` over empty sky (below) |
+| `here` | what is at the view's centre; when that is sky, the place under the camera, with `under_camera: true` (below) |
 | `next_event` | the next solar or lunar eclipse, as an `events` entry, or `null` |
 | `data` | `clouds` (`live`, `today`, `typical` or `static`), `clouds_unix`, `gfs_unix`, `aurora_unix` (`null` without the weather feed) |
 | `perf` | `fps`, `gpu_ms`, `exposure_ev` |
@@ -257,4 +257,6 @@ more than 64 KiB without a newline is closed.
 its distance), `near` and `near_km`, `region`, `kind` (`land`, or `sea` for any
 water), `country` (its code), `local_time` (`HH:MM`), `utc_offset_h`,
 `sun_elev` (the Sun's height there) and `cloud` (`cover`, `top_km`,
-`thickness`, `ice`, or `null`). On another body: `body`, `place`, `kind`.
+`thickness`, `ice`, or `null`), and `under_camera` (`true`, present only
+when the view's centre is sky and the place is the one under the camera).
+On another body: `body`, `place`, `kind`.

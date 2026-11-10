@@ -76,6 +76,9 @@ function age(sec) {
 function ageSince(nowUnix, thenUnix) {
     if (!isNum(nowUnix) || !isNum(thenUnix))
         return "--";
+    // A forecast valid a little ahead (the aurora's) reads "in 20m", not "0s".
+    if (thenUnix - nowUnix >= 60)
+        return "in " + age(thenUnix - nowUnix);
     return age(nowUnix - thenUnix);
 }
 

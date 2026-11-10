@@ -1256,8 +1256,26 @@ impl NativeApp {
             ViewMode::Artemis => "artemis",
         };
         let control = self.controlled_output.and_then(|id| self.outputs.get(&id)).and_then(|o| o.name.clone()).unwrap_or_else(|| "none".into());
-        let here = self.cached_projection.as_ref().map(|c| c.focus).and_then(|focus| self.pick_global(focus))
-            .map(|(lat, lon)| self.here_json(lat, lon)).unwrap_or(Value::Null);
+        // What is at the view's centre; looking past the limb (the sky, the
+        // aurora) there is no ground there, and the place under the camera
+        // stands in and says so (the panel's card read "--" in every row).
+        let centre = self.cached_projection.as_ref().map(|c| c.focus).and_then(|focus| self.pick_global(focus));
+        let here = match centre {
+            Some((lat, lon)) => self.here_json(lat, lon),
+            None => {
+                let camera = self.camera_json();
+                match (camera["lat"].as_f64(), camera["lon"].as_f64()) {
+                    (Some(lat), Some(lon)) => {
+                        let mut here = self.here_json(lat, lon);
+                        if self.renderer.body() == crate::body::Body::Earth {
+                            here["under_camera"] = json!(true);
+                        }
+                        here
+                    }
+                    _ => Value::Null,
+                }
+            }
+        };
         let (sun, _) = self.effective_celestial();
         let celestial = self.celestial_state;
         let weather = self.renderer.weather_state().map(|w| (w.clouds_unix_utc, w.valid_unix_utc, w.aurora_unix_utc));
