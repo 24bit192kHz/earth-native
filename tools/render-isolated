@@ -20,6 +20,7 @@ import re
 import select
 import shutil
 import signal
+import socket
 import statistics
 import subprocess
 import sys
@@ -397,6 +398,10 @@ def parse_args():
     parser.add_argument("--measure", type=float, default=8)
     parser.add_argument("--sample-interval", type=float, default=0.5)
     parser.add_argument("--env", action="append", default=[], metavar="NAME=VALUE")
+    parser.add_argument("--frames", type=int, default=1,
+                        help="Captures per scene; each further one after stepping the scene's clock by --frame-gap "
+                             "(saved as NAME-0-fK.jpg): a pair of consecutive frames shows shimmer")
+    parser.add_argument("--frame-gap", type=float, default=0.05, help="Scene seconds between captures (default: %(default)s)")
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.label) or args.label in (".", ".."):
         parser.error("--label must be a single safe directory name")
@@ -591,6 +596,21 @@ def main():
                         if re.fullmatch(r"\d+(\.\d+)?", row["used_gpu_memory"])]
                 scene["vram_mib"] = statistics.median(vram) if vram else None
                 scene["capture"] = collect_capture(cli, dest, name)
+                further = []
+                for frame in range(1, args.frames):
+                    # The control socket's JSON takes a fraction of a second;
+                    # the text protocol only whole Unix seconds.
+                    with socket.socket(socket.AF_UNIX) as control:
+                        control.settimeout(10)
+                        control.connect(str(runtime / "earth-native.sock"))
+                        control.sendall((json.dumps({"cmd": "time", "step": args.frame_gap}) + "\n").encode())
+                        reply = json.loads(control.makefile().readline())
+                    if not reply.get("ok"):
+                        raise RuntimeError(f"time step refused: {reply}")
+                    time.sleep(0.6)  # a few frames at the new time before the readback
+                    further.append(collect_capture(cli, dest, f"{name}-f{frame}"))
+                if further:
+                    scene["further_captures"] = further
                 report["scenes"][name] = scene
                 write_json(dest / "report.json", report)
                 print(f"{args.label}/{name}: GPU {scene['gpu_ms']} ms; Earth {scene['earth_ms']} ms; "
