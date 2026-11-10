@@ -3,7 +3,7 @@
 //!
 //! All times are Unix seconds (UTC) as `f64`. Every event is returned as an
 //! [`Event`], which can be serialised to the JSON shape used by the wire
-//! protocol (SPEC section 4) with [`Event::to_json`].
+//! protocol (docs/CONTROL.md, `events`) with [`Event::to_json`].
 //!
 //! The calculations come from Astronomy Engine through the
 //! `astronomy-engine-bindings` crate.

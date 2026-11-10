@@ -1783,4 +1783,27 @@ mod tests {
         // 2026-11-24 14:53 UTC was a full moon.
         assert_eq!(moon_phase_name(1_795_532_000.0), "full moon");
     }
+
+    /// docs/CONTROL.md has a section for every command the dispatcher knows.
+    #[test]
+    fn every_json_command_is_in_the_protocol_reference() {
+        let source = include_str!("control.rs");
+        let start = source.find("pub fn handle_json").expect("the dispatcher");
+        let body = &source[start..];
+        let body = &body[..body.find("\n    }\n").expect("the dispatcher's end")];
+        let reference = include_str!("../../docs/CONTROL.md");
+        let mut commands = Vec::new();
+        for line in body.lines() {
+            // Top-level arms sit at twelve spaces: `            "name" => ...`.
+            let Some(rest) = line.strip_prefix("            \"") else { continue };
+            let Some((name, tail)) = rest.split_once('"') else { continue };
+            if tail.trim_start().starts_with("=>") && name.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+                commands.push(name);
+            }
+        }
+        assert_eq!(commands.len(), 12, "the dispatcher's commands changed: {commands:?}");
+        for name in commands {
+            assert!(reference.contains(&format!("### `{name}`")), "docs/CONTROL.md has no section for `{name}`");
+        }
+    }
 }

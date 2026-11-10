@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end test of the control protocol (SPEC.md) on a private, hidden
+"""End-to-end test of the control protocol (docs/CONTROL.md) on a private, hidden
 renderer (gamescope headless, its own socket; the user's wallpaper and
 bookmarks are never touched). Exits non-zero on any failed check.
 
