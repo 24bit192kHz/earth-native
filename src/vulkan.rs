@@ -1919,7 +1919,6 @@ fn pump_vt_uploads(
     pending: &mut Vec<UploadJob>,
     device: &Device,
     queue: vk::Queue,
-    frame: u64,
 ) -> RendererResult<()> {
     if let Some(completed) = unsafe { texture.poll_upload(device)? } {
         let jobs = std::mem::take(pending);
@@ -1933,7 +1932,7 @@ fn pump_vt_uploads(
             if let Some(evicted) = upload.evicted {
                 streamer.residency_mut().remove(evicted);
             }
-            if let Err(error) = streamer.mark_uploaded(job, frame, now) {
+            if let Err(error) = streamer.mark_uploaded(job, now) {
                 first_error.get_or_insert(error);
             }
         }
@@ -3411,7 +3410,7 @@ impl Renderer {
                 continue;
             }
             let streamed = stream.dispatch_feedback(frame).map_err(Into::into)
-                .and_then(|_| pump_vt_uploads(stream, texture, pending, &device.device, device.queue, frame));
+                .and_then(|_| pump_vt_uploads(stream, texture, pending, &device.device, device.queue));
             match streamed {
                 Ok(()) => *last_error = None,
                 Err(error) if is_device_lost(error.as_ref()) => return Err(error),

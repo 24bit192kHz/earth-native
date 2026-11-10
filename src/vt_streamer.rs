@@ -18,7 +18,7 @@ use std::{
 use memmap2::{Mmap, MmapOptions};
 
 use crate::earthvt::{
-    AdmissionPlan, EarthVt, EarthVtError, LayerDescriptor, PixelFormat, ResidencyTracker,
+    EarthVt, EarthVtError, LayerDescriptor, PixelFormat, ResidencyTracker,
     TextureChannel, TileIndexEntry, TileKey, TileRequest, TileRequestQueue, LAYER_FLAG_CLAMP_Y, LAYER_FLAG_SRGB,
     LAYER_FLAG_WRAP_X,
 };
@@ -29,11 +29,10 @@ use crate::earthvt::{
 const REQUEST_CHANNEL_DEPTH: usize = 1_024;
 const COMPLETION_CHANNEL_DEPTH: usize = 32;
 const MAX_FEEDBACK_FRAMES: usize = 3;
-const CROSSFADE_FRAMES: u64 = 6;
 /// Requests/completions older than this that the newest feedback no longer
 /// affirms are pan/zoom leftovers: drop before I/O (pending) or before GPU
 /// upload (completed). 30 frames ~= 2 s idle / 1 s interactive; settled views
-/// re-affirm every frame so are never affected. Crossfade is 6 frames, well inside.
+/// re-affirm every frame so are never affected.
 const STALE_REQUEST_FRAMES: u64 = 30;
 
 #[derive(Debug)]
@@ -118,24 +117,6 @@ impl MappedEarthVt {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Crossfade {
-    pub parent: TileKey,
-    pub child: TileKey,
-    pub started_frame: u64,
-}
-
-impl Crossfade {
-    pub fn child_weight(self, frame: u64) -> f32 {
-        let elapsed = frame.saturating_sub(self.started_frame);
-        (elapsed as f32 / CROSSFADE_FRAMES as f32).clamp(0.0, 1.0)
-    }
-
-    pub fn is_complete(self, frame: u64) -> bool {
-        frame.saturating_sub(self.started_frame) >= CROSSFADE_FRAMES
-    }
-}
-
 /// What a container streams: the monthly day colour (one BC7 layer), or
 /// the static layers, whose jobs carry the night (BC4), cloud (BC4) and
 /// relief (BC5) tiles of one key concatenated, in atlas order.
@@ -161,8 +142,6 @@ pub struct VirtualTextureStreamer {
     in_flight: BTreeMap<TileKey, TileRequest>,
     layers: Vec<LayerDescriptor>,
     residency: ResidencyTracker,
-    crossfades: Vec<Crossfade>,
-    crossfade_pins: BTreeMap<TileKey, usize>,
     dispatched_frame: u64,
     latest_visible: BTreeSet<TileKey>,
     /// Tiles the worker could not read: reported once and never requested
@@ -214,8 +193,6 @@ impl VirtualTextureStreamer {
             in_flight: BTreeMap::new(),
             layers,
             residency: ResidencyTracker::new(gpu_budget_bytes),
-            crossfades: Vec::new(),
-            crossfade_pins: BTreeMap::new(),
             dispatched_frame: 0,
             latest_visible: BTreeSet::new(),
             failed: BTreeSet::new(),
@@ -386,69 +363,11 @@ impl VirtualTextureStreamer {
         }
     }
 
-    /// Applies fixed-budget LRU policy before a Vulkan upload. The caller must
-    /// evict returned atlas slots before calling `mark_uploaded`.
-    pub fn plan_upload(&self, job: &UploadJob, now: Instant) -> AdmissionPlan {
-        self.residency.plan_admission(job.payload.len() as u64, now)
-    }
-
-    pub fn mark_uploaded(
-        &mut self,
-        job: &UploadJob,
-        frame: u64,
-        now: Instant,
-    ) -> Result<(), StreamError> {
-        let parent = job
-            .parent
-            .filter(|parent| self.residency.is_resident(*parent));
-        if let Some(parent) = parent {
-            *self.crossfade_pins.entry(parent).or_default() += 1;
-            self.residency.set_pinned(parent, true);
-        }
-        if let Err(error) =
-            self.residency
-                .mark_resident(job.key, job.payload.len() as u64, now, false)
-        {
-            if let Some(parent) = parent {
-                self.release_crossfade_pin(parent);
-            }
-            return Err(StreamError::Worker(error.to_string()));
-        }
-        if let Some(parent) = parent {
-            self.crossfades.push(Crossfade {
-                parent,
-                child: job.key,
-                started_frame: frame,
-            });
-        }
-        Ok(())
-    }
-
-    pub fn crossfades(&mut self, frame: u64) -> impl Iterator<Item = Crossfade> + '_ {
-        let mut expired = Vec::new();
-        self.crossfades.retain(|fade| {
-            if fade.is_complete(frame) {
-                expired.push(fade.parent);
-                false
-            } else {
-                true
-            }
-        });
-        for parent in expired {
-            self.release_crossfade_pin(parent);
-        }
-        self.crossfades.iter().copied()
-    }
-
-    fn release_crossfade_pin(&mut self, parent: TileKey) {
-        match self.crossfade_pins.get_mut(&parent) {
-            Some(count) if *count > 1 => *count -= 1,
-            Some(_) => {
-                self.crossfade_pins.remove(&parent);
-                self.residency.set_pinned(parent, false);
-            }
-            None => {}
-        }
+    /// Records an uploaded tile as resident.
+    pub fn mark_uploaded(&mut self, job: &UploadJob, now: Instant) -> Result<(), StreamError> {
+        self.residency
+            .mark_resident(job.key, job.payload.len() as u64, now, false)
+            .map_err(|error| StreamError::Worker(error.to_string()))
     }
 }
 
@@ -696,18 +615,6 @@ mod tests {
     }
 
     #[test]
-    fn crossfade_is_bounded() {
-        let fade = Crossfade {
-            parent: TileKey::new(1, 2, 3, 4),
-            child: TileKey::new(1, 1, 6, 8),
-            started_frame: 10,
-        };
-        assert_eq!(fade.child_weight(10), 0.0);
-        assert_eq!(fade.child_weight(16), 1.0);
-        assert!(fade.is_complete(16));
-    }
-
-    #[test]
     fn spawn_validates_day_color_before_starting_worker() {
         let valid_path = temp_container(
             &synthetic_container(
@@ -869,39 +776,6 @@ mod tests {
             request_sender, completed, vec![valid_layer()], u64::MAX);
         worker_startup_error(completion_sender, StreamError::InvalidContainer("test"));
         assert!(matches!(streamer.poll_one(), Err(StreamError::Closed)));
-    }
-
-    #[test]
-    fn shared_parent_pin_releases_after_both_crossfades() {
-        let (mut streamer, _receiver) = VirtualTextureStreamer::new_for_test(1);
-        let now = Instant::now();
-        let parent = TileKey::new(1, 8, 0, 0);
-        streamer
-            .residency_mut()
-            .mark_resident(parent, 1, now, false)
-            .unwrap();
-        let layer = valid_layer();
-        let first = UploadJob {
-            key: TileKey::new(1, 7, 0, 0),
-            parent: Some(parent),
-            layer,
-            format: PixelFormat::Bc7,
-            content_hash: 1,
-            payload: vec![1],
-        };
-        let second = UploadJob {
-            key: TileKey::new(1, 7, 1, 0),
-            parent: Some(parent),
-            layer,
-            format: PixelFormat::Bc7,
-            content_hash: 2,
-            payload: vec![1],
-        };
-        streamer.mark_uploaded(&first, 10, now).unwrap();
-        streamer.mark_uploaded(&second, 10, now).unwrap();
-        assert!(streamer.residency().record(parent).unwrap().pinned);
-        assert_eq!(streamer.crossfades(16).count(), 0);
-        assert!(!streamer.residency().record(parent).unwrap().pinned);
     }
 
     #[test]
