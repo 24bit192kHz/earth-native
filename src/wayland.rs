@@ -64,6 +64,8 @@ mod layer_fade;
 mod travel;
 mod visibility;
 
+// The idle cadence's ceiling (IDLE_MIN_INTERVAL), as a rate: only the tests name it.
+#[cfg(test)]
 const IDLE_FRAME_RATE: u32 = 15;
 // Riding the ISS the ground moves continuously (~16-39 px/s on a 3440 px
 // monitor); 20 fps steps it by ~1-2 px, a third less GPU work than 30.
@@ -109,6 +111,12 @@ const MOTION_FRAME_RATES: [u32; 8] = [10, 12, 15, 20, 24, 30, 40, 60];
 
 fn frame_interval(frame_rate: u32) -> Duration {
     Duration::from_nanos(1_000_000_000 / u64::from(frame_rate))
+}
+
+/// The whole frames per second an interval amounts to (0 for none).
+fn frame_rate_of(interval: Duration) -> u32 {
+    let seconds = interval.as_secs_f64();
+    if seconds > 0.0 { (1.0 / seconds).round() as u32 } else { 0 }
 }
 
 /// The ladder rate that steps `rate_px_per_s` by at most MOTION_STEP_PX a
@@ -638,25 +646,14 @@ impl NativeApp {
         }
     }
 
+    /// What `status` reports as `fps`: the frame timer's own cadence.
     fn current_frame_rate(&self) -> u32 {
-        let mode = if self.renderer.all_outputs_suspended() {
+        if self.renderer.all_outputs_suspended() {
+            // The timer still ticks once a second to notice a wake-up; no
+            // frame is drawn.
             return 0;
-        } else if self.covered_idle().is_some() {
-            return 1;
-        } else if self.debug_mode {
-            return DEBUG_FRAME_RATE;
-        } else if self.is_interactive(Instant::now()) {
-            INTERACTIVE_FRAME_RATE
-        } else if self.riding_iss() {
-            ONBOARD_FRAME_RATE
-        } else if self.time.is_running() {
-            INTERACTIVE_FRAME_RATE
-        } else if self.time.is_live() && self.renderer.has_weather_animation() {
-            WEATHER_ANIMATION_FRAME_RATE
-        } else {
-            IDLE_FRAME_RATE
-        };
-        mode.max(self.motion_frame_rate())
+        }
+        frame_rate_of(self.next_frame_interval())
     }
 
     /// The cadence the picture's own motion asks for (0: the mode's rate
@@ -3005,6 +3002,15 @@ mod tests {
         assert!(near(lat, 5.0), "{lat}");
         let (lat, lon, _) = fly_step(0.0, 0.0, 0.0, 0.0, 1.0, 5.0_f32.to_radians());
         assert!(near(lat, 0.0) && near(lon, 5.0), "{lat} {lon}");
+    }
+
+    #[test]
+    fn the_reported_rate_is_the_timers_interval() {
+        for rate in [1, 8, 10, 15, 20, 24, 30, 40, 60] {
+            assert_eq!(frame_rate_of(frame_interval(rate)), rate);
+        }
+        assert_eq!(frame_rate_of(Duration::from_millis(100)), 10);
+        assert_eq!(frame_rate_of(Duration::ZERO), 0);
     }
 
     #[test]
