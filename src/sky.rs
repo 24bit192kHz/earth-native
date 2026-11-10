@@ -631,6 +631,28 @@ mod tests {
         assert!(shader.contains(&format!("GROUND_HAZE_ALBEDO = {GROUND_ALBEDO:?};")), "multiple-scattering ground albedo");
     }
 
+    /// The cloud pre-pass repeats the Earth shader's air (constants and
+    /// phase functions): the copies must stay equal.
+    #[test]
+    fn the_cloud_shader_carries_the_same_air() {
+        let earth = include_str!("../shaders/earth_textured.frag");
+        let cloud = include_str!("../shaders/cloud_layer.frag");
+        let vec3 = |v: [f64; 3]| format!("vec3({:.6e}, {:.6e}, {:.6e})", v[0], v[1], v[2]);
+        assert!(cloud.contains(&format!("RAYLEIGH_SCATTERING = {};", vec3(RAYLEIGH_SCATTERING))), "Rayleigh");
+        assert!(cloud.contains(&format!("AEROSOL_EXTINCTION = {};", vec3(aerosol_extinction()))), "aerosol");
+        assert!(cloud.contains(&format!("AEROSOL_ALBEDO = {AEROSOL_ALBEDO:?};")), "albedo");
+        assert!(cloud.contains(&format!("AEROSOL_SCALE = {AEROSOL_SCALE_KM:?};")), "scale");
+        assert!(cloud.contains(&format!("AEROSOL_G = {AEROSOL_G:?};")), "g");
+        let function = |source: &'static str, signature: &str| -> &'static str {
+            let start = source.find(signature).unwrap_or_else(|| panic!("{signature} is missing"));
+            let end = start + source[start..].find("\n}\n").expect("the function's end") + 3;
+            &source[start..end]
+        };
+        for signature in ["float rayleigh_phase(float c) {", "float aerosol_phase(float c) {"] {
+            assert_eq!(function(earth, signature), function(cloud, signature), "{signature} differs between the shaders");
+        }
+    }
+
     #[test]
     fn half_floats_round_trip() {
         for &v in &[0.0f32, 1.0, 0.5, 3.1e-5, 1.0e-7, 65000.0, 0.018_75, 0.333] {
