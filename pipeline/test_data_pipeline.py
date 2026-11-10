@@ -1293,5 +1293,37 @@ class SurfaceWindTests(unittest.TestCase):
             self.assertNotEqual(again["wind_texture"], result["wind_texture"])
             self.assertTrue(Path(again["wind_texture"]).is_file())
 
+    def test_the_cycle_already_shown_survives_a_dead_model_server(self):
+        # 2026-11-10: a connection reset on the index of the cycle the job
+        # already held made it publish the cycle six hours before it.
+        from datetime import datetime, timezone
+        now = datetime(2026, 10, 5, 12, 30, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as directory, patch.object(pipeline, "DATA", Path(directory)), \
+                patch.object(pipeline, "datetime") as clock, \
+                patch.object(pipeline, "decode_grib", return_value=np.full((720, 1440), 3.0)), \
+                patch.object(pipeline, "aurora_field", return_value=(np.zeros((720, 1440), np.uint8), 0)), \
+                patch.object(pipeline, "aerosol_field", side_effect=OSError("offline")), \
+                patch.object(pipeline, "sea_ice_field", side_effect=OSError("offline")), \
+                patch.object(pipeline, "live_clouds", side_effect=OSError("offline")):
+            clock.now.return_value = now
+            with patch.object(pipeline, "download", return_value=self.INDEX.encode()):
+                first = pipeline.weather()
+            clock.now.return_value = now.replace(minute=45)
+            with patch.object(pipeline, "download", side_effect=ConnectionResetError(104, "Connection reset by peer")) as server:
+                again = pipeline.weather()
+            self.assertEqual(again["valid_unix_utc"], first["valid_unix_utc"])
+            self.assertNotEqual(again["texture"], first["texture"])
+            self.assertTrue(Path(again["wind_texture"]).is_file())
+            # Nothing was asked of the model's server for the cycle in hand.
+            self.assertEqual([call for call in server.call_args_list if "noaa-gfs" in str(call)], [])
+            # Without its wind, the index is asked for; a dead server then
+            # costs only the wind.
+            (Path(directory) / "weather" / "gfs-wind.npy").unlink()
+            clock.now.return_value = now.replace(minute=50)
+            with patch.object(pipeline, "download", side_effect=ConnectionResetError(104, "Connection reset by peer")):
+                windless = pipeline.weather()
+            self.assertEqual(windless["valid_unix_utc"], first["valid_unix_utc"])
+            self.assertNotIn("wind_texture", windless)
+
     def test_generations_holding_wind_are_still_pruned(self):
         self.assertTrue({"wind.bgra", "wind.bgra.json"} <= pipeline.GENERATION_FILES)

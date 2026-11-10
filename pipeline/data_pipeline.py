@@ -1625,10 +1625,20 @@ def weather():
         candidate = cycle - timedelta(hours=6 * offset)
         base = f"https://noaa-gfs-bdp-pds.s3.amazonaws.com/gfs.{candidate:%Y%m%d}/{candidate:%H}/atmos/gfs.t{candidate:%H}z.pgrb2.0p25.f000"
         try:
-            index = download(base + ".idx", limit=200_000).decode()
-            ranges = select_ranges(index)
             raw_fields = DATA / "weather" / "gfs-fields.npy"
-            if existing.get("valid_unix_utc") == int(candidate.timestamp()) and existing.get("packing_version") == 4 and (DATA / "weather" / "gfs-low-cloud.npy").exists() and (DATA / "weather" / "gfs-skin.npy").exists():
+            cached = existing.get("valid_unix_utc") == int(candidate.timestamp()) and existing.get("packing_version") == 4 and (DATA / "weather" / "gfs-low-cloud.npy").exists() and (DATA / "weather" / "gfs-skin.npy").exists()
+            # The cycle already shown needs nothing from the model's server
+            # (but its wind, if that was never fetched): a connection reset
+            # on its index sent the job back to the cycle before it
+            # (2026-11-10: the 00Z fields were replaced by the 18Z ones).
+            ranges = None
+            if not cached or not (DATA / "weather" / "gfs-wind.npy").exists():
+                try:
+                    ranges = select_ranges(download(base + ".idx", limit=200_000).decode())
+                except Exception:
+                    if not cached:
+                        raise
+            if cached:
                 if raw_fields.exists():
                     # The model fields as decoded: the texture holds storms
                     # steered onto the last observation, which must not compound.
@@ -1642,7 +1652,7 @@ def weather():
                         raise ValueError("cached weather checksum mismatch")
                     packed = np.frombuffer(old, np.uint8).reshape(720, 1440, 4)[:, :, 2::-1].copy()
                     atomic_bytes(raw_fields, _npy(packed))
-                if not (DATA / "weather" / "gfs-wind.npy").exists() and "u10" in ranges and "v10" in ranges:
+                if ranges and "u10" in ranges and "v10" in ranges:
                     # A cycle cached before the wind was fetched: fetch it now.
                     try:
                         u10, v10 = (decode_grib(download(base, limit=10_000_000, byte_range=ranges[name]), candidate) for name in ("u10", "v10"))
