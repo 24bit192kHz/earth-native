@@ -243,6 +243,89 @@ pub fn ray_transmittance(origin: [f64; 3], dir: [f64; 3]) -> [f64; 3] {
     exp3(depth)
 }
 
+/// Refraction of the sky seen across the limb from above the air
+/// (shaders/refraction.glsl carries the same numbers and functions).
+/// n - 1 of sea-level air in visible light.
+pub const REFRACTIVITY: f64 = 2.775e-4;
+/// (n - 1) R at sea level, km: by Bouguer's invariant the straight line a
+/// camera looks along runs this much, times the density, above the light's
+/// real closest approach.
+pub const REFRACTIVITY_KM: f64 = 1.77;
+/// No bending is modelled above this height (it is 1e-7 radians there).
+pub const REFRACTION_TOP_KM: f64 = 90.0;
+/// The tropopause, across which the density's scale height is eased.
+pub const REFRACTION_EASE_KM: [f64; 2] = [7.0, 12.5];
+
+fn refraction_scale_km(h: f64) -> f64 {
+    let [lo, hi] = REFRACTION_EASE_KM;
+    let t = ((h - lo) / (hi - lo)).clamp(0.0, 1.0);
+    AIR_SCALE_KM[0] + (AIR_SCALE_KM[1] - AIR_SCALE_KM[0]) * t * t * (3.0 - 2.0 * t)
+}
+
+/// Whole bend (radians) of light that passes the Earth `h` km up, in and
+/// out of the air: an exponential layer of scale height H bends a grazing
+/// ray by (n - 1) sqrt(2 pi r / H), and the ray's own curve keeps it in the
+/// dense air as if the Earth were 1 / (1 - k) larger (k: the ray's
+/// curvature over the Earth's, 0.19 at sea level). 69 arcminutes at sea
+/// level: twice the 34.5 a ground observer sees at the horizon.
+pub fn refraction_bend(h: f64) -> f64 {
+    let density = air_density(h);
+    let scale = refraction_scale_km(h);
+    REFRACTIVITY * density * (std::f64::consts::TAU * (GROUND_KM + h) / (scale - REFRACTIVITY_KM * density)).sqrt()
+}
+
+/// The angle from the nadir at which a far source truly lies when its light,
+/// closest to the Earth at height `h`, reaches a camera `distance` km from
+/// the Earth's centre, and the angle the camera sees it at.
+fn refraction_true_and_seen_angle(h: f64, distance: f64) -> (f64, f64) {
+    let seen = ((GROUND_KM + h + REFRACTIVITY_KM * air_density(h)) / distance).min(1.0).asin();
+    (seen - refraction_bend(h), seen)
+}
+
+/// Where a camera above the air sees a far source that truly lies along the
+/// unit vector `direction`: lifted off the limb by the bend of the light
+/// that reaches it. Also the share of a point source's light that still
+/// arrives (its image is squeezed toward the limb). `None` when the ground
+/// hides the source. Unchanged from inside the air (not modelled).
+pub fn apparent_direction(camera_km: [f64; 3], direction: [f64; 3]) -> Option<([f64; 3], f64)> {
+    let distance = camera_km.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let top = GROUND_KM + REFRACTION_TOP_KM;
+    if distance <= top {
+        return Some((direction, 1.0));
+    }
+    let centre = camera_km.map(|v| -v / distance);
+    let cosine: f64 = (0..3).map(|i| direction[i] * centre[i]).sum();
+    if cosine <= 0.0 {
+        return Some((direction, 1.0));
+    }
+    let sine = (1.0 - cosine * cosine).max(0.0).sqrt();
+    if sine * distance >= top {
+        return Some((direction, 1.0));
+    }
+    let angle = cosine.min(1.0).acos();
+    if refraction_true_and_seen_angle(0.0, distance).0 > angle {
+        return None;
+    }
+    // The true angle rises with the height of the closest approach: halve
+    // the air's depth to the one that gives this source's.
+    let (mut low, mut high) = (0.0, REFRACTION_TOP_KM);
+    for _ in 0..48 {
+        let middle = 0.5 * (low + high);
+        if refraction_true_and_seen_angle(middle, distance).0 > angle {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    let h = 0.5 * (low + high);
+    let (truth, seen) = refraction_true_and_seen_angle(h, distance);
+    let (truth_above, seen_above) = refraction_true_and_seen_angle(h + 0.05, distance);
+    let dilution = ((seen_above - seen) / (truth_above - truth).max(1.0e-15)).clamp(0.0, 1.0);
+    let bend = seen - truth;
+    let tangent: [f64; 3] = std::array::from_fn(|i| (direction[i] * cosine - centre[i]) / sine.max(1.0e-9));
+    Some((std::array::from_fn(|i| direction[i] * bend.cos() + tangent[i] * bend.sin()), dilution))
+}
+
 pub struct Tables {
     pub transmittance: Vec<[f32; 3]>,
     pub multiscatter: Vec<[f32; 3]>,
@@ -651,6 +734,121 @@ mod tests {
         for signature in ["float rayleigh_phase(float c) {", "float aerosol_phase(float c) {"] {
             assert_eq!(function(earth, signature), function(cloud, signature), "{signature} differs between the shaders");
         }
+    }
+
+    /// The closed form against the exact bend of a ray through this air:
+    /// 2 x the integral of -dln n/dr * tan z from the closest approach up,
+    /// with n r sin z constant along the ray (Bouguer).
+    #[test]
+    fn the_bend_matches_the_ray_integral() {
+        let index = |r: f64| 1.0 + REFRACTIVITY * air_density(r - GROUND_KM);
+        let exact = |h0: f64| {
+            let r0 = GROUND_KM + h0;
+            let invariant = index(r0) * r0;
+            const STEPS: usize = 40_000;
+            let du = 140.0f64.sqrt() / STEPS as f64;
+            // r = r0 + u^2 removes the square-root singularity at r0.
+            2.0 * (0..STEPS).map(|i| {
+                let u = (i as f64 + 0.5) * du;
+                let r = r0 + u * u;
+                let slope = (index(r + 1.0e-4).ln() - index(r - 1.0e-4).ln()) / 2.0e-4;
+                -slope * invariant / ((index(r) * r).powi(2) - invariant * invariant).max(1.0e-30).sqrt() * 2.0 * u * du
+            }).sum::<f64>()
+        };
+        // Sea level: twice the standard horizontal refraction of 34.5'.
+        let sea = exact(0.0).to_degrees() * 60.0;
+        assert!((sea - 69.0).abs() < 1.5, "{sea} arcminutes");
+        for step in 0..=90 {
+            let h = step as f64 * 0.5;
+            let ratio = refraction_bend(h) / exact(h);
+            assert!((ratio - 1.0).abs() < 0.04, "{h} km: closed form / exact = {ratio}");
+        }
+        assert!(refraction_bend(REFRACTION_TOP_KM) < 2.0e-7);
+    }
+
+    /// The sky shader maps what the camera sees to where it is
+    /// (`refract_to_sky`), the star shader and the glare the other way
+    /// (`refract_from_sky`, `apparent_direction`): one undoes the other.
+    #[test]
+    fn apparent_and_true_directions_round_trip() {
+        // refract_to_sky of shaders/refraction.glsl, for a direction.
+        let to_sky = |camera: [f64; 3], ray: [f64; 3]| -> [f64; 3] {
+            let along = -(0..3).map(|i| camera[i] * ray[i]).sum::<f64>();
+            let closest: [f64; 3] = std::array::from_fn(|i| camera[i] + ray[i] * along);
+            let miss = closest.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let h = miss - GROUND_KM;
+            if along <= 0.0 || h >= REFRACTION_TOP_KM {
+                return ray;
+            }
+            let mut perigee = h.max(0.0);
+            for _ in 0..2 {
+                let density = air_density(perigee);
+                let curve = REFRACTIVITY_KM * density / refraction_scale_km(perigee);
+                perigee = (perigee - (perigee + REFRACTIVITY_KM * density - h) / (1.0 - curve)).max(0.0);
+            }
+            let bend = refraction_bend(perigee);
+            std::array::from_fn(|i| ray[i] * bend.cos() - closest[i] / miss * bend.sin())
+        };
+        let angle_between = |a: [f64; 3], b: [f64; 3]| (0..3).map(|i| a[i] * b[i]).sum::<f64>().clamp(-1.0, 1.0).acos();
+        // The ISS, a geostationary camera and the Moon's distance.
+        for distance in [GROUND_KM + 420.0, 42_164.0, 384_400.0] {
+            let camera = [0.0, 0.0, distance];
+            let limb = (GROUND_KM / distance).asin();
+            let mut lifted = 0.0f64;
+            let mut hidden = 0;
+            let mut previous = None;
+            // True directions from 1.3 degrees under the geometric limb to
+            // above the air, in the x-z plane (angle from the nadir).
+            for step in 0..=400 {
+                let angle = limb - 1.3f64.to_radians() + step as f64 * 1.0e-4;
+                if angle <= 0.0 {
+                    continue;
+                }
+                let truth = [angle.sin(), 0.0, -angle.cos()];
+                let Some((seen, dilution)) = apparent_direction(camera, truth) else {
+                    hidden += 1;
+                    continue;
+                };
+                let back = to_sky(camera, seen);
+                assert!(angle_between(back, truth) < 3.0e-5, "{distance} km, {angle}: {} rad apart", angle_between(back, truth));
+                // Lifted away from the Earth, never by more than the
+                // sea-level bend, and in order: the image does not fold.
+                let seen_angle = seen[0].atan2(-seen[2]);
+                assert!(seen_angle >= angle - 1.0e-12 && seen_angle - angle <= refraction_bend(0.0) + 1.0e-9);
+                assert!((0.0..=1.0 + 1.0e-9).contains(&dilution));
+                if let Some(previous) = previous {
+                    assert!(seen_angle > previous, "{distance} km: the image folds at {angle}");
+                }
+                previous = Some(seen_angle);
+                lifted = lifted.max(seen_angle - angle);
+            }
+            // From the ISS the Sun still shows when it is a degree under
+            // the geometric limb; further under, the ground hides it.
+            if distance < 7000.0 {
+                assert!(hidden > 0, "nothing is hidden 1.3 degrees under the limb");
+                assert!(lifted.to_degrees() > 0.9, "lifted at most {} degrees", lifted.to_degrees());
+            }
+        }
+        // Above the air and looking away from the Earth nothing moves.
+        let camera = [0.0, 0.0, GROUND_KM + 420.0];
+        assert_eq!(apparent_direction(camera, [0.0, 0.0, 1.0]), Some(([0.0, 0.0, 1.0], 1.0)));
+        assert_eq!(apparent_direction(camera, [1.0, 0.0, 0.0]), Some(([1.0, 0.0, 0.0], 1.0)));
+    }
+
+    #[test]
+    fn the_refraction_shader_uses_these_constants() {
+        let shader = include_str!("../shaders/refraction.glsl");
+        assert!(shader.contains(&format!("REFRACTIVITY = {REFRACTIVITY:e};")), "refractivity");
+        assert!(shader.contains(&format!("REFRACTIVITY_KM = {REFRACTIVITY_KM:?};")), "refractivity km");
+        assert!((REFRACTIVITY * GROUND_KM - REFRACTIVITY_KM).abs() < 0.001);
+        assert!(shader.contains(&format!("REFRACTION_TOP_KM = {REFRACTION_TOP_KM:?};")), "top");
+        assert!(shader.contains(&format!("REFRACTION_GROUND_KM = {GROUND_KM:?};")), "ground");
+        let [lo, hi] = REFRACTION_EASE_KM;
+        let [h0, h1, h2] = AIR_SCALE_KM;
+        let [b0, b1] = AIR_BREAK_KM;
+        assert!(shader.contains(&format!("mix({h0:?}, {h1:?}, smoothstep({lo:?}, {hi:?}, h))")), "scale height");
+        assert!(shader.contains(&format!("exp(-(h * (1.0 / {h0:?}) + max(h - {b0:?}, 0.0) * (1.0 / {h1:?} - 1.0 / {h0:?}) + max(h - {b1:?}, 0.0) * (1.0 / {h2:?} - 1.0 / {h1:?})))")), "air density");
+        assert!(shader.contains("sqrt(6.2831853 * (REFRACTION_GROUND_KM + h) / (scale - REFRACTIVITY_KM * density))"), "bend");
     }
 
     #[test]

@@ -452,7 +452,8 @@ impl StarFrame {
             viewport_rect: [viewport.x, viewport.y, viewport.width, viewport.height],
             params: [years as f32, physical_width as f32 / viewport.width.max(1.0), gate,
                 physical_width as f32 / scene_width.max(1) as f32],
-            observer: [observer[0], observer[1], observer[2], 0.0],
+            // w: the Earth's air bends the starlight (refraction.glsl).
+            observer: [observer[0], observer[1], observer[2], if body_selector == 0.0 { 1.0 } else { 0.0 }],
             moon,
         }
     }
@@ -1098,10 +1099,13 @@ fn sunrise_in_view_within(uniforms: &FrameUniforms, extra_reach: f64, extra_limb
     (-1.0 - extra_limb..10.0 + extra_limb).contains(&over_limb) && off_axis < reach
 }
 
-/// Fraction of a luminous disc's light reaching the camera per channel:
-/// nine rays across the disc, each blocked by the ground or dimmed and
-/// reddened by the air (the Sun rising through the limb).
-fn disc_visibility(camera_km: [f64; 3], direction: [f64; 3], angular_radius: f64, air: bool) -> [f64; 3] {
+/// Fraction of a luminous disc's light reaching the camera per channel, and
+/// the direction its light comes from: nine rays across the disc, each
+/// blocked by the ground or dimmed and reddened by the air (the Sun rising
+/// through the limb). The air also bends them (sky.rs `apparent_direction`):
+/// the disc is seen lifted off the limb and squeezed, a degree before it
+/// rises geometrically.
+fn disc_visibility(camera_km: [f64; 3], direction: [f64; 3], angular_radius: f64, air: bool) -> ([f64; 3], [f64; 3]) {
     let d = {
         let length = direction.iter().map(|v| v * v).sum::<f64>().sqrt().max(1.0e-9);
         direction.map(|v| v / length)
@@ -1116,10 +1120,21 @@ fn disc_visibility(camera_km: [f64; 3], direction: [f64; 3], angular_radius: f64
     let v = cross(d, u);
     let mut sum = [0.0; 3];
     let mut count = 0.0;
+    let mut seen_sum = [0.0; 3];
     let mut add = |offset_u: f64, offset_v: f64| {
         let ray = normalize([0, 1, 2].map(|c| d[c] + u[c] * offset_u + v[c] * offset_v));
         let t = if air {
-            crate::sky::ray_transmittance(camera_km, ray)
+            match crate::sky::apparent_direction(camera_km, ray) {
+                Some((seen, squeeze)) => {
+                    let t = crate::sky::ray_transmittance(camera_km, seen).map(|t| t * squeeze);
+                    let weight = t[0] + t[1] + t[2];
+                    for c in 0..3 {
+                        seen_sum[c] += seen[c] * weight;
+                    }
+                    t
+                }
+                None => [0.0; 3],
+            }
         } else {
             // Another body: only its globe hides the Sun.
             let b = (0..3).map(|c| camera_km[c] * ray[c]).sum::<f64>();
@@ -1137,7 +1152,8 @@ fn disc_visibility(camera_km: [f64; 3], direction: [f64; 3], angular_radius: f64
         let a = k as f64 * std::f64::consts::FRAC_PI_4;
         add(0.72 * angular_radius * a.cos(), 0.72 * angular_radius * a.sin());
     }
-    sum.map(|value| value / count)
+    let seen_length = seen_sum.iter().map(|v| v * v).sum::<f64>().sqrt();
+    (sum.map(|value| value / count), if seen_length > 1.0e-9 { seen_sum.map(|v| v / seen_length) } else { d })
 }
 
 impl Renderer {
@@ -3992,9 +4008,15 @@ fn camera_settings(uniforms: FrameUniforms, body_selector: f32, exposure: &Expos
     };
     let km_per_unit = crate::sky::GROUND_KM / f64::from(SCENE_EARTH_RADIUS);
     let camera_km = uniforms.camera_position.map(|v| f64::from(v) * km_per_unit);
+    // Where each disc's light comes from: off its true place at the limb.
+    let seen = |view: [f32; 4]| {
+        let direction = [0, 1, 2].map(|c| f64::from(view[c]));
+        let (_, seen) = disc_visibility(camera_km, direction, f64::from(view[3]), earth);
+        [seen[0] as f32, seen[1] as f32, seen[2] as f32, view[3]]
+    };
     let source = |view: [f32; 4], irradiance: f64, glow_through_air: bool| {
         let direction = [0, 1, 2].map(|c| f64::from(view[c]));
-        let visible = disc_visibility(camera_km, direction, f64::from(view[3]), earth);
+        let (visible, _) = disc_visibility(camera_km, direction, f64::from(view[3]), earth);
         // Behind the limb the Sun's glare keeps its reddened hue but most of
         // its strength: dimmed with the disc (to 2-30 %), the rising and
         // setting Sun lost its glow, where ISS footage shows it as the
@@ -4039,7 +4061,7 @@ fn camera_settings(uniforms: FrameUniforms, body_selector: f32, exposure: &Expos
                 (1.0 + exposure.night_weight()) * (1.0 - smoothstep(20.0, 40.0, distance))
                     + if sen_look() && distance < 30.0 { 4.0 } else { 0.0 }
             } else { 0.0 }, (exposure.frame % 4096) as f32, noise],
-            sun: to_camera(frame.celestial_sun_view),
+            sun: to_camera(seen(frame.celestial_sun_view)),
             // Like the Moon, the Sun is shown as the adapted eye sees it:
             // the disc saturates (stars_textured.frag) and its glare carries
             // a fixed display-relative energy, a soft glow at any exposure.
@@ -4049,7 +4071,7 @@ fn camera_settings(uniforms: FrameUniforms, body_selector: f32, exposure: &Expos
             sun_light: source(frame.celestial_sun_view,
                 sun_irradiance * (SUN_GLARE / (f64::from(preexposure) * sun_irradiance)).min(1.0)
                     * if earth { disc_uncovered(frame.celestial_sun_view, frame.celestial_moon_view) } else { 1.0 }, true),
-            moon: to_camera(frame.celestial_moon_view),
+            moon: to_camera(seen(frame.celestial_moon_view)),
             // The Moon disc is compressed toward display white like the
             // eye's local adaptation (stars_textured.frag); so is its glare.
             // A Moon that fills the view (from Orion) is an extended,
@@ -9201,7 +9223,7 @@ mod tests {
         assert!(shader.contains("frame.celestial_distances.x"));
         assert!(shader.contains("frame.celestial_distances.y"));
         assert!(shader.contains("frame.celestial_distances.w"));
-        assert!(shader.contains("MoonHit moon = moon_hit(moon_centre - camera, moon_radius, ray, pixel_angle);"));
+        assert!(shader.contains("MoonHit moon = moon_hit(moon_centre - (moon_beyond_air ? sky_camera : camera), moon_radius, moon_ray,"));
         assert!(shader.contains("sun_position"));
         assert!(shader.contains("moon_centre"));
         assert!(shader.contains("sun_from_moon"));
@@ -9622,7 +9644,8 @@ mod sky_frame {
             let error = (looked_up - true_ra + 540.0).rem_euclid(360.0) - 180.0;
             assert!(error.abs() < 0.6, "{hours} h: panorama RA {looked_up:.2} vs {true_ra:.2}");
             let shader = include_str!("../shaders/stars_textured.frag");
-            assert!(shader.contains("asset_to_equator_of_date(vec3(ray.x, -ray.y, ray.z))"));
+            // (`sky_ray`: the ray, bent at the Earth's limb by refraction.)
+            assert!(shader.contains("asset_to_equator_of_date(vec3(sky_ray.x, -sky_ray.y, sky_ray.z))"));
         }
     }
 }

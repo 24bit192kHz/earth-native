@@ -21,7 +21,8 @@ layout(push_constant) uniform StarFrame {
     // w: output pixels per scene pixel (1 at native internal resolution).
     vec4 params;
     // Camera position in J2000 (scene units, Earth radius 0.78) for the limb
-    // extinction of each star's line of sight.
+    // extinction of each star's line of sight; w = 1 over the Earth, whose
+    // air also bends it (refraction.glsl).
     vec4 observer;
     // The Moon from the camera in J2000 (direction, cosine of its apparent
     // radius): the stars behind its disc are hidden (w > 1: no Moon).
@@ -35,6 +36,8 @@ layout(location = 3) flat out float out_footprint_px;
 
 const int stars_per_row = 256;
 const float mas_to_radians = 4.84813681e-9;
+
+#include "refraction.glsl"
 
 const vec2 CORNERS[6] = vec2[](
     vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(1.0, 1.0),
@@ -87,6 +90,13 @@ void main() {
     // Annual aberration (first order, <= 20.5 arcsec).
     direction = normalize(direction + vec3(frame.view_right.w, frame.view_up.w, frame.view_forward.w));
     if (dot(direction, frame.moon.xyz) > frame.moon.w) { cull(); return; }
+    // Across the Earth's limb the star is seen lifted, and fainter: its
+    // image is squeezed toward the limb as the Sun's disc is.
+    float dilution = 1.0;
+    if (frame.observer.w > 0.5) {
+        direction = refract_from_sky(frame.observer.xyz, direction, dilution);
+        if (dilution <= 0.0) { cull(); return; }
+    }
 
     vec3 view = vec3(dot(direction, frame.view_right.xyz),
         dot(direction, frame.view_up.xyz),
@@ -97,7 +107,7 @@ void main() {
 
     // Brightness steps 1.8x per magnitude on a fixed sky scale; the camera
     // exposure does not enter it, the daylight gate does (see params.z).
-    float energy = frame.params.z * 0.35 * exp(0.587787 * (6.5 - vmag));
+    float energy = frame.params.z * 0.35 * exp(0.587787 * (6.5 - vmag)) * dilution;
     vec3 transmission = limb_transmission(frame.observer.xyz, direction);
     float sigma = 0.70 * pow(max(energy, 1.0), 0.2);
     // A scene pixel at a reduced internal resolution spans `footprint`

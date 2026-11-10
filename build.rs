@@ -38,7 +38,7 @@ fn main() {
     // Headers the shaders #include (glslc resolves them beside the source).
     // Their bytes are part of every shader's cache key: a header edit must
     // rebuild what includes it, and the key cannot tell which shader does.
-    let headers = ["cloud_model.glsl", "cloud_volume.glsl", "moon_body.glsl", "bodies.glsl"];
+    let headers = ["cloud_model.glsl", "cloud_volume.glsl", "moon_body.glsl", "bodies.glsl", "refraction.glsl"];
     let mut header_bytes = Vec::new();
     for header in headers {
         let path = shader_dir.join(header);

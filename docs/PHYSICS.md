@@ -547,6 +547,29 @@ A camera records it in colour; the map's H-alpha red is a photographic
 stretch, so a third of the map's colour is kept. It is rotated by sidereal time plus precession
 in right ascension, within ~0.1° of the catalogue stars.
 
+### Refraction at the limb
+
+Light that grazes the Earth is bent toward it on its way in and out of the
+air, so from orbit the Sun, the Moon and the stars are seen lifted off the
+limb and squeezed flat against it, and set later than geometry says
+(`shaders/refraction.glsl`, `src/sky.rs`). A ray whose closest approach is
+h km up bends by (n − 1)·ρ(h)·√(2π(R + h) / (H − (n − 1)Rρ)): the bend of an
+exponential layer of scale height H, lengthened by the ray's own curve.
+n − 1 = 2.775·10⁻⁴ at sea level; ρ and H are the USSA76 air above. That is
+69′ at sea level (twice the 34.5′ a ground observer sees at the horizon),
+25′ at 10 km, 1′ at 30 km, and within 4 % of the exact ray integral through
+the same air from 0 to 45 km (a test). The sky pass turns each pixel's ray
+by the bend before it looks up the Sun, the Moon, the planets and the Milky
+Way; the star quads and the lens glare use the inverse (the height whose
+bend puts the source there, by bisection). A point star also dims by the
+squeeze, as its image is compressed like the discs. From the ISS the Sun's
+disc is half as tall when its lower edge is 10 km over the horizon, a red
+sliver when it is geometrically 0.75° under the limb, and gone 1.4° under
+(for the ISS about 18 s later than without air). The extinction is still taken along the
+straight line the camera looks along (its real closest approach is up to
+1.8 km lower), and the ground and the air's own glow are not bent: the
+horizon would rise by 2 px at most.
+
 ## Camera
 
 The scene renders to an HDR (RGBA16F) target, then passes through a model of
@@ -709,5 +732,6 @@ climatology), aerosol sampled once per ray
 runs; vegetation keeps the map's season), clouds as one 5.5 km shell
 (a ray-marched volume only where a pixel is finer than 130 m), cloud relief
 from derivatives with one self-shadow step toward the Sun (no shadows cast
-from cloud to cloud or by terrain), no atmospheric refraction, empirical
+from cloud to cloud or by terrain), refraction of the sky only (the ground
+and the air's glow are drawn along straight lines), empirical
 aurora structure, and a two-parameter camera colour rendering.

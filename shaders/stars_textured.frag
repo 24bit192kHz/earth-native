@@ -45,6 +45,7 @@ const float scene_earth_radius = 0.78;
 
 #include "moon_body.glsl"
 #include "bodies.glsl"
+#include "refraction.glsl"
 
 vec2 spherical_uv(vec3 direction) {
     return vec2(
@@ -144,7 +145,9 @@ float celestial_disc(float cosine_angle, float angular_radius, float edge) {
 // One body of the sky list: a point of light spread over the lens's blur
 // (a Gaussian holding its whole flux), or once it spans a pixel a disc lit
 // by the Sun, in the renderer's radiance units like the drawn body.
-vec3 draw_point(vec3 colour, uint i, vec3 ray, vec3 camera, float pixel_angle, float exposure, int body) {
+// `ray` is where the sky behind the pixel is (refracted at the Earth's
+// limb), `through` the line the camera looks along, which crosses the air.
+vec3 draw_point(vec3 colour, uint i, vec3 ray, vec3 through, vec3 camera, float pixel_angle, float exposure, int body) {
     vec3 direction = bodies.points[i].direction_radius.xyz;
     float radius = bodies.points[i].direction_radius.w;
     float along = dot(ray, direction);
@@ -153,7 +156,7 @@ vec3 draw_point(vec3 colour, uint i, vec3 ray, vec3 camera, float pixel_angle, f
     float sigma = 0.7 * pixel_angle;
     if (angle > radius + 6.0 * pixel_angle) return colour;
     vec3 radiance = bodies.points[i].radiance_flux.rgb;
-    vec3 through_air = body == 0 ? limb_transmission(camera, direction) : vec3(1.0);
+    vec3 through_air = body == 0 ? limb_transmission(camera, through) : vec3(1.0);
     if (radius > 0.75 * pixel_angle) {
         float coverage = clamp(0.5 - (angle - radius) / pixel_angle, 0.0, 1.0);
         float rho = clamp(angle / radius, 0.0, 1.0);
@@ -185,6 +188,16 @@ void main() {
     // overwrite this interior; the small inset preserves every silhouette pixel.
     vec3 camera = frame.camera_position_distance.xyz;
     float closest = dot(camera, ray);
+    // `sun_direction.w` carries the body id: 0 = Earth.
+    int body = int(frame.sun_direction.w + 0.5);
+    // Where the sky behind this pixel really is: across the Earth's limb the
+    // air bends the light toward the ground (refraction.glsl), so the Sun,
+    // the Moon and the stars are seen lifted and squeezed flat. The Earth's
+    // silhouette and the air's extinction stay on the line the camera looks
+    // along.
+    vec3 sky_camera = camera;
+    vec3 sky_ray = ray;
+    if (body == 0) refract_to_sky(sky_camera, sky_ray);
     // An inscribed sphere is conservative for the oblate gas giants.
     float opaque_radius = frame.sun_direction.w == 1.0 ? 0.78 * (66854.0 / 71492.0)
         : frame.sun_direction.w == 3.0 ? 0.78 * (3376.2 / 3396.19)
@@ -204,7 +217,7 @@ void main() {
     // The scene is longitude-mirrored (Y negated): unmirror the ray before
     // turning it to the sky's frame (until 2026-11-08 the mirrored ray made
     // the Milky Way the mirror image of the sky about the Greenwich plane).
-    vec3 inertial_ray = asset_to_equator_of_date(vec3(ray.x, -ray.y, ray.z));
+    vec3 inertial_ray = asset_to_equator_of_date(vec3(sky_ray.x, -sky_ray.y, sky_ray.z));
     float longitude = atan(inertial_ray.y, inertial_ray.x);
     float latitude = asin(clamp(inertial_ray.z, -1.0, 1.0));
     vec2 panorama_uv = vec2(
@@ -221,9 +234,7 @@ void main() {
     // the camera: a 0.5 degree disc from the ISS, a globe from Orion. Its
     // geometry and wrap-folded map gradients sit in uniform control flow,
     // above the occlusion early-out and the shading branch, which both
-    // diverge. The Moon only belongs to Earth; every other body hides it
-    // (`sun_direction.w` carries the body id: 0 = Earth).
-    int body = int(frame.sun_direction.w + 0.5);
+    // diverge. The Moon only belongs to Earth; every other body hides it.
     vec3 moon_from_earth = normalize(vec3(
         frame.camera_forward.w,
         frame.camera_right.w,
@@ -231,7 +242,15 @@ void main() {
     vec3 moon_centre = moon_from_earth * (max(frame.celestial_distances.y, 1.0) * scene_earth_radius);
     float moon_radius = max(frame.celestial_distances.w, 1.0e-4) * scene_earth_radius;
     float pixel_angle = max(length(dFdx(ray)), length(dFdy(ray)));
-    MoonHit moon = moon_hit(moon_centre - camera, moon_radius, ray, pixel_angle);
+    // A pixel's reach in the sky: more than its own where the limb's air
+    // squeezes the image.
+    float sky_pixel_angle = max(length(dFdx(sky_ray)), length(dFdy(sky_ray)));
+    // The Moon is seen through the limb's air unless the camera is beyond it
+    // (then it is in front of the air, and drawn where it is).
+    bool moon_beyond_air = dot(moon_centre - camera, ray) > -closest;
+    vec3 moon_ray = moon_beyond_air ? sky_ray : ray;
+    MoonHit moon = moon_hit(moon_centre - (moon_beyond_air ? sky_camera : camera), moon_radius, moon_ray,
+        moon_beyond_air ? max(pixel_angle, sky_pixel_angle) : pixel_angle);
     vec3 moon_body_normal = normalize(vec3(
         dot(frame.moon_body_x.xyz, moon.normal),
         dot(frame.moon_body_y.xyz, moon.normal),
@@ -292,7 +311,7 @@ void main() {
     // once per frame (the old per-fragment normalize/length/asin chain).
     vec3 sun = frame.celestial_sun_view.xyz;
     float sun_angular_radius = frame.celestial_sun_view.w;
-    float sun_cosine = dot(ray, sun);
+    float sun_cosine = dot(sky_ray, sun);
     float sun_angle = acos(clamp(sun_cosine, -1.0, 1.0));
     {
         // Photosphere: mean radiance = irradiance / disc solid angle, the
@@ -304,7 +323,11 @@ void main() {
         float radial_sun = clamp(sin(sun_angle) / sin(max(sun_angular_radius, 1.0e-6)), 0.0, 1.0);
         float mu_disc = sqrt(max(1.0 - radial_sun * radial_sun, 0.0));
         float limb = (1.0 - 0.6 * (1.0 - mu_disc)) / 0.8;
-        float disc = celestial_disc(sun_cosine, sun_angular_radius, sun_angular_radius * 0.04);
+        // Where refraction squeezes the disc thinner than a pixel, the
+        // pixel takes the share of it that its reach in the sky covers.
+        float sun_edge = max(sun_angular_radius * 0.04, 0.5 * (sky_pixel_angle - pixel_angle));
+        float disc = celestial_disc(sun_cosine, sun_angular_radius, sun_edge)
+            * min(1.0, 2.0 * sun_angular_radius / (sun_angular_radius + sun_edge));
         // Stored at most 40x white: the lens model (post.frag) carries the
         // rest of the Sun's energy analytically; this keeps the disc
         // saturated without the box pyramid spreading 46000x radiance into a
@@ -422,14 +445,14 @@ void main() {
     uint listed = min(bodies.count.x, 64u);
     for (uint i = 0u; i < listed; ++i) {
         if (bodies.points[i].sun_direction.w >= companion_t || companion_coverage <= 0.0) {
-            colour = draw_point(colour, i, ray, camera, pixel_angle, exposure, body);
+            colour = draw_point(colour, i, sky_ray, ray, camera, pixel_angle, exposure, body);
         }
     }
     if (companion_coverage > 0.0) {
         colour = mix(colour, companion_light * exposure, companion_coverage);
         for (uint i = 0u; i < listed; ++i) {
             if (bodies.points[i].sun_direction.w < companion_t) {
-                colour = draw_point(colour, i, ray, camera, pixel_angle, exposure, body);
+                colour = draw_point(colour, i, sky_ray, ray, camera, pixel_angle, exposure, body);
             }
         }
     }
@@ -457,11 +480,11 @@ void main() {
         vec3 surface_normal = normalize(frame.moon_body_x.xyz * relief_body.x
             + frame.moon_body_y.xyz * relief_body.y + frame.moon_body_z.xyz * relief_body.z);
         float incidence = max(dot(surface_normal, sun_from_moon), 0.0);
-        float emission = max(dot(surface_normal, -ray), 0.02);
+        float emission = max(dot(surface_normal, -moon_ray), 0.02);
         // Lunar-Lambert photometry (McEwen): near full Moon the regolith
         // scatters by the Lommel-Seeliger law 2 mu0 / (mu0 + mu), bright to
         // the limb; at high phase it shades like a matte ball.
-        float phase_degrees = degrees(acos(clamp(dot(sun_from_moon, -ray), -1.0, 1.0)));
+        float phase_degrees = degrees(acos(clamp(dot(sun_from_moon, -moon_ray), -1.0, 1.0)));
         float lighting = incidence * mix(1.0, 2.0 / (incidence + emission),
             moon_lunar_lambert_weight(phase_degrees));
         float phase = moon_phase_function(phase_degrees);
