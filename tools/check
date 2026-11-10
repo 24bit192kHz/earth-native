@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Run the checks CI runs, locally, in CI's order.
+# usage: tools/check [--quick]
+#   --quick  skip the two release builds (the tests do not need them)
+# Environment: EARTH_NATIVE_CHECK_PYTHON picks the Python for the pipeline tests.
+# Nothing is installed; build output goes to target/ directories only.
+set -euo pipefail
+
+quick=0
+case "${1:-}" in
+  "") ;;
+  --quick) quick=1 ;;
+  *) echo "usage: tools/check [--quick]" >&2; exit 2 ;;
+esac
+
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root"
+
+echo "== cargo test"
+cargo test --release --locked
+
+if [[ $quick -eq 1 ]]; then
+  echo "== cargo build (skipped: --quick)"
+else
+  echo "== cargo build"
+  cargo build --release --locked
+fi
+
+echo "== cargo clippy"
+cargo clippy --release --locked --all-targets
+
+echo "== texture baker build (tools/earth-bake)"
+if [[ $quick -eq 1 ]]; then
+  echo "== texture baker build (skipped: --quick)"
+else
+  cargo build --manifest-path tools/earth-bake/Cargo.toml --locked
+fi
+
+echo "== shellcheck"
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck install.sh uninstall.sh tools/package-release tools/check
+else
+  echo "skipped: shellcheck not installed"
+fi
+
+echo "== pipeline tests"
+python="${EARTH_NATIVE_CHECK_PYTHON:-}"
+if [[ -z "$python" ]]; then
+  venv_python="${HOME:-}/.local/share/earth-native/venv/bin/python"
+  if [[ -x "$venv_python" ]]; then
+    python="$venv_python"
+  else
+    python=python3
+  fi
+fi
+if ! "$python" -c 'import numpy' >/dev/null 2>&1; then
+  echo "skipped: no Python with numpy (set EARTH_NATIVE_CHECK_PYTHON)"
+else
+  (cd pipeline && "$python" -B -m unittest test_data_pipeline)
+fi
+
+echo "check: all passed"

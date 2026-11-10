@@ -29,7 +29,7 @@ jobs:
       - name: Texture baker build
         run: cargo build --manifest-path tools/earth-bake/Cargo.toml --locked
       - name: Shell scripts
-        run: shellcheck install.sh uninstall.sh tools/package-release
+        run: shellcheck install.sh uninstall.sh tools/package-release tools/check
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

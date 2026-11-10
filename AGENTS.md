@@ -6,3 +6,54 @@ matched images for visual changes, measurements for resource changes, and a
 brief better/unchanged/worse/uncertain verdict. Cover discarded experiments and
 material limitations. Clearly label unmeasured before states; never invent an
 A/B result. Keep details collapsible and avoid external page dependencies.
+
+# Build and test
+
+Run `tools/check` before you call a change done. It runs everything CI runs:
+
+1. `cargo test --release --locked`
+2. `cargo build --release --locked`
+3. `cargo clippy --release --locked --all-targets`
+4. `cargo build --manifest-path tools/earth-bake/Cargo.toml --locked`
+5. `shellcheck` on the shell scripts (skipped with a message if shellcheck is missing)
+6. The pipeline unit tests, `python -m unittest test_data_pipeline` in `pipeline/`
+
+`tools/check --quick` skips the two release builds (steps 2 and 4). The tests
+do not need them. The script ends with `check: all passed` on success.
+
+Prerequisites: `cargo`, `glslc` (package `shaderc`), the Wayland development
+files (`libwayland-dev` on Debian/Ubuntu, `wayland` on Arch), `pkg-config`, and
+for the pipeline tests a Python with `numpy`, `pillow`, `eccodes`, `h5py` and
+`OpenEXR`. Set `EARTH_NATIVE_CHECK_PYTHON` to pick that Python.
+
+# Tests that need data
+
+These Rust tests are `#[ignore]`d. Each returns early unless its variable is set.
+Run one with `cargo test --release <name> -- --ignored --nocapture`.
+
+- `src/ephemeris.rs` `the_installed_file_matches_horizons`: `EARTH_NATIVE_EPHEMERIS`, `EARTH_NATIVE_HORIZONS_CHECK`
+- `src/wayland/travel.rs` `the_bodies_match_horizons_from_the_earth`: `EARTH_NATIVE_HORIZONS_OBSERVER`
+- `src/wayland/travel.rs` `print_planet_behind_moon_angles` and `print_eclipse_times` (view printers): `EARTH_NATIVE_VIEW_BODY`, `EARTH_NATIVE_VIEW_UNIX`; the first also reads `EARTH_NATIVE_VIEW_OFFSET`
+- `src/places.rs` `bench_real_dir`: `PLACES_BENCH_DIR`. `bench_synthetic_30k` needs no variable.
+- `src/wayland/control.rs` `analog_bench_on_live_data`: reads the live weather data directory
+- `src/sky.rs` `multiscatter_over_cloud`: no variable; slow
+
+# Never do this on the maintainer's machine
+
+- Do not stop, restart or replace the running wallpaper. That means no
+  `systemctl --user ... earth-native*`, no copying into `~/.local/bin` or
+  `~/.local/share/earth-native`, and no `./install.sh`.
+- Do not `pip install` into `~/.local/share/earth-native/venv`. It belongs to the
+  running weather service. Read it, never change it.
+- Do not start GPU jobs (`tools/render-isolated`, `tools/control-e2e`, `gamescope`)
+  unless the task asks for one. The GPU is shared.
+- Do not run `pipeline/body_maps.py` builds in parallel. Each one uses several GB
+  of RAM. Run them one at a time.
+
+# Layout
+
+- `src/`: Rust renderer (Vulkan; Wayland, or Xorg via `EARTH_NATIVE_BACKEND=x11`)
+- `shaders/`: GLSL, compiled by `build.rs` with `glslc`
+- `pipeline/`: Python weather service and asset builders
+- `tools/`: scripts without file extensions
+- `fuzz/`: cargo-fuzz targets (nightly toolchain)
