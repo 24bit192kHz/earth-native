@@ -282,6 +282,11 @@ fn refresh_tle_cache(cache_path: &Path) -> Result<PathBuf, String> {
             "--silent",
             "--show-error",
             "--location",
+            // A redirect must not leave HTTPS.
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--max-time",
             "5",
             "--user-agent",

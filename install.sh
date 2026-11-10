@@ -43,7 +43,7 @@ elif [[ -f "$here/Cargo.toml" ]]; then
     command -v cargo >/dev/null || { echo "cargo is required to build from source (https://rustup.rs)" >&2; exit 1; }
     command -v glslc >/dev/null || { echo "glslc (shaderc) is required to build the shaders" >&2; exit 1; }
     say "building release binary"
-    cargo build --release --manifest-path "$here/Cargo.toml"
+    cargo build --release --locked --manifest-path "$here/Cargo.toml"
     binary="$here/target/release/earth-native"
 else
     echo "run this from a release bundle or a source checkout" >&2; exit 1
