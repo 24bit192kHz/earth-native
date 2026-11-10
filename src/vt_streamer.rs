@@ -8,6 +8,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::File,
+    os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
     thread,
@@ -18,7 +19,7 @@ use memmap2::{Mmap, MmapOptions};
 
 use crate::earthvt::{
     AdmissionPlan, EarthVt, EarthVtError, LayerDescriptor, PixelFormat, ResidencyTracker,
-    TextureChannel, TileKey, TileRequest, TileRequestQueue, LAYER_FLAG_CLAMP_Y, LAYER_FLAG_SRGB,
+    TextureChannel, TileIndexEntry, TileKey, TileRequest, TileRequestQueue, LAYER_FLAG_CLAMP_Y, LAYER_FLAG_SRGB,
     LAYER_FLAG_WRAP_X,
 };
 
@@ -83,10 +84,14 @@ impl From<EarthVtError> for StreamError {
 }
 
 /// A mapping handle intentionally reparses only the small validated metadata.
-/// The payload remains borrowed from the mapping and never undergoes image
-/// decoding on the render thread.
+/// The mapping serves the header and the index; tile payloads are read from
+/// the file itself (`read_tile`). Copied out of the mapping, every tile ever
+/// shown stayed resident in this process: 6.6 GB after a day of orbits over
+/// the 12 GB ground and the 6 GB night maps (measured 2026-11-09), which the
+/// kernel can reclaim only by unmapping it page by page.
 pub struct MappedEarthVt {
     mmap: Mmap,
+    file: File,
 }
 
 impl MappedEarthVt {
@@ -94,11 +99,22 @@ impl MappedEarthVt {
         let file = File::open(path)?;
         let mmap = unsafe { MmapOptions::new().map(&file)? };
         EarthVt::parse(&mmap)?;
-        Ok(Self { mmap })
+        Ok(Self { mmap, file })
     }
 
     pub fn parsed(&self) -> Result<EarthVt<'_>, StreamError> {
         Ok(EarthVt::parse(&self.mmap)?)
+    }
+
+    /// Appends one tile's payload to `into`, read from the file (the page
+    /// cache holds it for the kernel; nothing stays mapped here).
+    fn read_tile(&self, entry: TileIndexEntry, into: &mut Vec<u8>) -> Result<(), StreamError> {
+        let length = usize::try_from(entry.payload_bytes)
+            .map_err(|_| StreamError::Worker("tile payload does not fit memory".to_owned()))?;
+        let start = into.len();
+        into.resize(start + length, 0);
+        self.file.read_exact_at(&mut into[start..], entry.payload_offset)?;
+        Ok(())
     }
 }
 
@@ -454,8 +470,8 @@ fn worker_loop(
         let key = request.key;
         if completed
             .send((key, match kind {
-                StreamKind::Day => build_upload_job(&container, key),
-                StreamKind::Static => build_static_job(&container, key),
+                StreamKind::Day => build_upload_job(&container, &mapped, key),
+                StreamKind::Static => build_static_job(&container, &mapped, key),
             }))
             .is_err()
         {
@@ -490,26 +506,28 @@ fn validate_startup(container: &EarthVt<'_>) -> Result<(), StreamError> {
     Ok(())
 }
 
-fn build_upload_job(container: &EarthVt<'_>, key: TileKey) -> Result<UploadJob, StreamError> {
+fn build_upload_job(container: &EarthVt<'_>, source: &MappedEarthVt, key: TileKey) -> Result<UploadJob, StreamError> {
     let layer = container.layer(key.layer).ok_or_else(|| {
         StreamError::Worker(format!("unknown virtual-texture layer {}", key.layer))
     })?;
     let tile = container
         .tile(key)
         .ok_or_else(|| StreamError::Worker(format!("missing tile {key:?}")))?;
+    let mut payload = Vec::new();
+    source.read_tile(tile.entry, &mut payload)?;
     Ok(UploadJob {
         key,
         parent: container.parent_key(key),
         layer,
         format: layer.format,
         content_hash: tile.entry.content_hash,
-        payload: tile.payload.to_vec(),
+        payload,
     })
 }
 
 /// One static tile: the same (mip, x, y) of every static layer, concatenated.
 /// `key.layer` is the night layer's id.
-fn build_static_job(container: &EarthVt<'_>, key: TileKey) -> Result<UploadJob, StreamError> {
+fn build_static_job(container: &EarthVt<'_>, source: &MappedEarthVt, key: TileKey) -> Result<UploadJob, StreamError> {
     let night = container.layer(key.layer).ok_or_else(|| {
         StreamError::Worker(format!("unknown virtual-texture layer {}", key.layer))
     })?;
@@ -522,7 +540,7 @@ fn build_static_job(container: &EarthVt<'_>, key: TileKey) -> Result<UploadJob, 
             .tile(TileKey::new(layer.id, key.mip, key.x, key.y))
             .ok_or_else(|| StreamError::Worker(format!("missing tile {key:?} of {channel:?}")))?;
         content_hash = content_hash.rotate_left(5) ^ tile.entry.content_hash;
-        payload.extend_from_slice(tile.payload);
+        source.read_tile(tile.entry, &mut payload)?;
     }
     Ok(UploadJob {
         key,
