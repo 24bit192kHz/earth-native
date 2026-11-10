@@ -85,6 +85,66 @@ class DataPipelineTests(unittest.TestCase):
         # http.client.IncompleteRead is not an OSError.
         self._fallback_update(IncompleteRead(b"partial", 100))
 
+    def test_an_unexpected_error_falls_back_to_an_older_cycle(self):
+        # A reader's own error type (KeyError, IndexError, an eccodes error)
+        # is none of the network errors the loop expected.
+        self._fallback_update(KeyError("unexpected field"))
+
+    def _one_update(self, aurora=None, aerosol=None, sea_ice=None, clouds=None, current=None):
+        """One weather() run on the 12 UTC cycle with every source faked.
+        Each argument is the exception that source raises (default: offline)."""
+        from datetime import datetime, timezone, timedelta
+        now = datetime(2026, 10, 5, 12, tzinfo=timezone.utc)
+        index = "\n".join([
+            "1:0:d=x:TCDC:entire atmosphere:anl:", "2:100:d=x:CAPE:surface:anl:",
+            "3:400:d=x:PRATE:surface:anl:",
+            "4:600:d=x:CWAT:entire atmosphere (considered as a single layer):anl:",
+            "5:900:d=x:LCDC:low cloud layer:anl:", "6:1000:d=x:TMP:surface:anl:",
+            "7:1200:d=x:TMP:2 m above ground:anl:"])
+        aurora_patch = dict(side_effect=aurora) if aurora else dict(return_value=(np.zeros((720, 1440), np.uint8), 0))
+        with tempfile.TemporaryDirectory() as directory, patch.object(pipeline, "DATA", Path(directory)), \
+                patch.object(pipeline, "CLOUD_SIZE", (4, 2)), patch.object(pipeline, "datetime") as clock, \
+                patch.object(pipeline, "download", return_value=index.encode()), \
+                patch.object(pipeline, "decode_grib", return_value=np.zeros((720, 1440), np.float64)), \
+                patch.object(pipeline, "aurora_field", **aurora_patch), \
+                patch.object(pipeline, "aerosol_field", side_effect=aerosol or OSError("offline")), \
+                patch.object(pipeline, "sea_ice_field", side_effect=sea_ice or OSError("offline")), \
+                patch.object(pipeline, "live_clouds", side_effect=clouds or OSError("offline")):
+            root = Path(directory) / "weather"
+            old = root / "20261005T12-1791199800"
+            fields = pipeline.preview(old, "fields", np.zeros((720, 1440, 3), np.uint8))
+            cover = pipeline.preview(old, "clouds", np.ones((2, 4, 3), np.uint8))
+            np.save(root / "gfs-low-cloud.npy", np.zeros((720, 1440), np.float16))
+            np.save(root / "gfs-skin.npy", np.full((720, 1440), 290.0, np.float32))
+            observation = int((now - timedelta(hours=1)).timestamp())
+            existing = dict(packing_version=4, valid_unix_utc=int(now.timestamp()),
+                            texture=str(old / fields["file"]), sha256=fields["sha256"],
+                            clouds_texture=str(old / cover["file"]), clouds_sha256=cover["sha256"],
+                            clouds_unix_utc=observation, aerosol_unix_utc=observation - 3600)
+            if current is None:
+                pipeline.atomic_json(root / "current.json", existing)
+            else:
+                (root / "current.json").write_text(current)
+            clock.now.return_value = now
+            result = pipeline.weather()
+            reread = json.loads((root / "current.json").read_text())
+            return result, existing, now, reread
+
+    def test_a_cloud_reader_error_keeps_the_last_observation(self):
+        result, existing, now, _ = self._one_update(clouds=IndexError("corrupt satellite file"))
+        self.assertEqual(result["clouds_texture"], existing["clouds_texture"])
+        self.assertEqual(result["valid_unix_utc"], int(now.timestamp()))
+
+    def test_optional_sources_fall_back_on_any_error(self):
+        result, _, _, _ = self._one_update(aurora=IndexError("x"), aerosol=IndexError("x"), sea_ice=IndexError("x"))
+        self.assertEqual(result["aurora_unix_utc"], 0)
+
+    def test_a_corrupt_current_json_is_treated_as_absent(self):
+        for broken in ('{"valid_unix', "[]"):
+            result, _, now, reread = self._one_update(current=broken)
+            self.assertEqual(result["valid_unix_utc"], int(now.timestamp()))
+            self.assertIsInstance(reread, dict)
+
     def _fallback_update(self, failure):
         from datetime import datetime, timezone
         now = datetime(2026, 10, 5, 12, 30, tzinfo=timezone.utc)

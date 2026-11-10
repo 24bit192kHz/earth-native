@@ -84,7 +84,7 @@ def _gmgsi_newest_hour(now):
 def _observed_clouds_hour():
     """Start of the hour the clouds on screen were observed in, or None."""
     data = Path(os.environ.get("EARTH_NATIVE_DATA_DIR") or Path(
-        os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "earth-native")
+        os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "earth-native")
     try:
         observed = json.loads((data / "weather" / "current.json").read_text()).get("clouds_unix_utc")
         return int(observed // 3600) * 3600 if observed else None
@@ -1576,7 +1576,13 @@ def weather():
     now = datetime.now(timezone.utc)
     cycle = now.replace(hour=now.hour // 6 * 6, minute=0, second=0, microsecond=0)
     existing_path = DATA / "weather" / "current.json"
-    existing = json.loads(existing_path.read_text()) if existing_path.exists() else {}
+    try:
+        existing = json.loads(existing_path.read_text()) if existing_path.exists() else {}
+        if not isinstance(existing, dict):
+            raise ValueError("not a JSON object")
+    except (OSError, ValueError) as error:
+        print(f"current.json unreadable, starting afresh: {error}", file=sys.stderr, flush=True)
+        existing = {}
     last_error = None
     for offset in range(9):
         candidate = cycle - timedelta(hours=6 * offset)
@@ -1616,7 +1622,7 @@ def weather():
                 atomic_bytes(DATA / "weather" / "gfs-skin.npy", _npy(np.clip(fields["skin"], 150, 350).astype(np.float32)))
             try:
                 aurora, aurora_utc = aurora_field()
-            except (HTTPException, OSError, ValueError, KeyError) as error:
+            except Exception as error:  # optional: never a failure
                 print(f"OVATION unavailable, aurora disabled: {error}", file=sys.stderr, flush=True)
                 aurora, aurora_utc = np.zeros((720, 1440), dtype=np.uint8), 0
             generation = DATA / "weather" / f"{candidate:%Y%m%dT%H}-{int(now.timestamp())}"
@@ -1636,12 +1642,12 @@ def weather():
                 try:
                     aod, angstrom, aerosol_utc = aerosol_field(now)
                     aerosol = (aod, angstrom)
-                except (HTTPError, HTTPException, OSError, ValueError, KeyError) as error:
+                except Exception as error:  # optional: never a failure
                     print(f"GEFS-Aerosols unavailable, climatological haze stays: {error}", file=sys.stderr, flush=True)
                     aerosol, aerosol_utc = None, 0
                 try:
                     sea_ice, sea_ice_utc = sea_ice_field(now)
-                except (HTTPError, HTTPException, OSError, ValueError, KeyError) as error:
+                except Exception as error:  # optional: never a failure
                     print(f"OSI SAF sea ice unavailable, oceans stay open: {error}", file=sys.stderr, flush=True)
                     sea_ice, sea_ice_utc = None, 0
                 clouds, clouds_utc, convection, props = live_clouds(now, packed[:, :, 0] / 255.0, low_cloud, aerosol, sea_ice, skin)
@@ -1717,7 +1723,7 @@ def weather():
                                                    "g": "sea-ice concentration" if sea_ice is not None else "cloud-top coldness",
                                                    "b": "(Angstrom exponent 440-645 nm + 0.5) / 3" if aerosol else "observed fraction",
                                                    "a": "sqrt(aerosol optical depth 550 nm / 4)" if aerosol else "1"}}
-            except (HTTPError, HTTPException, OSError, ValueError, KeyError, ImportError) as error:
+            except Exception as error:  # optional: never a failure
                 fallback = "retaining last valid observation" if clouds_meta else "static clouds stay"
                 print(f"GMGSI clouds unavailable, {fallback}: {error}", file=sys.stderr, flush=True)
             asset = preview(generation, "fields", steer_storms(packed, convection), alpha=aurora)
@@ -1741,6 +1747,11 @@ def weather():
         except (HTTPError, HTTPException, OSError, ValueError) as error:
             last_error = error
             print(f"GFS {candidate:%Y-%m-%d %H}: {error}", file=sys.stderr, flush=True)
+        except Exception as error:
+            # A reader's own error (KeyError, eccodes, h5py): this cycle's
+            # files are unusable, an older cycle may not be.
+            last_error = error
+            print(f"GFS {candidate:%Y-%m-%d %H}: unexpected {type(error).__name__}: {error}", file=sys.stderr, flush=True)
     raise RuntimeError(f"No complete recent GFS cycle; retaining last good data: {last_error}")
 
 
