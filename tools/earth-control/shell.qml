@@ -29,6 +29,31 @@ ShellRoot {
     readonly property string wantMonitor: earthClient.controlOn ? earthClient.snapshot.control : root.defaultMonitor
     readonly property bool panelWanted: earthClient.controlOn || uiState.peeking || uiState.paletteOpen || uiState.helpOpen || uiState.pickerOpen
 
+    // Hyprland leaves a bottom layer at alpha 0 when it maps while a
+    // fullscreen window shows, and never brings it back: the panel was there
+    // and invisible. The renderer watches for that and raises panel_remap in
+    // its state; the surface is then dropped and made again (a fresh map,
+    // with nothing fullscreen, fades in).
+    property bool remapping: false
+    property int remapSeen: -1
+    readonly property int remapCount: earthClient.hasState && earthClient.snapshot.panel_remap !== undefined
+        ? earthClient.snapshot.panel_remap : -1
+    onRemapCountChanged: {
+        if (remapCount < 0)
+            return;
+        if (remapSeen >= 0 && remapCount !== remapSeen) {
+            remapping = true;
+            remapTimer.restart();
+        }
+        remapSeen = remapCount;
+    }
+    Timer {
+        id: remapTimer
+        interval: 150
+        repeat: false
+        onTriggered: root.remapping = false
+    }
+
     Timer {
         id: peekTimer
         interval: 6000
@@ -44,7 +69,7 @@ ShellRoot {
         delegate: LazyLoader {
             required property var modelData
 
-            active: root.panelWanted && modelData.name === root.wantMonitor
+            active: root.panelWanted && !root.remapping && modelData.name === root.wantMonitor
 
             component: OverlayPanel {
                 client: earthClient

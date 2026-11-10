@@ -387,6 +387,9 @@ pub struct NativeApp {
     /// How long the last such frame took to come, and how many events came.
     last_wake_ms: f32,
     compositor_events: u64,
+    /// Counts the times the control panel was found stranded invisible
+    /// (layer_fade.rs); the panel maps afresh when it changes.
+    panel_remap: u32,
     /// Every output has been wholly covered since then.
     covered_since: Option<Instant>,
     camera: OrbitCamera,
@@ -528,6 +531,7 @@ impl NativeApp {
             compositor_repoll: None,
             last_wake_ms: 0.0,
             compositor_events: 0,
+            panel_remap: 0,
             covered_since: None,
             camera: OrbitCamera::new(SCENE_EARTH_RADIUS),
             moon_camera: moon_orbit_camera(),
@@ -1980,7 +1984,13 @@ impl NativeApp {
 
     /// See `layer_fade`: moving a layer away and back makes Hyprland show it.
     fn restore_stranded_layers(&mut self, now: Instant) {
-        for name in self.layer_fade.stranded_outputs(now) {
+        let stranded = self.layer_fade.stranded_outputs(now);
+        if self.layer_fade.take_panel_stranded() {
+            // The panel maps its surface afresh when this count changes.
+            self.panel_remap = self.panel_remap.wrapping_add(1);
+            eprintln!("earth-native: the control panel's layer is stranded at alpha 0; asking it to map afresh");
+        }
+        for name in stranded {
             let layer = self
                 .outputs
                 .iter()

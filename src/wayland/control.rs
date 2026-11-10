@@ -1294,6 +1294,7 @@ impl NativeApp {
         let next_event = self.next_event_json(scene.floor() as i64);
         json!({
             "type": "state",
+            "panel_remap": self.panel_remap,
             "unix": scene,
             "utc": utc_string(scene),
             "time": self.time_json(),

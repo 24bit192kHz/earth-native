@@ -6,6 +6,13 @@
 //! Hyprland does recompute a layer's alpha when the layer changes level, so
 //! the app moves a stranded layer away and back once nothing covers it. This
 //! module only finds the stranded outputs; on other compositors it is inert.
+//!
+//! The control panel (tools/earth-control, its own process) is a bottom
+//! layer too and strands the same way: taken into control, or restarted,
+//! while a fullscreen window shows, it stayed invisible ("no UI at all",
+//! 2026-11-10). It cannot see its own alpha, so this module looks for it as
+//! well and the app tells the panel to map its surface afresh (the state's
+//! `panel_remap` count).
 
 use std::{
     path::{Path, PathBuf},
@@ -19,6 +26,9 @@ use super::hypr_ipc::{request, socket_path};
 
 const CHECK_EVERY: Duration = Duration::from_secs(1);
 const NAMESPACE: &str = "earth-native";
+const PANEL_NAMESPACE: &str = "earth-control";
+/// The panel gets this long to map afresh before it is asked again.
+const PANEL_RETRY: Duration = Duration::from_secs(5);
 
 pub(super) struct LayerFadeWatch {
     socket: Option<PathBuf>,
@@ -26,11 +36,16 @@ pub(super) struct LayerFadeWatch {
     /// Outputs that looked stranded at the last check. A layer sits at alpha 0
     /// for an instant as it fades in, so a single sighting proves nothing.
     suspects: Vec<String>,
+    /// The same for the control panel's layer, and when it was last asked
+    /// to map afresh.
+    panel_suspects: Vec<String>,
+    panel_asked: Option<Instant>,
+    panel_stranded: bool,
 }
 
 impl LayerFadeWatch {
     pub(super) fn new(now: Instant) -> Self {
-        Self { socket: socket_path(), next_check: now, suspects: Vec::new() }
+        Self { socket: socket_path(), next_check: now, suspects: Vec::new(), panel_suspects: Vec::new(), panel_asked: None, panel_stranded: false }
     }
 
     /// Output names whose layer has been stranded for two checks in a row.
@@ -43,12 +58,24 @@ impl LayerFadeWatch {
         }
         self.next_check = now + CHECK_EVERY;
         // No answer is not "nothing is stranded": the count carries on.
-        let Some(current) = query_stranded(socket) else {
+        let Some((current, panel)) = query_stranded(socket) else {
             return Vec::new();
         };
         let (confirmed, suspects) = split_confirmed(current, &self.suspects);
         self.suspects = suspects;
+        let (panel_confirmed, panel_suspects) = split_confirmed(panel, &self.panel_suspects);
+        self.panel_suspects = panel_suspects;
+        if !panel_confirmed.is_empty() && self.panel_asked.is_none_or(|at| now.duration_since(at) >= PANEL_RETRY) {
+            self.panel_asked = Some(now);
+            self.panel_stranded = true;
+        }
         confirmed
+    }
+
+    /// The control panel's layer has been stranded for two checks in a row
+    /// (reported once; again after `PANEL_RETRY` if it still is).
+    pub(super) fn take_panel_stranded(&mut self) -> bool {
+        std::mem::take(&mut self.panel_stranded)
     }
 }
 
@@ -58,20 +85,24 @@ fn split_confirmed(current: Vec<String>, suspects: &[String]) -> (Vec<String>, V
     current.into_iter().partition(|name| suspects.contains(name))
 }
 
-fn query_stranded(socket: &Path) -> Option<Vec<String>> {
+/// Outputs whose wallpaper layer, and outputs whose control panel layer, is
+/// at alpha 0 with no fullscreen window to explain it.
+fn query_stranded(socket: &Path) -> Option<(Vec<String>, Vec<String>)> {
     let layers = request(socket, "j/layers")?;
-    let mut invisible = invisible_outputs(&layers, process::id());
-    if invisible.is_empty() {
-        return Some(invisible);
+    let mut invisible = invisible_outputs(&layers, NAMESPACE, Some(process::id()));
+    let mut panel = invisible_outputs(&layers, PANEL_NAMESPACE, None);
+    if invisible.is_empty() && panel.is_empty() {
+        return Some((invisible, panel));
     }
     let monitors = request(socket, "j/monitors")?;
     let workspaces = request(socket, "j/workspaces")?;
     invisible.retain(|name| !has_fullscreen(&monitors, &workspaces, name));
-    Some(invisible)
+    panel.retain(|name| !has_fullscreen(&monitors, &workspaces, name));
+    Some((invisible, panel))
 }
 
-/// Outputs where this process's wallpaper layer is at alpha 0.
-fn invisible_outputs(layers: &Value, pid: u32) -> Vec<String> {
+/// Outputs where a layer of this namespace (and process, if given) is at alpha 0.
+fn invisible_outputs(layers: &Value, namespace: &str, pid: Option<u32>) -> Vec<String> {
     let Some(outputs) = layers.as_object() else {
         return Vec::new();
     };
@@ -82,8 +113,8 @@ fn invisible_outputs(layers: &Value, pid: u32) -> Vec<String> {
                 return false;
             };
             levels.values().filter_map(Value::as_array).flatten().any(|layer| {
-                layer.get("namespace").and_then(Value::as_str) == Some(NAMESPACE)
-                    && layer.get("pid").and_then(Value::as_u64) == Some(u64::from(pid))
+                layer.get("namespace").and_then(Value::as_str) == Some(namespace)
+                    && pid.is_none_or(|pid| layer.get("pid").and_then(Value::as_u64) == Some(u64::from(pid)))
                     && layer.get("alpha").and_then(Value::as_f64) == Some(0.0)
             })
         })
@@ -144,11 +175,15 @@ mod tests {
 
     #[test]
     fn only_our_fully_transparent_layer_counts() {
-        assert_eq!(invisible_outputs(&layers(0.0, 7, NAMESPACE), 7), ["DP-1"]);
-        assert!(invisible_outputs(&layers(1.0, 7, NAMESPACE), 7).is_empty());
-        assert!(invisible_outputs(&layers(0.5, 7, NAMESPACE), 7).is_empty());
-        assert!(invisible_outputs(&layers(0.0, 8, NAMESPACE), 7).is_empty());
-        assert!(invisible_outputs(&layers(0.0, 7, "side"), 7).is_empty());
+        assert_eq!(invisible_outputs(&layers(0.0, 7, NAMESPACE), NAMESPACE, Some(7)), ["DP-1"]);
+        assert!(invisible_outputs(&layers(1.0, 7, NAMESPACE), NAMESPACE, Some(7)).is_empty());
+        assert!(invisible_outputs(&layers(0.5, 7, NAMESPACE), NAMESPACE, Some(7)).is_empty());
+        assert!(invisible_outputs(&layers(0.0, 8, NAMESPACE), NAMESPACE, Some(7)).is_empty());
+        assert!(invisible_outputs(&layers(0.0, 7, "side"), NAMESPACE, Some(7)).is_empty());
+        // The control panel is another process: any pid, its own namespace.
+        assert_eq!(invisible_outputs(&layers(0.0, 99, PANEL_NAMESPACE), PANEL_NAMESPACE, None), ["DP-1"]);
+        assert!(invisible_outputs(&layers(1.0, 99, PANEL_NAMESPACE), PANEL_NAMESPACE, None).is_empty());
+        assert!(invisible_outputs(&layers(0.0, 7, NAMESPACE), PANEL_NAMESPACE, None).is_empty());
     }
 
     #[test]

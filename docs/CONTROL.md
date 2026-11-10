@@ -252,6 +252,7 @@ more than 64 KiB without a newline is closed.
 | `next_event` | the next solar or lunar eclipse, as an `events` entry, or `null` |
 | `data` | `clouds` (`live`, `today`, `typical` or `static`), `clouds_unix`, `gfs_unix`, `aurora_unix` (`null` without the weather feed) |
 | `perf` | `fps`, `gpu_ms`, `exposure_ev` |
+| `panel_remap` | a count that rises when the renderer finds the control panel's layer stranded invisible by Hyprland; the panel maps its surface afresh when it changes |
 
 `here` on Earth: `lat`, `lon`, `place` and `place_km` (the named place and
 its distance), `near` and `near_km`, `region`, `kind` (`land`, or `sea` for any
