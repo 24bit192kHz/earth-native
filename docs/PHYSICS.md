@@ -755,7 +755,8 @@ climatology), aerosol sampled once per ray
 runs; vegetation follows a monthly climatology by one scalar per 0.25° cell),
 clouds as one 5.5 km shell
 (a ray-marched volume only where a pixel is finer than 130 m), cloud relief
-from derivatives with one self-shadow step toward the Sun (no shadows cast
+as the noise field's slope toward the light with one self-shadow step toward
+the Sun (the observed imagery's own slopes are not shaded; no shadows cast
 from cloud to cloud or by terrain), refraction of the sky only (the ground
 and the air's glow are drawn along straight lines), empirical
 aurora structure, and a two-parameter camera colour rendering.

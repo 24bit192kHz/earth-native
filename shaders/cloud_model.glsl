@@ -230,7 +230,15 @@ struct CloudCut {
     float thin_shape;  // the imagery's streaks in the veil
     float shade;       // inside a deck: the imagery's local structure (z, 0 = none)
     bool clear;        // no cover and no veil: nothing to cut
+    float noise_share; // how much of the noise's relief (cloud_field's z) is in field.z
 };
+
+// Set by live_cloud: how far the relief it returns (its z) moves for a unit
+// of the noise's relief (cloud_field's z) at this point. The cloud pre-pass
+// reads the tops' slope from the noise one step toward the light and scales
+// it by this (cloud_layer.frag), so decks, domes and far views keep the
+// smooth tops live_cloud gives them.
+float live_cloud_relief_gain = 0.0;
 
 CloudCut live_cloud_cut(vec2 map_uv, vec3 n, float slant, vec4 props, vec2 dx, vec2 dy) {
     CloudCut c;
@@ -244,6 +252,7 @@ CloudCut live_cloud_cut(vec2 map_uv, vec3 n, float slant, vec4 props, vec2 dx, v
     c.threshold = 2.0;
     c.thin_shape = 1.0;
     c.shade = 0.0;
+    c.noise_share = 0.0;
     float km_x = length(vec2(dx.x * 40075.0 * sqrt(max(1.0 - n.z * n.z, 0.0)), dx.y * 20037.5));
     float km_y = length(vec2(dy.x * 40075.0 * sqrt(max(1.0 - n.z * n.z, 0.0)), dy.y * 20037.5));
     // The sampler's 8x anisotropy reads the minor axis unless the pixel is
@@ -259,6 +268,7 @@ CloudCut live_cloud_cut(vec2 map_uv, vec3 n, float slant, vec4 props, vec2 dx, v
     // There the observed ~8 km cover is all the structure there is: the
     // noise fades out and the cut below becomes the observed fraction.
     float texture_weight = 1.0 - smoothstep(3.0, 9.0, min(km_x, km_y));
+    c.noise_share = texture_weight;
     field = vec3(0.5 + (field.xz - 0.5) * texture_weight, field.y * texture_weight).xzy;
     // Where the 1 km geostationary imagery saw the same hour, its structure
     // (standardised over ~7 km: mean 0.5, sd 0.15 like the noise) says where
@@ -295,6 +305,8 @@ CloudCut live_cloud_cut(vec2 map_uv, vec3 n, float slant, vec4 props, vec2 dx, v
             float inside = smoothstep(0.3, 0.47, textureLod(clouds_ba, map_uv, max(log2(footprint / 2.44), 0.0) + 2.5).r);
             shade = inside * smoothstep(0.9, 0.99, cover) * (detail - 0.5) / 0.15;
             inside *= step(cover, 0.99);
+            // (The imagery takes norm x noise_share of the noise's relief.)
+            c.noise_share *= mix(1.0, 0.5145, inside);
             // The imagery's own streaks shape it below the veil's 20 km.
             thin_shape = mix(1.0, clamp(1.0 + 3.0 * (detail - 0.5), 0.0, 2.5), inside);
             float detail_spread = 0.15 * exp2(-0.5 * max(log2(footprint / 2.44), 0.0));
@@ -359,11 +371,15 @@ vec3 live_cloud(vec2 map_uv, vec3 n, float slant, vec4 props) {
     // rather than turrets. Nearer to a pixel they would shade as salt.
     float relief = max(mix(field.z, field.x, smoothstep(3.0, 8.0, 0.287 / footprint)) - threshold, 0.0) / 0.15;
     vec3 near = vec3(opacity, mix(0.62, 0.93, smoothstep(0.0, 1.1, rise)), relief / (relief + 2.5));
+    // d(relief / (relief + 2.5)) / d(field.z), inside the cloud.
+    float relief_gain = relief > 0.0 ? c.noise_share * (2.5 / 0.15) / ((relief + 2.5) * (relief + 2.5)) : 0.0;
     // Thick overcast (nimbostratus, a front's shield) has smooth tops: the
     // sub-km cells' relief, right for cumulus and a front's towers (thinner
     // cloud, Sen 08:59 UTC), read as a sandy grain over the Southern Ocean
     // cyclone (10:42 UTC: 6x Sen's small bright specks, 1.6x its fine texture).
-    near.z *= mix(1.0, 0.35, smoothstep(0.85, 0.98, c.cover) * smoothstep(0.6, 0.9, props.y));
+    float overcast = mix(1.0, 0.35, smoothstep(0.85, 0.98, c.cover) * smoothstep(0.6, 0.9, props.y));
+    near.z *= overcast;
+    relief_gain *= overcast;
     near.y *= clamp(1.0 + 0.1 * c.shade, 0.75, 1.15);
     // A low, warm, nearly overcast deck is stratocumulus: closed cells a few
     // to ~20 km across, each a smooth dome with a bright top, the lanes
@@ -383,11 +399,13 @@ vec3 live_cloud(vec2 map_uv, vec3 n, float slant, vec4 props) {
         // at a low Sun, shaded into sheared bands over a Southern Ocean
         // front (10:42 UTC).
         near.z = mix(near.z, 0.4 + 0.12 * top, sc_deck);
+        relief_gain *= 1.0 - sc_deck;
     }
     // From afar, thin cover greyer and the (low-passed) field as texture.
     float far = smoothstep(4.0, 16.0, c.extent);
     vec3 wide = vec3(opacity, mix(0.55, 0.9, smoothstep(0.3, 0.95, c.cover)), opacity);
     vec3 cloud = mix(near, wide, far);
+    live_cloud_relief_gain = relief_gain * (1.0 - far);
     // A thin veil (thin cirrus, haze-thin stratus) lets most of what is
     // below through and reflects less: drawn opaque white, a cirrus shield
     // read as a flat snowfield over the sea.

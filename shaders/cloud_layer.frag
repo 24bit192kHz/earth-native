@@ -395,62 +395,62 @@ void main() {
         float view_mu = max(dot(cloud_normal, -ray), 0.05);
         float slant = min(sqrt(1.0 - view_mu * view_mu) / view_mu, 12.0);
         vec3 cloud_sample = live_cloud(cloud_uv, cloud_normal, slant, props);
-        // Low Sun: a cumulus top shades the cloud behind it. Where the
-        // relief one step toward the Sun rises above the sunbeam (0.4 km
-        // over the step), the direct light is cut; some still diffuses
-        // through the tower. The relief is the noise's (the field's smooth
-        // part, ~0.6 km per standard deviation), faded out as the noise is
-        // once a pixel spans kilometres.
+        // The cloud tops' relief is read from the field itself, at the cloud
+        // and one step toward the light (world-anchored: it moves with the
+        // cloud). Until 2026-11-10 the tops' slope came from screen-space
+        // differences between the two pixels of a quad, which re-formed
+        // with every fraction of a pixel the cloud moved: between two
+        // frames 1/20 s apart the fine detail changed by 3.5-5.2 of 255
+        // (Sen's live video: 1.3), a shimmer over every cloud field.
         float sun_mu = dot(cloud_normal, sun);
         float shell_pixel_km = R_GROUND * max(length(dFdx(cloud_normal)), length(dFdy(cloud_normal)));
+        float cloud_mu = sun_mu;
+        float moon_mu = dot(cloud_normal, moon);
+        // The key light, as the Earth pass picks it: the Sun's below -0.06
+        // (its own term is gone there) is the Moon's.
+        bool sun_key = cloud_mu > -0.06;
+        vec3 key_light = sun_key ? sun : moon;
+        float key_mu = sun_key ? cloud_mu : moon_mu;
+        vec3 toward = key_light - cloud_normal * key_mu;
+        float toward_length = length(toward);
         float self_shadow = 0.0;
-        if (sun_mu > 0.02 && sun_mu < 0.5 && cloud_sample.x > 0.02 && shell_pixel_km < 6.0) {
-            float tan_e = sun_mu * inversesqrt(1.0 - sun_mu * sun_mu);
-            float step_km = min(0.4 / tan_e, 6.0);
+        float relief_light = 1.0;
+        if (cloud_sample.x > 0.02 && toward_length > 1.0e-3 && shell_pixel_km < 9.0) {
+            toward /= toward_length;
             float broken = 1.0 - smoothstep(0.15, 0.6, cloud_sample.x);
             float here = cloud_field(cloud_normal, broken, props.z, shell_pixel_km).z;
-            float ahead = cloud_field(normalize(cloud_normal + normalize(sun - cloud_normal * sun_mu) * (step_km / R_GROUND)),
-                                      broken, props.z, shell_pixel_km).z;
-            self_shadow = (1.0 - smoothstep(1.5, 6.0, shell_pixel_km))
-                * smoothstep(0.0, 0.25, (ahead - here) / 0.15 * 0.6 - step_km * tan_e);
+            // Steep relief (5 km a unit) only where a pixel resolves the
+            // cells (zoomed in); from the ISS's ~0.5-2 km pixels, 1.5.
+            float relief_km = mix(5.0, 1.5, smoothstep(0.12, 0.5, shell_pixel_km));
+            // A step of a pixel or two, at least 300 m (a cumulus lobe).
+            float step_km = max(1.5 * shell_pixel_km, 0.3);
+            float ahead = cloud_field(normalize(cloud_normal + toward * (step_km / R_GROUND)), broken, props.z, shell_pixel_km).z;
+            // Height is relief_km times live_cloud's relief, which moves
+            // by live_cloud_relief_gain for a unit of the noise's.
+            float rise = relief_km * live_cloud_relief_gain * (ahead - here) / step_km;
+            rise = clamp(rise, -1.2, 1.2);
+            // A facet rising toward the light faces away from it. Light
+            // diffuses inside a cloud, so the shading wraps: a face turned
+            // from the light is dimmed, not black.
+            float facing = (key_mu - rise * toward_length) * inversesqrt(1.0 + rise * rise);
+            relief_light = clamp(1.0 + 0.75 * (facing - key_mu) / max(key_mu, 0.12), 0.35, 1.6);
+            // Low Sun: a cumulus top shades the cloud behind it. Where the
+            // relief one step toward the Sun rises above the sunbeam (0.4 km
+            // over the step), the direct light is cut; some still diffuses
+            // through the tower. The relief is the noise's (the field's
+            // smooth part, ~0.6 km per standard deviation), faded out as
+            // the noise is once a pixel spans kilometres.
+            if (sun_mu > 0.02 && sun_mu < 0.5 && shell_pixel_km < 6.0) {
+                float tan_e = sun_mu * inversesqrt(1.0 - sun_mu * sun_mu);
+                float shadow_km = min(0.4 / tan_e, 6.0);
+                float sunward = cloud_field(normalize(cloud_normal + toward * (shadow_km / R_GROUND)), broken, props.z, shell_pixel_km).z;
+                self_shadow = (1.0 - smoothstep(1.5, 6.0, shell_pixel_km))
+                    * smoothstep(0.0, 0.25, (sunward - here) / 0.15 * 0.6 - shadow_km * tan_e);
+            }
         }
-        // Cloud tops are lumpy: shade them as a height field whose relief
-        // follows the cloud's depth (5 km per unit of relief; at 1.5 the tops
-        // shaded flat: registered against Sen's live ISS camera, our cloud
-        // interiors carried 0.74x its fine texture, 0.90x at 5). Its slope
-        // comes from screen-space derivatives (no fetches), solved into the
-        // tangent plane of the shell.
-        float r_cloud = R_GROUND + props.x;
-        vec3 shell_km = cloud_normal * r_cloud;
-        vec3 px = dFdx(shell_km);
-        vec3 py = dFdy(shell_km);
-        // Steep relief (5 km a unit) only where a pixel resolves the cells
-        // (zoomed in); from the ISS's ~0.5-2 km pixels, 1.5. The slope comes
-        // from 2x2-quad derivatives: on relief that varies at pixel scale the
-        // steep slope shaded tiny cumulus into quad-sized blocks that
-        // re-sampled every frame (shimmer in the user's ISS view, 07 Nov).
-        float relief_km = mix(5.0, 1.5, smoothstep(0.12, 0.5, shell_pixel_km));
-        vec2 relief_d = relief_km * vec2(dFdx(cloud_sample.z), dFdy(cloud_sample.z));
-        float gxx = dot(px, px);
-        float gxy = dot(px, py);
-        float gyy = dot(py, py);
-        float det = gxx * gyy - gxy * gxy;
-        vec3 slope = det > 1.0e-12
-            ? ((gyy * relief_d.x - gxy * relief_d.y) * px + (gxx * relief_d.y - gxy * relief_d.x) * py) / det
-            : vec3(0.0);
-        slope *= min(1.0, 1.2 / max(length(slope), 1.0e-6));
-        vec3 top_normal = normalize(cloud_normal - slope);
-        // Light diffuses inside a cloud, so the shading wraps: a face turned
-        // from the Sun is dimmed, not black.
-        float cloud_mu = dot(cloud_normal, sun);
-        float relief_light = clamp(1.0 + 0.75 * (dot(top_normal, sun) - cloud_mu) / max(cloud_mu, 0.12), 0.35, 1.6);
-        float moon_mu = dot(cloud_normal, moon);
-        float moon_relief = clamp(1.0 + 0.75 * (dot(top_normal, moon) - moon_mu) / max(moon_mu, 0.12), 0.35, 1.6);
-        // The Earth pass takes the Sun's below -0.06 (the Sun's own term is
-        // gone there) as the Moon's.
-        float key = cloud_mu > -0.06
+        float key = sun_key
             ? cloud_lambert(cloud_mu) * (1.0 - 0.7 * self_shadow) * relief_light
-            : max(moon_mu, 0.0) * moon_relief;
+            : max(moon_mu, 0.0) * relief_light;
         flat_cloud = vec4(cloud_sample.x, cloud_sample.y, key, 1.0);
     } else if (through_cloud && !live_clouds()) {
         view_cloud = cloud_opacity_at(cloud_normal, props);
