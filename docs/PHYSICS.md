@@ -195,7 +195,14 @@ lunar shadow falls over Mexico and Texas as in the DSCOVR/EPIC image of that day
   streaks and slicks, from a few km to a few hundred (the clouds' fractal
   stretched 4:1 along the mostly zonal winds, read ~4 km fine), glint up to
   1.45x brighter and rough water down to 0.55x: the texture of ISS sunglint,
-  where one 7 m/s everywhere drew a smooth even glow. Light scattered through a cloud makes no glint, so a
+  where one 7 m/s everywhere drew a smooth even glow. The glint's width is
+  the wind's: the slopes of the sea spread as 0.003 + 0.00512 U (Cox and
+  Munk), with U today's 10 m wind from NOAA GFS (0.25°, in the blue channel
+  of the snow texture, `pipeline/surface_state.py`; 7 m/s where not known).
+  A calm sea mirrors the Sun small and bright, a gale spreads it wide and
+  dim. Whitecaps cover 2.95·10⁻⁶ U^3.52 of the water (Monahan and
+  O'Muircheartaigh) at a reflectance of 0.22 (Koepke): nothing at 7 m/s,
+  +0.01 at 15, +0.025 at 20. Light scattered through a cloud makes no glint, so a
   cloud's shadow takes all of it, and the glint is a quarter desaturated (the
   camera's saturation boost tinted it peach). Blue Marble
   has no sea ice, so the daily EUMETSAT OSI SAF concentration (10 km, both

@@ -1642,6 +1642,13 @@ def weather():
                         raise ValueError("cached weather checksum mismatch")
                     packed = np.frombuffer(old, np.uint8).reshape(720, 1440, 4)[:, :, 2::-1].copy()
                     atomic_bytes(raw_fields, _npy(packed))
+                if not (DATA / "weather" / "gfs-wind.npy").exists() and "u10" in ranges and "v10" in ranges:
+                    # A cycle cached before the wind was fetched: fetch it now.
+                    try:
+                        u10, v10 = (decode_grib(download(base, limit=10_000_000, byte_range=ranges[name]), candidate) for name in ("u10", "v10"))
+                        atomic_bytes(DATA / "weather" / "gfs-wind.npy", _npy(np.stack((u10, v10), axis=-1).astype(np.float16)))
+                    except Exception as error:  # optional: never a failure
+                        print(f"10 m wind not fetched for the cached cycle: {error}", file=sys.stderr, flush=True)
             else:
                 fields = {name: decode_grib(download(base, limit=10_000_000, byte_range=span), candidate) for name, span in ranges.items()}
                 # Extinction for a mixed ice/liquid column; do not render thin
@@ -1671,9 +1678,11 @@ def weather():
             # The cycle's 10 m wind, for the renderer's sea roughness
             # (wind.bgra, named in the manifest as wind_texture).
             wind_meta = {}
+            wind = None
             try:
                 wind = np.load(DATA / "weather" / "gfs-wind.npy").astype(np.float32)
                 if wind.shape != (720, 1440, 2):
+                    wind = None
                     raise ValueError("cached wind malformed")
                 wind_asset = preview(generation, "wind", wind_texels(wind[..., 0], wind[..., 1]))
                 wind_meta = {"wind_texture": str(generation / wind_asset["file"]), "wind_sha256": wind_asset["sha256"],
@@ -1758,17 +1767,32 @@ def weather():
                             atomic_json(generation / "clouds-detail.bc4.json", detail_meta)
                     except Exception as error:  # imagery is an enhancement, never a failure
                         print(f"observed cloud structure unavailable, noise stays: {error}", file=sys.stderr, flush=True)
-                # Today's snow on land and ice on lakes (NOAA IMS 1 km,
-                # snow_cover.py), read by the renderer beside the clouds
-                # (<clouds>-snow.bgra); without it the ground keeps its season.
+                # The surface's state today, read by the renderer beside the
+                # clouds (<clouds>-snow.bgra): snow on land and ice on lakes
+                # (NOAA IMS 1 km, snow_cover.py; without it the ground keeps
+                # its season) and how fast the wind blows over the sea
+                # (surface_state.py; without it the sea keeps one roughness).
+                surface = None
                 if not os.environ.get("EARTH_NATIVE_NO_SNOW"):
                     try:
                         import snow_cover
-                        snow, _snow_utc = snow_cover.build(now, download, DATA / "weather",
+                        surface, _snow_utc = snow_cover.build(now, download, DATA / "weather",
                             log=lambda message: print(message, file=sys.stderr, flush=True))
-                        preview(generation, "clouds-snow", snow[:, :, :3], alpha=snow[:, :, 3])
                     except Exception as error:  # an enhancement, never a failure
                         print(f"IMS snow unavailable, the ground keeps its season: {error}", file=sys.stderr, flush=True)
+                if wind is not None:
+                    try:
+                        import surface_state
+                        if surface is None:
+                            surface = np.zeros((CLOUD_SIZE[1], CLOUD_SIZE[0], 4), np.uint8)
+                            surface[..., 3] = 255
+                        else:
+                            surface = surface.copy()
+                        surface[..., 2] = surface_state.wind_channel(wind[..., 0], wind[..., 1], CLOUD_SIZE)
+                    except Exception as error:  # an enhancement, never a failure
+                        print(f"sea wind not packed, the sea keeps one roughness: {error}", file=sys.stderr, flush=True)
+                if surface is not None:
+                    preview(generation, "clouds-snow", surface[:, :, :3], alpha=surface[:, :, 3])
                 clouds_meta = {"clouds_texture": str(generation / clouds_asset["file"]), "clouds_sha256": clouds_asset["sha256"],
                                "clouds_unix_utc": clouds_utc, "clouds_source": "NOAA-NESDIS-GMGSI-VIS-LW+GFS",
                                "clouds_carried_seconds": int(round(carried)),

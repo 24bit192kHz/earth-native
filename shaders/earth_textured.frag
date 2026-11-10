@@ -469,8 +469,10 @@ float solar_visibility(vec3 p) {
     return clamp(1.0 - covered / (a * a), 0.0, 1.0);
 }
 
-float cox_munk_glint(vec3 normal, vec3 light, vec3 ray) {
-    const float slope_variance = 0.003 + 0.00512 * 7.0;
+// Cox and Munk (1954): the sea's slopes spread as 0.003 + 0.00512 x the wind
+// speed (m/s), so a calm sea mirrors the Sun small and bright and a rough
+// one wide and dim.
+float cox_munk_glint(vec3 normal, vec3 light, vec3 ray, float slope_variance) {
     vec3 h = normalize(light - ray);
     float nh = max(dot(normal, h), 1.0e-3);
     float nh2 = nh * nh;
@@ -1555,6 +1557,9 @@ void main() {
         float sun_shadow = 1.0 - 0.9 * pow(cloud_shadow, 1.6);
 
         vec3 albedo = mix(vec3(dot(day_material.rgb, vec3(0.2126, 0.7152, 0.0722))), day_material.rgb, surface_saturation);
+        // Wind 10 m over the sea, m/s: Cox and Munk's mean until today's
+        // is read below.
+        float sea_wind = 7.0;
         // Open ocean: Blue Marble paints water a flat, too-dark fill. Use
         // Case-1 water-leaving reflectance averaged over the sRGB colour
         // bands (single wavelengths, Rrs 443/555/670 x pi, made it 1.7x too
@@ -1582,7 +1587,16 @@ void main() {
         // prairie. IMS lake and coastal ice (G) covers the Great Lakes,
         // Ladoga and the Caspian that the 10 km sea-ice product leaves open.
         if (live_snow()) {
-            vec2 white = textureGrad(snow_cover, map_uv, map_dx, map_dy).rg;
+            vec3 surface_state = textureGrad(snow_cover, map_uv, map_dx, map_dy).rgb;
+            vec2 white = surface_state.rg;
+            // B: today's wind over the sea (pipeline/surface_state.py), 0
+            // where not known. Whitecaps cover 2.95e-6 U^3.52 of the water
+            // (Monahan and O'Muircheartaigh 1980) and reflect 0.22 (Koepke
+            // 1984): nothing at 7 m/s, +0.01 at 15, +0.025 at 20.
+            if (surface_state.b > 0.0) {
+                sea_wind = (surface_state.b * 255.0 - 1.0) * (30.0 / 254.0);
+                albedo += water * (0.22 * 2.95e-6) * pow(sea_wind, 3.52);
+            }
             float bright = smoothstep(0.006, 0.06, dot(albedo, vec3(0.2126, 0.7152, 0.0722)));
             // Trees are dark and green ((g-r)/(g+r) +0.1..+0.4 over taiga,
             // boreal Canada, Scandinavia and Alpine forest). Shadowed rock
@@ -1631,7 +1645,7 @@ void main() {
         // where one 7 m/s everywhere drew a smooth even glow. The clouds'
         // 1/f^2 fractal stretched 4:1 along the mostly zonal winds (tiles
         // ~500 by 125 km, read ~4 km fine); isotropic it read as haze.
-        // (Varying the Cox-Munk slope variance itself cost 8 more registers.)
+        // The wind itself (sea_wind, 25 km cells) sets the glint's width.
         float calm = 1.0;
         if (water > 0.0) {
             // Mip 2 of the 256 texel fractal: four levels down in the 1024
@@ -1655,7 +1669,8 @@ void main() {
         // takes it all, a dark hole in the glint as in the footage. The
         // camera's saturation tinted a white glint peach; footage shows it
         // silver under a high Sun.
-        vec3 glint = cox_munk_glint(normal, sun, ray) * sun_beam * ((1.0 - cloud_shadow) * calm);
+        float slope_variance = 0.003 + 0.00512 * sea_wind;
+        vec3 glint = cox_munk_glint(normal, sun, ray, slope_variance) * sun_beam * ((1.0 - cloud_shadow) * calm);
         glint = mix(vec3(dot(glint, vec3(0.2126, 0.7152, 0.0722))), glint, 0.75);
         ground += water * (glint + fresnel * sky * (1.0 + 1.5 * (1.0 - view_cos)));
         // Light the ground reflects and the air then scatters forward still
@@ -1680,7 +1695,7 @@ void main() {
         float lamps_on = 1.0 - smoothstep(-0.05, 0.02, lamps_mu);
         vec3 night_light = NIGHT_TINT * night_gain(mu_sun);
         ground += albedo * (moon_beam * max(dot(shading_normal, moon), 0.0) + NIGHT_SKY_IRRADIANCE) * night_light;
-        ground += water * cox_munk_glint(normal, moon, ray) * moon_beam * night_light;
+        ground += water * cox_munk_glint(normal, moon, ray, slope_variance) * moon_beam * night_light;
         // Lights are hidden by daylight at any exposure; skip the fetches.
         if (night > 0.0) {
             // Black Marble lights are grayscale radiance; colour them by lamp
