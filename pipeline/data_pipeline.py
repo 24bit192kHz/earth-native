@@ -1770,28 +1770,41 @@ def weather():
                 # The surface's state today, read by the renderer beside the
                 # clouds (<clouds>-snow.bgra): snow on land and ice on lakes
                 # (NOAA IMS 1 km, snow_cover.py; without it the ground keeps
-                # its season) and how fast the wind blows over the sea
-                # (surface_state.py; without it the sea keeps one roughness).
-                surface = None
+                # its season), how fast the wind blows over the sea (without
+                # it the sea keeps one roughness) and how much of the summer
+                # green is gone (surface_state.py; without the monthly NDVI
+                # of vegetation_climatology.py the land stays as mapped).
+                surface, known = None, False
                 if not os.environ.get("EARTH_NATIVE_NO_SNOW"):
                     try:
                         import snow_cover
                         surface, _snow_utc = snow_cover.build(now, download, DATA / "weather",
                             log=lambda message: print(message, file=sys.stderr, flush=True))
+                        surface, known = surface.copy(), True
                     except Exception as error:  # an enhancement, never a failure
                         print(f"IMS snow unavailable, the ground keeps its season: {error}", file=sys.stderr, flush=True)
+                if surface is None:
+                    surface = np.zeros((CLOUD_SIZE[1], CLOUD_SIZE[0], 4), np.uint8)
+                    surface[..., 3] = 255
                 if wind is not None:
                     try:
                         import surface_state
-                        if surface is None:
-                            surface = np.zeros((CLOUD_SIZE[1], CLOUD_SIZE[0], 4), np.uint8)
-                            surface[..., 3] = 255
-                        else:
-                            surface = surface.copy()
                         surface[..., 2] = surface_state.wind_channel(wind[..., 0], wind[..., 1], CLOUD_SIZE)
+                        known = True
                     except Exception as error:  # an enhancement, never a failure
                         print(f"sea wind not packed, the sea keeps one roughness: {error}", file=sys.stderr, flush=True)
-                if surface is not None:
+                try:
+                    months = np.fromfile(DATA / "climate" / "ndvi-monthly.u8", np.uint8)
+                    if months.size != 12 * 720 * 1440:
+                        raise ValueError("ndvi-monthly.u8 is not 12 x 720 x 1440 bytes")
+                    import surface_state
+                    surface[..., 3] = surface_state.season_channel(months.reshape(12, 720, 1440), now.timetuple().tm_yday, CLOUD_SIZE)
+                    known = True
+                except FileNotFoundError:
+                    pass                        # not built: the land stays as mapped
+                except Exception as error:      # an enhancement, never a failure
+                    print(f"season not packed, the land stays as mapped: {error}", file=sys.stderr, flush=True)
+                if known:
                     preview(generation, "clouds-snow", surface[:, :, :3], alpha=surface[:, :, 3])
                 clouds_meta = {"clouds_texture": str(generation / clouds_asset["file"]), "clouds_sha256": clouds_asset["sha256"],
                                "clouds_unix_utc": clouds_utc, "clouds_source": "NOAA-NESDIS-GMGSI-VIS-LW+GFS",

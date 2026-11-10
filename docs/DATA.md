@@ -260,6 +260,22 @@ or more and infrared below. 0 marks texels without imagery (beyond 72° of
 latitude, outside the disks, a satellite that was down), where the renderer
 keeps its noise. `EARTH_NATIVE_NO_CLOUD_DETAIL=1` skips the step.
 
+**The surface today.** `clouds-snow.bgra` beside the cover (4096×2048)
+carries four things, each optional (`pipeline/snow_cover.py`,
+`pipeline/surface_state.py`): R snow on land and G ice on lakes from the
+daily NOAA IMS 1 km map; B the GFS wind 10 m over the sea
+(1 + speed / 30 m/s × 254; 0 = not known), which sets the width of the
+sunglint; A the season (255 − 254 × the share of the place's summer green
+that is gone today; 255 = the ground map as it is). The season needs the
+monthly greenness of the land, built once (36 frames from NASA GIBS, about
+two minutes, 12 MB):
+
+```sh
+python pipeline/vegetation_climatology.py      # <data>/climate/ndvi-monthly.u8
+```
+
+Without that file the land keeps the one season of the ground map.
+
 **Street-lamp mix.** `assets/lamp-mix.bgra` (512×256, 0.7°, compiled into the
 binary) holds, per country for 2016-2020 (the era of the ISS night
 photographs the look follows), the share of street lighting that is

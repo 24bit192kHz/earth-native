@@ -38,6 +38,54 @@ class SurfaceStateTests(unittest.TestCase):
         self.assertGreater(big[1000, 4095], 20.0)
         self.assertLess(big[1000, 4090], 1.0)
 
+    @staticmethod
+    def months(by_month):
+        """Twelve maps holding one NDVI each (None: no data)."""
+        months = np.zeros((12, 720, 1440), np.uint8)
+        for month, ndvi in enumerate(by_month):
+            if ndvi is not None:
+                months[month] = 1 + round(ndvi * 254)
+        return months
+
+    def test_the_season_is_the_share_of_the_summer_green_that_is_gone(self):
+        # A northern field: bare until April, full in July, bare again by November.
+        year = [0.15, 0.15, 0.2, 0.3, 0.6, 0.8, 0.9, 0.85, 0.6, 0.3, 0.15, 0.15]
+        months = self.months(year)
+        size = (4096, 2048)
+        july = surface_state.season_channel(months, 198, size)        # the middle of July
+        self.assertEqual(july.shape, (2048, 4096))
+        self.assertEqual(july.dtype, np.uint8)
+        # At its greenest nothing is gone: 255, which is also what textures
+        # written before this channel hold.
+        self.assertGreaterEqual(int(july.min()), 254)
+        december = surface_state.season_channel(months, 349, size)    # 15 December
+        self.assertEqual(int(december.max()), 1)                      # all of it gone
+        # Mid-October: NDVI 0.3 against 0.9, green share 0.2 of 1: 0.8 gone.
+        october = surface_state.season_channel(months, 288, size)
+        self.assertAlmostEqual((255 - int(october[1000, 2000])) / 254, 0.8, delta=0.02)
+        # Half way from mid-October to mid-November: NDVI 0.225, 0.9 gone.
+        later = surface_state.season_channel(months, 303, size)
+        self.assertAlmostEqual((255 - int(later[1000, 2000])) / 254, 0.9, delta=0.02)
+
+    def test_deserts_evergreens_and_cells_without_data_keep_the_map(self):
+        size = (4096, 2048)
+        for year in ([0.12] * 12,                    # desert: never green
+                     [0.85] * 12,                    # rainforest: always green
+                     [None] * 12):                   # the sea
+            channel = surface_state.season_channel(self.months(year), 349, size)
+            self.assertEqual(int(channel.min()), 255, year)
+        # A cell measured only in summer (polar night in winter) is dormant then.
+        year = [None, None, None, 0.2, 0.5, 0.7, 0.7, 0.5, 0.2, None, None, None]
+        self.assertEqual(int(surface_state.season_channel(self.months(year), 1, size).max()), 1)
+
+    def test_ndvi_is_read_between_the_middles_of_the_months(self):
+        months = self.months([0.1 * (month % 2) for month in range(12)])   # 0, 0.1, 0, 0.1 ...
+        self.assertAlmostEqual(float(surface_state.ndvi_on(months, 15.2)[0, 0]), 0.0, delta=0.003)
+        self.assertAlmostEqual(float(surface_state.ndvi_on(months, 15.2 + 30.4375)[0, 0]), 0.1, delta=0.003)
+        self.assertAlmostEqual(float(surface_state.ndvi_on(months, 15.2 + 15.22)[0, 0]), 0.05, delta=0.003)
+        # Early January lies between December and January.
+        self.assertAlmostEqual(float(surface_state.ndvi_on(months, 1)[0, 0]), 0.1 * 14.2 / 30.4375, delta=0.004)
+
 
 if __name__ == "__main__":
     unittest.main()

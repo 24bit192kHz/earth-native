@@ -182,6 +182,22 @@ lunar shadow falls over Mexico and Texas as in the DSCOVR/EPIC image of that day
   into the diffuse sky. Without the feed, the climatology is used.
 - **Solar eclipses:** the exact area overlap of the solar and lunar discs as
   seen from every surface/cloud point dims direct light and skylight.
+- **Seasons:** the sharp ground map is one cloudless composite, green all
+  year. With the monthly MODIS NDVI climatology installed
+  (`pipeline/vegetation_climatology.py`), the weather job sends, per 0.25°
+  cell, the share of the place's summer green that is gone today: the green
+  share of the ground is read linearly from NDVI between 0.15 (no green
+  leaves) and 0.90 (closed canopy), and the share gone is 1 − today's /
+  the greenest month's. The shader turns the map's green texels (by
+  (G − R) / (G + R), 0 to 0.2) toward what is left without leaves: dry
+  grass and stubble reflect about 3.2, 1.5 and 2.2 times a green field's
+  red, green and blue, bare branches and litter 2.2, 1.0 and 1.5 times a
+  canopy's (bright texels take the first, dark ones the second). Rock, soil
+  and towns keep their colour. Snow lowers NDVI as well and reads as fully
+  dormant, which is what lies under it; evergreen conifers are browned with
+  the rest there (a known error, mostly under the snow layer). Texels the
+  map shows brown (a dry-season mosaic) are not turned green in their wet
+  season. The season is today's, also when the scene's clock is moved.
 - **Surface:** NASA Blue Marble Next Generation at 500 m, the current
   month's composite (snow and vegetation follow the season; the nearest
   baked month stands in), streamed as a 65536×32768 BC7 virtual texture
@@ -736,7 +752,8 @@ light as a two-stream correction (plane-parallel; the haze over clouds is the
 climatology), aerosol sampled once per ray
 (the Sun's path uses the tables' climatology), a static surface composite
 (today's snow and lake ice are drawn from NOAA IMS while the weather feed
-runs; vegetation keeps the map's season), clouds as one 5.5 km shell
+runs; vegetation follows a monthly climatology by one scalar per 0.25° cell),
+clouds as one 5.5 km shell
 (a ray-marched volume only where a pixel is finer than 130 m), cloud relief
 from derivatives with one self-shadow step toward the Sun (no shadows cast
 from cloud to cloud or by terrain), refraction of the sky only (the ground

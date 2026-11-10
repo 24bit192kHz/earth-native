@@ -1587,7 +1587,7 @@ void main() {
         // prairie. IMS lake and coastal ice (G) covers the Great Lakes,
         // Ladoga and the Caspian that the 10 km sea-ice product leaves open.
         if (live_snow()) {
-            vec3 surface_state = textureGrad(snow_cover, map_uv, map_dx, map_dy).rgb;
+            vec4 surface_state = textureGrad(snow_cover, map_uv, map_dx, map_dy);
             vec2 white = surface_state.rg;
             // B: today's wind over the sea (pipeline/surface_state.py), 0
             // where not known. Whitecaps cover 2.95e-6 U^3.52 of the water
@@ -1598,12 +1598,23 @@ void main() {
                 albedo += water * (0.22 * 2.95e-6) * pow(sea_wind, 3.52);
             }
             float bright = smoothstep(0.006, 0.06, dot(albedo, vec3(0.2126, 0.7152, 0.0722)));
+            float green = (albedo.g - albedo.r) / max(albedo.g + albedo.r, 1e-4);
             // Trees are dark and green ((g-r)/(g+r) +0.1..+0.4 over taiga,
             // boreal Canada, Scandinavia and Alpine forest). Shadowed rock
             // and dark bare ground (Tibet: -1..0) take the snow; darkness
             // alone read every dark 0.3 km texel as forest and peppered
             // snowfields with black dots.
-            float trees = (1.0 - bright) * smoothstep(0.0, 0.12, (albedo.g - albedo.r) / max(albedo.g + albedo.r, 1e-4));
+            float trees = (1.0 - bright) * smoothstep(0.0, 0.12, green);
+            // A: the season. The map is one cloudless composite, green all
+            // year; 1 - A is the share of the place's summer green that is
+            // gone today (monthly MODIS NDVI, pipeline/surface_state.py; 0
+            // where not known). Its green texels turn toward what is left
+            // when the leaves are: dry grass and stubble reflect about 3.2,
+            // 1.5 and 2.2 times a green field's red, green and blue, bare
+            // branches and litter 2.2, 1.0 and 1.5 times a canopy's. Rock,
+            // soil and towns (not green in the map) stay as they are.
+            albedo *= 1.0 + (mix(vec3(2.2, 1.0, 1.5), vec3(3.2, 1.5, 2.2), bright) - 1.0)
+                * ((1.0 - surface_state.a) * smoothstep(0.0, 0.2, green) * (1.0 - water));
             float rank = (1.0 - trees) * (0.5 + 0.5 * bright);
             float threshold = 1.0 - white.r;
             float lying = mix(smoothstep(threshold - 0.5, threshold + 0.5, rank), 1.0, white.r * white.r);
