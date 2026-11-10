@@ -1705,7 +1705,11 @@ void main() {
         float lamps_mu = lamp_mu(mu_sun, sun_visible);
         float lamps_on = 1.0 - smoothstep(-0.05, 0.02, lamps_mu);
         vec3 night_light = NIGHT_TINT * night_gain(mu_sun);
-        ground += albedo * (moon_beam * max(dot(shading_normal, moon), 0.0) + NIGHT_SKY_IRRADIANCE) * night_light;
+        // The moonlit sky lights the ground as the sunlit sky does by day
+        // (the same table): a tenth of the direct light under a high Moon,
+        // half of it under a low one, and all there is in a shadow.
+        vec3 moon_sky = sky_irradiance_at(r_ground, mu_moon) * moon_irradiance;
+        ground += albedo * (moon_beam * max(dot(shading_normal, moon), 0.0) + moon_sky + NIGHT_SKY_IRRADIANCE) * night_light;
         ground += water * cox_munk_glint(normal, moon, ray, slope_variance) * moon_beam * night_light;
         // Lights are hidden by daylight at any exposure; skip the fetches.
         if (night > 0.0) {
@@ -1873,7 +1877,8 @@ void main() {
             cloud_day += (exp(above_forward / max(view_mu, 0.2)) - 1.0)
                 * (cloud_day - GROUND_HAZE_ALBEDO * (cloud_sun * max(cloud_mu, 0.0) + cloud_sky));
             vec3 cloud_colour = cloud_day
-                + cloud_albedo * (cloud_moon * moon_factor + NIGHT_SKY_IRRADIANCE)
+                + cloud_albedo * (cloud_moon * moon_factor + NIGHT_SKY_IRRADIANCE
+                    + sky_light * sky_irradiance_at(r_cloud, cloud_moon_mu) * moon_irradiance)
                     * NIGHT_TINT * night_gain(cloud_mu);
             if (cloud_night > 0.0) {
                 // Thunderstorm lightning as seen from orbit: the flash lights the
