@@ -32,6 +32,11 @@ pub struct WeatherState {
     /// OSI SAF sea-ice concentration day packed into G of the cloud texture.
     #[serde(default)]
     pub sea_ice_unix_utc: i64,
+    /// Where the storms' flashes come from: observed by the GOES lightning
+    /// mappers inside their view, placed by the model elsewhere (older
+    /// manifests do not say: the model alone).
+    #[serde(default)]
+    pub lightning: Option<String>,
 }
 
 impl WeatherState {
@@ -225,7 +230,7 @@ mod tests {
             valid_unix_utc: 100000, aurora_unix_utc: 0,
             texture: PathBuf::new(), sha256: "a".repeat(64), width: 1440, height: 720,
             clouds_texture: Some(PathBuf::from("unused-clouds")), clouds_sha256: None,
-            clouds_unix_utc: 100000, aerosol_unix_utc: 100000, sea_ice_unix_utc: 100000,
+            clouds_unix_utc: 100000, aerosol_unix_utc: 100000, sea_ice_unix_utc: 100000, lightning: None,
         }
     }
 
@@ -316,7 +321,7 @@ mod tests {
     fn live_clouds_need_both_texture_and_checksum() {
         let mut state = WeatherState { source: "NOAA-GFS".into(), kind: "model-analysis".into(),
             valid_unix_utc: 100000, aurora_unix_utc: 0, texture: PathBuf::new(), sha256: "a".repeat(64), width: 1440, height: 720,
-            clouds_texture: None, clouds_sha256: None, clouds_unix_utc: 0, aerosol_unix_utc: 0, sea_ice_unix_utc: 0 };
+            clouds_texture: None, clouds_sha256: None, clouds_unix_utc: 0, aerosol_unix_utc: 0, sea_ice_unix_utc: 0, lightning: None };
         assert!(state.verify_clouds().is_ok(), "no live clouds is valid");
         state.clouds_texture = Some(PathBuf::from("/nonexistent/clouds.bgra"));
         assert!(state.verify_clouds().is_err(), "an unchecked cloud texture must be rejected");
@@ -329,7 +334,7 @@ mod tests {
     fn weather_age_does_not_disguise_stale_or_future_data() {
         let state = WeatherState { source: "NOAA-GFS".into(), kind: "model-analysis".into(),
             valid_unix_utc: 100000, aurora_unix_utc: 0, texture: PathBuf::new(), sha256: "a".repeat(64), width: 1440, height: 720,
-            clouds_texture: None, clouds_sha256: None, clouds_unix_utc: 0, aerosol_unix_utc: 0, sea_ice_unix_utc: 0 };
+            clouds_texture: None, clouds_sha256: None, clouds_unix_utc: 0, aerosol_unix_utc: 0, sea_ice_unix_utc: 0, lightning: None };
         assert!(state.validate().is_ok());
         assert_eq!(state.age_label(100000 + 6 * 3600), "current-model");
         assert_eq!(state.age_label(100000 + 19 * 3600), "stale");

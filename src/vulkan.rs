@@ -2729,8 +2729,10 @@ impl Renderer {
         let [gpu_cloud_ms, gpu_star_ms, gpu_earth_ms, gpu_post_ms] = self.gpu_stage_ms();
         let gpu_total_ms = gpu_cloud_ms + gpu_star_ms + gpu_earth_ms + gpu_post_ms;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
-        let weather = self.weather.as_ref().map(|state| format!("{} weather_utc={} weather_age_hours={:.1} aurora=NOAA-OVATION aurora_utc={} lightning=simulated",
-            state.age_label(now), state.valid_unix_utc, (now - state.valid_unix_utc) as f64 / 3600.0, state.aurora_unix_utc)).unwrap_or_else(|| "unavailable".to_owned());
+        let weather = self.weather.as_ref().map(|state| format!("{} weather_utc={} weather_age_hours={:.1} aurora=NOAA-OVATION aurora_utc={} lightning={}",
+            state.age_label(now), state.valid_unix_utc, (now - state.valid_unix_utc) as f64 / 3600.0, state.aurora_unix_utc,
+            // One word: the status line is split on spaces.
+            state.lightning.as_deref().filter(|source| !source.is_empty() && !source.contains(char::is_whitespace)).unwrap_or("simulated"))).unwrap_or_else(|| "unavailable".to_owned());
         let textures = self.textures_label;
         let live = self.weather.as_ref().filter(|_| self.live_clouds_bound);
         let clouds = match live {
