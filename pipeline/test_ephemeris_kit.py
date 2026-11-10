@@ -59,3 +59,23 @@ def test_step_policy():
     assert kit.step_for(703, 8.71) == 1.0         # Titania
     assert kit.step_for(606, 15.95) == 4.0        # Titan
     assert kit.step_for(9999, 700.0) == 32.0      # an irregular moon
+
+
+def load_tests(loader, tests, pattern):
+    """Let `python -m unittest` run this module's pytest-style functions."""
+    import inspect
+    import tempfile
+    import unittest
+
+    suite = unittest.TestSuite()
+    for name, function in sorted(globals().items()):
+        if not name.startswith("test_") or not callable(function):
+            continue
+        if "tmp_path" in inspect.signature(function).parameters:
+            def run(function=function):
+                with tempfile.TemporaryDirectory() as directory:
+                    function(Path(directory))
+        else:
+            run = function
+        suite.addTest(unittest.FunctionTestCase(run, description=name))
+    return suite

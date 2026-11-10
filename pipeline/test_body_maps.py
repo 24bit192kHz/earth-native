@@ -138,3 +138,23 @@ def test_chroma_compression_keeps_the_mean_and_shrinks_the_swing():
     after = out[:, :, 0].max() / out[:, :, 0].min()
     assert abs(after - before ** 0.5) < 1e-3
     assert out[:, :, 1].max() == 1.0
+
+
+def load_tests(loader, tests, pattern):
+    """Let `python -m unittest` run this module's pytest-style functions."""
+    import inspect
+    import tempfile
+    import unittest
+
+    suite = unittest.TestSuite()
+    for name, function in sorted(globals().items()):
+        if not name.startswith("test_") or not callable(function):
+            continue
+        if "tmp_path" in inspect.signature(function).parameters:
+            def run(function=function):
+                with tempfile.TemporaryDirectory() as directory:
+                    function(Path(directory))
+        else:
+            run = function
+        suite.addTest(unittest.FunctionTestCase(run, description=name))
+    return suite
