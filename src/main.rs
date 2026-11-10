@@ -384,6 +384,17 @@ fn serve(debug_screenshots: bool) -> Result<(), Box<dyn std::error::Error>> {
     loop_handle.insert_source(Timer::immediate(), |_, _, app| {
         TimeoutAction::ToDuration(app.visibility_tick())
     })?;
+    // And at once when Hyprland says a workspace, a window or a fullscreen
+    // state changed: a wallpaper coming into view must not sit on an old
+    // frame until the next poll.
+    let (compositor_changed, compositor_events) = calloop::channel::channel::<()>();
+    if wayland::watch_compositor_events(move || compositor_changed.send(()).is_ok()) {
+        loop_handle.insert_source(compositor_events, |event, _, app| {
+            if let calloop::channel::Event::Msg(()) = event {
+                app.compositor_changed();
+            }
+        })?;
+    }
 
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         while !app.stopping() {

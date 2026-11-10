@@ -98,8 +98,11 @@ once a second, and five one-pixel probe surfaces per window, asked through
 window from a see-through one. An output is drawn whole, as a set of
 rectangles (the scissor of every pass), or not at all. Covered parts are
 refreshed once a second so a window that moves away uncovers a current
-picture; under a fullscreen window nothing is drawn. Other compositors keep
-drawing whole frames. `EARTH_NATIVE_DRAW_HIDDEN=1` turns it off;
+picture; under a fullscreen window nothing is drawn. The moment Hyprland
+reports a workspace, window or fullscreen change on its event socket, every
+output is drawn whole again (`wake_ms` in `status` is how long that frame
+took to come), so a wallpaper switched to is live at once. Other compositors
+keep drawing whole frames. `EARTH_NATIVE_DRAW_HIDDEN=1` turns it off;
 `earth-native status` reports `hidden_outputs` and `drawn_share` per output.
 
 Whole-card power from `nvidia-smi` (RTX 3080 Ti, 3440×1440 at 240 Hz plus

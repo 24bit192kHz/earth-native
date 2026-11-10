@@ -64,6 +64,14 @@ mod layer_fade;
 mod travel;
 mod visibility;
 
+/// Calls `changed` (from another thread) whenever Hyprland reports that a
+/// workspace, a window or a fullscreen state changed, until it returns
+/// false. False when there is nothing to watch: another compositor, or
+/// EARTH_NATIVE_DRAW_HIDDEN set (every frame is then drawn whole anyway).
+pub fn watch_compositor_events(changed: impl Fn() -> bool + Send + 'static) -> bool {
+    std::env::var_os("EARTH_NATIVE_DRAW_HIDDEN").is_none() && hypr_ipc::watch_events(changed)
+}
+
 // The idle cadence's ceiling (IDLE_MIN_INTERVAL), as a rate: only the tests name it.
 #[cfg(test)]
 const IDLE_FRAME_RATE: u32 = 15;
@@ -370,6 +378,15 @@ pub struct NativeApp {
     visibility: visibility::Visibility,
     /// A window uncovered the wallpaper: draw before the frame timer fires.
     render_wake: bool,
+    /// Hyprland reported a change: when (until the next frame is drawn),
+    /// when its window list was last read for one, and when to read it
+    /// again after a burst of events.
+    wake_asked: Option<Instant>,
+    compositor_polled: Option<Instant>,
+    compositor_repoll: Option<Instant>,
+    /// How long the last such frame took to come, and how many events came.
+    last_wake_ms: f32,
+    compositor_events: u64,
     /// Every output has been wholly covered since then.
     covered_since: Option<Instant>,
     camera: OrbitCamera,
@@ -506,6 +523,11 @@ impl NativeApp {
             layer_fade: layer_fade::LayerFadeWatch::new(now),
             visibility: visibility::Visibility::new(now),
             render_wake: false,
+            wake_asked: None,
+            compositor_polled: None,
+            compositor_repoll: None,
+            last_wake_ms: 0.0,
+            compositor_events: 0,
             covered_since: None,
             camera: OrbitCamera::new(SCENE_EARTH_RADIUS),
             moon_camera: moon_orbit_camera(),
@@ -625,6 +647,26 @@ impl NativeApp {
             self.render_wake = true;
         }
         wait
+    }
+
+    /// Hyprland reported that a workspace, a window or a fullscreen state
+    /// changed (wayland/hypr_ipc.rs): the wallpaper may have come into view.
+    /// Draw whole frames from now and read the window list again, at once.
+    pub fn compositor_changed(&mut self) {
+        let now = Instant::now();
+        self.compositor_events += 1;
+        self.wake_asked.get_or_insert(now);
+        self.visibility.nudge(now);
+        // One switch sends several events: read the list for the first,
+        // and once more when the burst is over.
+        if self.compositor_polled.is_none_or(|at| now.duration_since(at) >= Duration::from_millis(30)) {
+            self.compositor_polled = Some(now);
+            let _ = self.visibility_tick();
+        } else {
+            self.compositor_repoll = Some(now + Duration::from_millis(40));
+        }
+        self.dirty = true;
+        self.render_wake = true;
     }
 
     /// A probe showed through since the last frame: main.rs draws at once.
@@ -925,6 +967,11 @@ impl NativeApp {
             return Ok(());
         }
         let now = Instant::now();
+        if self.compositor_repoll.is_some_and(|due| now >= due) {
+            self.compositor_repoll = None;
+            self.visibility.nudge(now);
+            let _ = self.visibility_tick();
+        }
         self.restore_stranded_layers(now);
         if self.layout_dirty {
             self.update_desktop_layout();
@@ -1231,6 +1278,9 @@ impl NativeApp {
         // EARTH_NATIVE_CONTINUOUS=1 disables the motion gate, so a pinned
         // scene keeps rendering: a steady GPU benchmark for A/B work.
         let still_dirty = self.renderer.render(uniforms)? || continuous_rendering();
+        if let Some(asked) = self.wake_asked.take() {
+            self.last_wake_ms = asked.elapsed().as_secs_f32() * 1000.0;
+        }
         for (id, view) in &views {
             if *view != crate::vulkan::OutputView::Hidden {
                 self.visibility.drew(*id, *view == crate::vulkan::OutputView::Full, render_started);
@@ -1833,7 +1883,7 @@ impl NativeApp {
             }
         };
         format!(
-            "ok running outputs={} configured={} control={} view={} exposure_ev={:.2} night_ev={:.2} iss={} iss_tle_epoch={} iss_tle_age_hours={:.1} fps={} measured_fps={} frame_ms={:.2} motion_px_s={:.0} {} {}",
+            "ok running outputs={} configured={} control={} view={} exposure_ev={:.2} night_ev={:.2} iss={} iss_tle_epoch={} iss_tle_age_hours={:.1} fps={} measured_fps={} frame_ms={:.2} motion_px_s={:.0} compositor_events={} wake_ms={:.1} {} {}",
             self.outputs.len(),
             self.x11.as_ref().map_or(self.layers.len(), x11::X11Parts::window_count),
             control,
@@ -1847,6 +1897,8 @@ impl NativeApp {
             if self.renderer.all_outputs_suspended() { 0 } else { self.frame_cadence.per_second(Instant::now()) },
             self.last_render_ms,
             self.motion_rate_px_per_s,
+            self.compositor_events,
+            self.last_wake_ms,
             self.renderer.status_fields(),
             self.celestial_detail_fields(),
         )

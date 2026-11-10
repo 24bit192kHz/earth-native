@@ -24,6 +24,15 @@
 //! once a second anyway (`REFRESH`), so the frame shown while a window slides
 //! away is at most that old.
 //!
+//! A probe answers only with a compositor frame and re-arms a tenth of a
+//! second later, and under a fullscreen window nothing is redrawn at all:
+//! a wallpaper coming into view sat on its last frame for a moment (up to
+//! a second, the frame minutes old). So Hyprland's event socket is listened
+//! to as well (`hypr_ipc::watch_events`): the moment a workspace, a window
+//! or a fullscreen state changes, every output is drawn whole again and the
+//! window list re-read (`nudge`); `status` reports the last such wake as
+//! `wake_ms`.
+//!
 //! Without Hyprland's socket or the presentation protocol every output is
 //! simply drawn whole, as before.
 
@@ -348,6 +357,23 @@ impl Visibility {
             .min();
         let poll = self.next_poll.saturating_duration_since(now);
         rearm.map_or(poll, |rearm| rearm.min(poll)).max(Duration::from_millis(5))
+    }
+
+    /// The compositor said a workspace, a window or a fullscreen state
+    /// changed (hypr_ipc's events): every output is drawn whole from now
+    /// until the probes have settled on the new layout, and the window list
+    /// is read at once. Without this a wallpaper coming into view stayed on
+    /// its last frame until a probe answered or the next poll (up to a
+    /// second, under a fullscreen window a frame minutes old).
+    pub(super) fn nudge(&mut self, now: Instant) {
+        if !self.active() {
+            return;
+        }
+        for watch in self.watches.values_mut() {
+            watch.changed = now;
+        }
+        self.next_poll = now;
+        self.wake = true;
     }
 
     /// The compositor's answer for one probe.
