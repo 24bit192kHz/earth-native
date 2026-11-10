@@ -969,12 +969,18 @@ vec3 aurora_emission(vec3 camera, vec3 ray, vec3 sun, float surface_hit) {
     // hundred km and needs ~10 samples; grazing limb rays keep 40.
     int steps = int(clamp(ceil((t1 - t0) * KM_PER_UNIT / 25.0), 10.0, 40.0));
     float dt = (t1 - t0) / float(steps);
-    // White-noise stratification fixed per pixel: step banding becomes fine
-    // grain. Drawn anew every frame (until 2026-11-07) the grain flickered
-    // at the wallpaper's 8 fps as black pixels in the band: of the change
-    // between two frames 1 s apart, ~2/3 was the jitter, not the aurora.
+    // Where along its step each sample sits: one offset for a 2x2 pixel
+    // quad (interleaved-gradient noise, fixed in place: drawn anew every
+    // frame, until 2026-11-07, it flickered at the wallpaper's 8 fps) and
+    // a quarter step more for each of the quad's four pixels. main() then
+    // takes the mean over the quad (aurora_quad_mean): together a march
+    // four times finer, at half the sharpness, which a glow does not need.
+    // One white-noise offset a pixel left the band visibly grainy.
     float time = frame.celestial_state.w;
-    float jitter = hash21(gl_FragCoord.xy * 0.713);
+    vec2 quad = floor(gl_FragCoord.xy * 0.5);
+    vec2 corner = gl_FragCoord.xy - 2.0 * quad - 0.5;
+    float jitter = fract(52.9829189 * fract(dot(quad, vec2(0.06711056, 0.00583715)))
+        + 0.5 * corner.x + 0.25 * corner.y);
     float pixel_angle = 2.0 * frame.projection_tangents.y / frame.canvas_rect.w;
     float step_km = dt * KM_PER_UNIT;
     vec3 emission = vec3(0.0);
@@ -1937,7 +1943,13 @@ void main() {
         }
     }
     float far_half = 0.5 + 0.5 * dot(transmittance, vec3(0.2126, 0.7152, 0.0722));
-    vec3 night_sky = aurora_display_gain() * aurora_emission(camera, ray, sun, earth_distance) * night_gain()
+    // The aurora as the mean of this pixel and its two neighbours in the
+    // 2x2 quad (each marched at another quarter-step offset): from the
+    // screen-space differences of a value all four pixels compute.
+    vec3 aurora = aurora_emission(camera, ray, sun, earth_distance);
+    vec2 quad_side = 1.0 - 2.0 * (gl_FragCoord.xy - 2.0 * floor(gl_FragCoord.xy * 0.5) - 0.5);
+    aurora = max(aurora + (dFdxFine(aurora) * quad_side.x + dFdyFine(aurora) * quad_side.y) * (1.0 / 3.0), vec3(0.0));
+    vec3 night_sky = aurora_display_gain() * aurora * night_gain()
         + night_airglow(camera, ray, sun, earth_distance, far_half)
         * (night_sky_gate(camera, sun) * airglow_display_gain(exposure));
     radiance += night_sky;
