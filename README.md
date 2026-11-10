@@ -28,14 +28,18 @@ driven by NASA imagery, live NOAA data and exact ephemerides.
   ([baked locally](docs/DATA.md#high-resolution-earth-500-m), ~3 GB per month).
 - **Real atmosphere.** Multiple scattering with published Rayleigh, ozone and
   aerosol constants in true sRGB colour bands: a blue limb, cyan haze, orange
-  twilight, Cox–Munk sunglint, moonlit clouds and night-side airglow. City
+  twilight, Cox–Munk sunglint, moonlit clouds and night-side airglow. The
+  Sun and the Moon flatten and linger on the limb as the air bends their
+  light. City
   lights, night clouds and aurora keep a night exposure of their own, so
   they show beside the daylit globe and under a sunrise.
 - **Live Earth.** Today's clouds from NOAA's geostationary mosaic, today's
   dust and smoke haze from NOAA GEFS-Aerosols, today's sea ice from EUMETSAT
-  OSI SAF, a volumetric **aurora** placed by NOAA's OVATION forecast, and
-  lightning on the thunderstorms the satellites see (the coldest cloud tops
-  where NOAA GFS has instability).
+  OSI SAF, today's snow from NOAA IMS, today's wind on the sea (it sets
+  the width of the sunglint), the season on the land (monthly MODIS
+  greenness), a volumetric **aurora** placed by NOAA's OVATION forecast, and
+  lightning where the GOES mappers saw flashes (elsewhere on the coldest
+  cloud tops where NOAA GFS has instability).
 - **The view from the ISS.** A camera riding the real ISS orbit with a
   window-camera look: auto exposure, a glowing Sun, bloom,
   vignetting and grain.
