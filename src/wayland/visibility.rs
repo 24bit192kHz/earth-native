@@ -573,10 +573,12 @@ pub(super) fn windows_on(monitors: &Value, clients: &Value, output: &str, origin
         return Vec::new();
     };
     let monitor_id = monitor.get("id").and_then(Value::as_i64);
-    let shown: Vec<i64> = ["activeWorkspace", "specialWorkspace"].iter()
+    // A workspace is known by its name: Hyprland 0.57 gives special
+    // workspaces no numeric id. An empty name is "no special workspace open".
+    let name_of = |workspace: &Value| workspace.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()).map(str::to_owned);
+    let shown: Vec<String> = ["activeWorkspace", "specialWorkspace"].iter()
         .filter_map(|key| monitor.get(key))
-        .filter(|workspace| workspace.get("name").and_then(Value::as_str).is_some_and(|name| !name.is_empty()))
-        .filter_map(|workspace| workspace.get("id").and_then(Value::as_i64))
+        .filter_map(name_of)
         .collect();
     let Some(clients) = clients.as_array() else {
         return Vec::new();
@@ -587,7 +589,7 @@ pub(super) fn windows_on(monitors: &Value, clients: &Value, output: &str, origin
             || client.get("monitor").and_then(Value::as_i64) != monitor_id {
             return None;
         }
-        let workspace = client.get("workspace").and_then(|workspace| workspace.get("id")).and_then(Value::as_i64)?;
+        let workspace = client.get("workspace").and_then(name_of)?;
         let pinned = client.get("pinned").and_then(Value::as_bool) == Some(true);
         if !pinned && !shown.contains(&workspace) {
             return None;
@@ -653,18 +655,20 @@ mod tests {
         assert_eq!(area(&free), 40 * 50);
     }
 
+    /// The shapes Hyprland 0.57 sends: a special workspace has a name and no
+    /// `id`, and a monitor without an open one has an empty name.
     fn desktop() -> (Value, Value) {
         let monitors = json!([
-            { "id": 0, "name": "DP-1", "activeWorkspace": { "id": 2, "name": "2" }, "specialWorkspace": { "id": 0, "name": "" } },
-            { "id": 1, "name": "DP-2", "activeWorkspace": { "id": 3, "name": "3" }, "specialWorkspace": { "id": -98, "name": "special:special" } },
+            { "id": 0, "name": "DP-1", "activeWorkspace": { "id": 2, "name": "2" }, "specialWorkspace": { "address": "", "type": "", "name": "" } },
+            { "id": 1, "name": "DP-2", "activeWorkspace": { "id": 3, "name": "3" }, "specialWorkspace": { "address": "special:special", "type": "special", "name": "special:special" } },
         ]);
         let clients = json!([
-            { "address": "0xa", "mapped": true, "hidden": false, "monitor": 1, "workspace": { "id": 3 }, "at": [1081, 785], "size": [1718, 1402], "fullscreen": 0, "pinned": false },
-            { "address": "0xb", "mapped": true, "hidden": false, "monitor": 1, "workspace": { "id": 4 }, "at": [1081, 785], "size": [818, 1402], "fullscreen": 0, "pinned": false },
-            { "address": "0xc", "mapped": true, "hidden": false, "monitor": 1, "workspace": { "id": -98 }, "at": [1995, 785], "size": [2524, 1402], "fullscreen": 0, "pinned": false },
-            { "address": "0xd", "mapped": true, "hidden": true, "monitor": 1, "workspace": { "id": 3 }, "at": [1081, 785], "size": [1718, 1402], "fullscreen": 0, "pinned": false },
-            { "address": "0xe", "mapped": true, "hidden": false, "monitor": 0, "workspace": { "id": 2 }, "at": [0, 0], "size": [1080, 2560], "fullscreen": 2, "pinned": false },
-            { "address": "0xf", "mapped": true, "hidden": false, "monitor": 1, "workspace": { "id": 3 }, "at": [1200, 800], "size": [40, 40], "fullscreen": 0, "pinned": false },
+            { "address": "0xa", "mapped": true, "hidden": false, "monitor": 1, "workspace": { "id": 3, "name": "3" }, "at": [1081, 785], "size": [1718, 1402], "fullscreen": 0, "pinned": false },
+            { "address": "0xb", "mapped": true, "hidden": false, "monitor": 1, "workspace": { "id": 4, "name": "4" }, "at": [1081, 785], "size": [818, 1402], "fullscreen": 0, "pinned": false },
+            { "address": "0xc", "mapped": true, "hidden": false, "monitor": 1, "workspace": { "type": "special", "name": "special:special" }, "at": [1995, 785], "size": [2524, 1402], "fullscreen": 0, "pinned": false },
+            { "address": "0xd", "mapped": true, "hidden": true, "monitor": 1, "workspace": { "id": 3, "name": "3" }, "at": [1081, 785], "size": [1718, 1402], "fullscreen": 0, "pinned": false },
+            { "address": "0xe", "mapped": true, "hidden": false, "monitor": 0, "workspace": { "id": 2, "name": "2" }, "at": [0, 0], "size": [1080, 2560], "fullscreen": 2, "pinned": false },
+            { "address": "0xf", "mapped": true, "hidden": false, "monitor": 1, "workspace": { "id": 3, "name": "3" }, "at": [1200, 800], "size": [40, 40], "fullscreen": 0, "pinned": false },
         ]);
         (monitors, clients)
     }
