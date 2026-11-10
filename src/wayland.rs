@@ -210,6 +210,18 @@ impl FrameCadence {
         }
         self.frames += 1;
     }
+
+    /// Frames a second as last measured, or as counted since when nothing
+    /// was drawn for two seconds (every output covered: the last measure
+    /// would stand for ever).
+    fn per_second(&self, now: Instant) -> u32 {
+        let elapsed = now.saturating_duration_since(self.window_started);
+        if elapsed >= Duration::from_secs(2) {
+            (self.frames as f64 / elapsed.as_secs_f64()).round() as u32
+        } else {
+            self.measured_per_second
+        }
+    }
 }
 
 const MEAN_SUN_DISTANCE_EARTH_RADII: f64 = ASTRONOMICAL_UNIT_KM / EARTH_EQUATORIAL_RADIUS_KM;
@@ -1832,7 +1844,7 @@ impl NativeApp {
             iss_tle_epoch,
             iss_tle_age_hours,
             self.current_frame_rate(),
-            if self.renderer.all_outputs_suspended() { 0 } else { self.frame_cadence.measured_per_second },
+            if self.renderer.all_outputs_suspended() { 0 } else { self.frame_cadence.per_second(Instant::now()) },
             self.last_render_ms,
             self.motion_rate_px_per_s,
             self.renderer.status_fields(),
@@ -3102,6 +3114,10 @@ mod tests {
         }
         cadence.record_render(start + Duration::from_millis(1000));
         assert_eq!(cadence.measured_per_second, 10);
+        // Still the measure a moment later; once nothing was drawn for a
+        // while (every output covered), what was counted since.
+        assert_eq!(cadence.per_second(start + Duration::from_millis(1500)), 10);
+        assert_eq!(cadence.per_second(start + Duration::from_secs(31)), 0);
     }
 
     #[test]

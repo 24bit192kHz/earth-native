@@ -1289,7 +1289,7 @@ impl NativeApp {
             "here": here,
             "next_event": next_event,
             "data": {"clouds": clouds_mode, "clouds_unix": weather.map(|w| w.0), "gfs_unix": weather.map(|w| w.1), "aurora_unix": weather.map(|w| w.2)},
-            "perf": {"fps": self.frame_cadence.measured_per_second, "gpu_ms": self.renderer.last_gpu_ms(), "exposure_ev": self.renderer.exposure_ev()},
+            "perf": {"fps": self.frame_cadence.per_second(Instant::now()), "gpu_ms": self.renderer.last_gpu_ms(), "exposure_ev": self.renderer.exposure_ev()},
         })
     }
 

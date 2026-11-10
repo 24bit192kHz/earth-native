@@ -2750,7 +2750,8 @@ impl Renderer {
         };
         format!("vt_tiles={} static_tiles={} suspended_outputs={} hidden_outputs={} drawn_share={} body={} quality={} hdr={} stars={} textures={textures} clouds={clouds} aerosol={aerosol} sea_ice={sea_ice} star_map=reference weather={weather} vt_vram_mb={:.1} channels={channels} gpu_ms={gpu_total_ms:.2}(star={gpu_star_ms:.2},earth={gpu_earth_ms:.2},post={gpu_post_ms:.2}) gpu_cloud_ms={gpu_cloud_ms:.2}", self.vt_wanted_tiles.0, self.vt_wanted_tiles.1, self.outputs.keys().filter(|id| self.suspended_outputs.contains(id)).count(),
             self.outputs.values().filter(|target| target.view == OutputView::Hidden).count(),
-            self.outputs.values().map(|target| format!("{:.3}", target.drawn_share)).collect::<Vec<_>>().join("/"),
+            // (A hidden output draws nothing, whatever its last frame covered.)
+            self.outputs.values().map(|target| format!("{:.3}", if target.view == OutputView::Hidden { 0.0 } else { target.drawn_share })).collect::<Vec<_>>().join("/"),
             self.current_body.name(), self.render_quality.name(), "swapchain-sdr", self.star_format, vt_bytes as f64 / (1024.0 * 1024.0))
     }
 
