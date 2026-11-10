@@ -2127,6 +2127,76 @@ impl SlowWaitTracker {
     }
 }
 
+/// How much of an output the next frame has to draw.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum OutputView {
+    /// Everything (also the state of an output nothing is known about).
+    #[default]
+    Full,
+    /// Only these rectangles (output pixels, x y width height): the rest
+    /// lies under opaque windows and keeps the last complete frame.
+    Region(Vec<[i32; 4]>),
+    /// Nothing can be seen: the frame is skipped.
+    Hidden,
+}
+
+/// EARTH_NATIVE_DEBUG_VIEW="x,y,w,h;x,y,w,h": every output redraws only
+/// these rectangles (output pixels) on most frames, whatever windows cover
+/// it. For tests of the partial frame: a still scene must come out exactly
+/// as when drawn whole, with no seam where fresh and kept pixels meet.
+fn forced_view() -> Option<&'static [[i32; 4]]> {
+    static VIEW: std::sync::OnceLock<Option<Vec<[i32; 4]>>> = std::sync::OnceLock::new();
+    VIEW.get_or_init(|| {
+        let text = env::var("EARTH_NATIVE_DEBUG_VIEW").ok()?;
+        let rects: Vec<[i32; 4]> = text.split(';').filter_map(|rect| {
+            let values: Vec<i32> = rect.split(',').filter_map(|value| value.trim().parse().ok()).collect();
+            <[i32; 4]>::try_from(values).ok()
+        }).collect();
+        (!rects.is_empty()).then_some(rects)
+    }).as_deref()
+}
+/// As on a desktop, where what windows cover is redrawn once a second.
+const FORCED_VIEW_WHOLE_EVERY: u32 = 30;
+
+/// More rectangles than this are drawn as their bounding box.
+const MAX_VIEW_RECTS: usize = 24;
+/// Drawn around each visible rectangle: the edge pixels' neighbours (bloom
+/// and the bilinear scene sampler read them) stay fresh as well.
+const VIEW_RECT_MARGIN_PX: i32 = 8;
+
+/// The scene-raster scissors of a partial frame: each visible rectangle,
+/// widened by the margin, clipped to `bounds` (scene pixels).
+fn view_scissors(rects: &[[i32; 4]], output: vk::Extent2D, scene: vk::Extent2D, bounds: vk::Rect2D) -> Vec<vk::Rect2D> {
+    let clip = |rect: vk::Rect2D| {
+        let left = rect.offset.x.max(bounds.offset.x);
+        let top = rect.offset.y.max(bounds.offset.y);
+        let right = (rect.offset.x + rect.extent.width as i32).min(bounds.offset.x + bounds.extent.width as i32);
+        let bottom = (rect.offset.y + rect.extent.height as i32).min(bounds.offset.y + bounds.extent.height as i32);
+        (right > left && bottom > top).then(|| vk::Rect2D {
+            offset: vk::Offset2D { x: left, y: top },
+            extent: vk::Extent2D { width: (right - left) as u32, height: (bottom - top) as u32 },
+        })
+    };
+    let widened = |[x, y, width, height]: [i32; 4]| vk::Rect2D {
+        offset: vk::Offset2D { x: x - VIEW_RECT_MARGIN_PX, y: y - VIEW_RECT_MARGIN_PX },
+        extent: vk::Extent2D {
+            width: (width + 2 * VIEW_RECT_MARGIN_PX).max(0) as u32,
+            height: (height + 2 * VIEW_RECT_MARGIN_PX).max(0) as u32,
+        },
+    };
+    let mut scissors: Vec<vk::Rect2D> = if rects.len() > MAX_VIEW_RECTS {
+        let left = rects.iter().map(|r| r[0]).min().unwrap_or(0);
+        let top = rects.iter().map(|r| r[1]).min().unwrap_or(0);
+        let right = rects.iter().map(|r| r[0] + r[2]).max().unwrap_or(0);
+        let bottom = rects.iter().map(|r| r[1] + r[3]).max().unwrap_or(0);
+        vec![widened([left, top, right - left, bottom - top])]
+    } else {
+        rects.iter().copied().map(widened).collect()
+    };
+    scissors.iter_mut().for_each(|rect| *rect = scaled_render_scissor(*rect, output, scene));
+    scissors.into_iter().filter_map(clip).collect()
+}
+
 struct OutputTarget {
     surface: vk::SurfaceKHR,
     swapchain: vk::SwapchainKHR,
@@ -2172,6 +2242,13 @@ struct OutputTarget {
     failure: Option<String>,
     /// The last failure was VK_ERROR_SURFACE_LOST_KHR.
     surface_lost: bool,
+    /// What of this output can be seen (`Renderer::set_output_view`).
+    view: OutputView,
+    /// The scene target holds a complete earlier frame, so a frame may
+    /// redraw only part of it.
+    scene_complete: bool,
+    /// Scene pixels the last frame drew, of the scene raster's total.
+    drawn_share: f32,
     /// Earliest next swapchain rebuild after a failed one.
     retry_at: Option<Instant>,
 }
@@ -2653,7 +2730,10 @@ impl Renderer {
             Some(state) if state.live_clouds(now).is_some() && state.live_sea_ice(now) => "OSI-SAF",
             _ => "none",
         };
-        format!("vt_tiles={} static_tiles={} suspended_outputs={} body={} quality={} hdr={} stars={} textures={textures} clouds={clouds} aerosol={aerosol} sea_ice={sea_ice} star_map=reference weather={weather} vt_vram_mb={:.1} channels={channels} gpu_ms={gpu_total_ms:.2}(star={gpu_star_ms:.2},earth={gpu_earth_ms:.2},post={gpu_post_ms:.2}) gpu_cloud_ms={gpu_cloud_ms:.2}", self.vt_wanted_tiles.0, self.vt_wanted_tiles.1, self.outputs.keys().filter(|id| self.suspended_outputs.contains(id)).count(), self.current_body.name(), self.render_quality.name(), "swapchain-sdr", self.star_format, vt_bytes as f64 / (1024.0 * 1024.0))
+        format!("vt_tiles={} static_tiles={} suspended_outputs={} hidden_outputs={} drawn_share={} body={} quality={} hdr={} stars={} textures={textures} clouds={clouds} aerosol={aerosol} sea_ice={sea_ice} star_map=reference weather={weather} vt_vram_mb={:.1} channels={channels} gpu_ms={gpu_total_ms:.2}(star={gpu_star_ms:.2},earth={gpu_earth_ms:.2},post={gpu_post_ms:.2}) gpu_cloud_ms={gpu_cloud_ms:.2}", self.vt_wanted_tiles.0, self.vt_wanted_tiles.1, self.outputs.keys().filter(|id| self.suspended_outputs.contains(id)).count(),
+            self.outputs.values().filter(|target| target.view == OutputView::Hidden).count(),
+            self.outputs.values().map(|target| format!("{:.3}", target.drawn_share)).collect::<Vec<_>>().join("/"),
+            self.current_body.name(), self.render_quality.name(), "swapchain-sdr", self.star_format, vt_bytes as f64 / (1024.0 * 1024.0))
     }
 
     pub unsafe fn configure_output(
@@ -2766,6 +2846,21 @@ impl Renderer {
         for output_id in output_ids {
             self.destroy_output(output_id);
         }
+    }
+
+    /// What of an output is on show this frame (the frontend knows which
+    /// parts opaque windows cover). Unknown outputs are ignored.
+    pub fn set_output_view(&mut self, output_id: u32, view: OutputView) {
+        if let Some(target) = self.outputs.get_mut(&output_id) {
+            target.view = view;
+        }
+    }
+
+    /// An output has a readback waiting for its next frame.
+    pub fn capture_pending(&self, output_id: u32) -> bool {
+        self.outputs.get(&output_id)
+            .and_then(|target| target.debug_capture.as_ref())
+            .is_some_and(|capture| capture.pending)
     }
 
     /// Power events may arrive before the output's first configure.
@@ -3218,6 +3313,13 @@ impl Renderer {
                 continue;
             }
             if target.format != pipeline.color_format {
+                continue;
+            }
+            // Wholly under opaque windows: nothing to draw (a waiting
+            // readback still gets its frame).
+            if target.view == OutputView::Hidden
+                && !target.debug_capture.as_ref().is_some_and(|capture| capture.pending) {
+                target.drawn_share = 0.0;
                 continue;
             }
             // A skipped frame (starved acquire, fence timeout) is not on
@@ -7517,6 +7619,9 @@ impl OutputTarget {
             last_meter: None,
             failure: None,
             surface_lost: false,
+            view: OutputView::Full,
+            scene_complete: false,
+            drawn_share: 1.0,
             retry_at: None,
         };
         let built = (|| -> RendererResult<()> {
@@ -7711,6 +7816,7 @@ impl OutputTarget {
                 }
                 self.hdr = Some(HdrTarget::create(&device.device, device.memory_properties, &pipeline.post, self.scene_extent)?);
                 self.last_meter = None;
+                self.scene_complete = false;
             }
             if self.cloud.as_ref().map(|cloud| cloud.extent) != Some(self.scene_extent) {
                 if let Some(old) = self.cloud.take() {
@@ -7825,6 +7931,21 @@ impl OutputTarget {
                 (Some(textures), Some(virtual_texture)) if body_selector < 1.0 => Some([textures.descriptor_set, virtual_texture.descriptor_set]),
                 _ => None,
             };
+            // A partial frame redraws only what shows between opaque
+            // windows; the scene target keeps the rest of the last complete
+            // frame (the camera stage still fills the whole swapchain image).
+            let whole_scene = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: self.scene_extent };
+            let view_rects: Option<Vec<[i32; 4]>> = match (forced_view(), &self.view) {
+                // The test hook's region holds for readbacks too: they are
+                // how a partial frame is looked at.
+                (Some(rects), _) if self.scene_complete && self.query_clock % FORCED_VIEW_WHOLE_EVERY != 0 => Some(rects.to_vec()),
+                (None, OutputView::Region(rects)) if self.scene_complete && capture_buffer.is_none() => Some(rects.clone()),
+                _ => None,
+            };
+            let scissors_within = |bounds: vk::Rect2D| match view_rects.as_deref() {
+                Some(rects) => view_scissors(rects, self.extent, self.scene_extent, bounds),
+                None => vec![bounds],
+            };
             let cloud_set = match (self.cloud.as_mut(), textured_sets, earth_scissor) {
                 (Some(cloud), Some(sets), Some((_, scissor))) => {
                     let material_bits = shader_frame.material_state[0] as u32;
@@ -7868,10 +7989,12 @@ impl OutputTarget {
                     }
                     cloud.record_begin(&device.device, command_buffer);
                     device.device.cmd_set_viewport(command_buffer, 0, &viewport);
-                    device.device.cmd_set_scissor(command_buffer, 0, &[scissor]);
                     let layer_pipeline = if volume_baked { pipeline.cloud_layer_volume } else { pipeline.cloud_layer };
                     device.device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, layer_pipeline);
-                    device.device.cmd_draw(command_buffer, 3, 1, 0, 0);
+                    for rect in scissors_within(scissor) {
+                        device.device.cmd_set_scissor(command_buffer, 0, &[rect]);
+                        device.device.cmd_draw(command_buffer, 3, 1, 0, 0);
+                    }
                     cloud.record_end(&device.device, command_buffer);
                     Some(cloud.descriptor_set)
                 }
@@ -7885,15 +8008,17 @@ impl OutputTarget {
                     query_base + 1,
                 );
             }
-            hdr.record_begin(&device.device, command_buffer);
+            let scene_scissors = scissors_within(whole_scene);
+            hdr.record_begin(&device.device, command_buffer, view_rects.is_some());
             // The opaque star pass overwrites every pixel of the scene target,
             // so the prior contents are never read; DONT_CARE skips a
             // full-resolution clear on every output every frame. (If the star
             // pass ever gains discarded pixels, restore CLEAR or add depth.)
+            // A partial frame keeps what it does not redraw.
             let color_attachment = [vk::RenderingAttachmentInfo::default()
                 .image_view(hdr.attachment_view)
                 .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .load_op(if view_rects.is_some() { vk::AttachmentLoadOp::LOAD } else { vk::AttachmentLoadOp::DONT_CARE })
                 .store_op(vk::AttachmentStoreOp::STORE)];
             let rendering_info = vk::RenderingInfo::default()
                 .render_area(vk::Rect2D {
@@ -7959,7 +8084,10 @@ impl OutputTarget {
                 vk::PipelineBindPoint::GRAPHICS,
                 star_pipeline,
             );
-            device.device.cmd_draw(command_buffer, 3, 1, 0, 0);
+            for rect in &scene_scissors {
+                device.device.cmd_set_scissor(command_buffer, 0, &[*rect]);
+                device.device.cmd_draw(command_buffer, 3, 1, 0, 0);
+            }
             // Catalogue stars: one additive quad each, on top of the sky and
             // under the planet (whose opaque disc covers them).
             if let Some(texture) = device.star_texture.as_ref().filter(|texture| texture.star_count > 0) {
@@ -7986,7 +8114,10 @@ impl OutputTarget {
                     0,
                     star_bytes,
                 );
-                device.device.cmd_draw(command_buffer, texture.star_count * 6, 1, 0, 0);
+                for rect in &scene_scissors {
+                    device.device.cmd_set_scissor(command_buffer, 0, &[*rect]);
+                    device.device.cmd_draw(command_buffer, texture.star_count * 6, 1, 0, 0);
+                }
                 // Different push-constant ranges make the layouts
                 // incompatible: restore set 0 and the push constants the
                 // body pass expects under the shared layout.
@@ -8016,9 +8147,6 @@ impl OutputTarget {
             }
             let mut meter_draw = None;
             if let Some((output_scissor, earth_scissor)) = earth_scissor {
-                device
-                    .device
-                    .cmd_set_scissor(command_buffer, 0, &[earth_scissor]);
                 // Jupiter has no virtual-texture bundle and renders the
                 // procedural gas-giant material, as does a missing bundle.
                 let earth_pipeline = if let (Some([textures, virtual_texture]), Some(cloud)) = (textured_sets, cloud_set) {
@@ -8052,7 +8180,10 @@ impl OutputTarget {
                     vk::PipelineBindPoint::GRAPHICS,
                     earth_pipeline,
                 );
-                device.device.cmd_draw(command_buffer, 3, 1, 0, 0);
+                for rect in scissors_within(earth_scissor) {
+                    device.device.cmd_set_scissor(command_buffer, 0, &[rect]);
+                    device.device.cmd_draw(command_buffer, 3, 1, 0, 0);
+                }
                 let meter_pipelines = if earth_pipeline == pipeline.earth_textured {
                     pipeline.meter.textured
                 } else {
@@ -8272,6 +8403,14 @@ impl OutputTarget {
             }
             self.query_clock = self.query_clock.wrapping_add(1);
             self.query_pending |= sample_gpu;
+            // Whole or in part, the scene target now holds a complete frame.
+            self.scene_complete = true;
+            self.drawn_share = match view_rects.as_ref() {
+                Some(_) => scene_scissors.iter()
+                    .map(|rect| f64::from(rect.extent.width) * f64::from(rect.extent.height)).sum::<f64>() as f32
+                    / (self.scene_extent.width.max(1) as f32 * self.scene_extent.height.max(1) as f32),
+                None => 1.0,
+            };
             let swapchains = [self.swapchain];
             let image_indices = [image_index];
             let present_info = vk::PresentInfoKHR::default()
@@ -9206,6 +9345,9 @@ mod tests {
             last_meter: None,
             failure: None,
             surface_lost: false,
+            view: OutputView::Full,
+            scene_complete: false,
+            drawn_share: 1.0,
             retry_at: None,
         }
     }

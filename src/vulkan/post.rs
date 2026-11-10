@@ -753,17 +753,20 @@ impl HdrTarget {
 
     /// Level 0 becomes the scene passes' colour attachment. The previous
     /// frame's reads are complete: this output's fence was waited on.
-    pub unsafe fn record_begin(&self, device: &Device, command_buffer: vk::CommandBuffer) {
+    ///
+    /// `keep` preserves the last frame's level 0 for a partial redraw (the
+    /// camera pass left every level readable).
+    pub unsafe fn record_begin(&self, device: &Device, command_buffer: vk::CommandBuffer, keep: bool) {
         let barrier = vk::ImageMemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::empty())
+            .src_access_mask(if keep { vk::AccessFlags::SHADER_READ } else { vk::AccessFlags::empty() })
             .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::COLOR_ATTACHMENT_READ)
-            .old_layout(vk::ImageLayout::UNDEFINED)
+            .old_layout(if keep { vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL } else { vk::ImageLayout::UNDEFINED })
             .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
             .image(self.image)
             .subresource_range(self.levels(0, 1));
         device.cmd_pipeline_barrier(
             command_buffer,
-            vk::PipelineStageFlags::TOP_OF_PIPE,
+            if keep { vk::PipelineStageFlags::FRAGMENT_SHADER } else { vk::PipelineStageFlags::TOP_OF_PIPE },
             vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
             vk::DependencyFlags::empty(),
             &[],

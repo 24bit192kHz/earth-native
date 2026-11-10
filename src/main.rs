@@ -360,26 +360,39 @@ fn serve(debug_screenshots: bool) -> Result<(), Box<dyn std::error::Error>> {
     loop_handle.insert_source(Timer::immediate(), |_, _, app| {
         TimeoutAction::ToDuration(app.service_subscribers())
     })?;
-    let timer_socket = socket.clone();
-    loop_handle.insert_source(Timer::immediate(), move |_, _, app| {
-        app.x11_dispatch_events();
+    let render = |app: &mut NativeApp, socket: &ipc::BoundSocket| {
         if let Err(error) = app.render_frame() {
             if let Some(result) = vulkan::unrecoverable_render_error(error.as_ref()) {
                 // Nothing in process can render again: exit non-zero so
                 // systemd (Restart=on-failure) or autostart restarts us
                 // instead of leaving a frozen background.
                 eprintln!("earth-native: fatal render failure ({result:?}): {error}; exiting for a restart");
-                timer_socket.remove();
+                socket.remove();
                 std::process::exit(1);
             }
             eprintln!("earth-native: render failure: {error}");
         }
+    };
+    let timer_socket = socket.clone();
+    loop_handle.insert_source(Timer::immediate(), move |_, _, app| {
+        app.x11_dispatch_events();
+        render(app, &timer_socket);
         TimeoutAction::ToDuration(app.next_frame_interval())
+    })?;
+    // Which parts of each output windows cover (wayland/visibility.rs): the
+    // compositor's window list about once a second, the probes in between.
+    loop_handle.insert_source(Timer::immediate(), |_, _, app| {
+        TimeoutAction::ToDuration(app.visibility_tick())
     })?;
 
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         while !app.stopping() {
             event_loop.dispatch(Some(app.next_frame_interval()), &mut app)?;
+            // A window just uncovered the wallpaper: show a current frame
+            // now, not at the (up to a second away) frame timer.
+            if app.take_render_wake() {
+                render(&mut app, &socket);
+            }
         }
         Ok(())
     })();

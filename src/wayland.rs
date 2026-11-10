@@ -15,9 +15,17 @@ use wayland_client::{
         wl_region::WlRegion,
         wl_registry::{self, WlRegistry},
         wl_seat::{self, WlSeat},
+        wl_shm::WlShm,
+        wl_shm_pool::WlShmPool,
+        wl_subcompositor::WlSubcompositor,
+        wl_subsurface::WlSubsurface,
         wl_surface::WlSurface,
     },
     Connection, Dispatch, Proxy, QueueHandle, WEnum,
+};
+use wayland_protocols::wp::presentation_time::client::{
+    wp_presentation::WpPresentation,
+    wp_presentation_feedback::{self, WpPresentationFeedback},
 };
 use wayland_protocols::xdg::xdg_output::zv1::client::{
     zxdg_output_manager_v1::{self, ZxdgOutputManagerV1},
@@ -53,6 +61,7 @@ pub mod x11;
 mod control;
 mod layer_fade;
 mod travel;
+mod visibility;
 
 const IDLE_FRAME_RATE: u32 = 15;
 // Riding the ISS the ground moves continuously (~16-39 px/s on a 3440 px
@@ -336,6 +345,12 @@ pub struct NativeApp {
     outputs: BTreeMap<u32, OutputState>,
     layers: BTreeMap<u32, LayerState>,
     layer_fade: layer_fade::LayerFadeWatch,
+    /// Which parts of each output opaque windows cover (visibility.rs).
+    visibility: visibility::Visibility,
+    /// A window uncovered the wallpaper: draw before the frame timer fires.
+    render_wake: bool,
+    /// Every output has been wholly covered since then.
+    covered_since: Option<Instant>,
     camera: OrbitCamera,
     /// The Moon view's orbit (`ViewMode::Moon`), in lunar radii.
     moon_camera: OrbitCamera,
@@ -468,6 +483,9 @@ impl NativeApp {
             outputs: BTreeMap::new(),
             layers: BTreeMap::new(),
             layer_fade: layer_fade::LayerFadeWatch::new(now),
+            visibility: visibility::Visibility::new(now),
+            render_wake: false,
+            covered_since: None,
             camera: OrbitCamera::new(SCENE_EARTH_RADIUS),
             moon_camera: moon_orbit_camera(),
             artemis_look: artemis_default_look(),
@@ -553,9 +571,51 @@ impl NativeApp {
         self.renderer.destroy_outputs();
     }
 
+    /// Every output awake is wholly covered: how long until one is due its
+    /// refresh (None: something shows, the usual cadence applies).
+    fn covered_idle(&self) -> Option<Duration> {
+        if self.debug_mode || self.is_interactive(Instant::now()) {
+            return None;
+        }
+        self.visibility.idle_for(Instant::now(), self.layers.keys().copied())
+    }
+
+    /// Reads the compositor's window list when due and re-arms the probes;
+    /// the time until it wants to run again (its own timer in main.rs).
+    pub fn visibility_tick(&mut self) -> Duration {
+        let (Some(qh), false) = (self.queue_handle.clone(), self.renderer.all_outputs_suspended()) else {
+            return Duration::from_secs(1);
+        };
+        let facts: Vec<visibility::OutputFacts> = self.layers.iter().filter_map(|(id, layer)| {
+            let output = self.outputs.get(id)?;
+            let rect = output.logical_rect()?;
+            // The probes hang off a mapped wallpaper.
+            (layer.configured_width > 0).then_some(visibility::OutputFacts {
+                id: *id,
+                name: output.name.as_deref()?,
+                origin: (rect.origin.x.round() as i32, rect.origin.y.round() as i32),
+                size: (layer.configured_width as i32, layer.configured_height as i32),
+                surface: &layer.surface,
+            })
+        }).collect();
+        let wait = self.visibility.tick(Instant::now(), &facts, self.compositor.as_ref(), &qh);
+        if std::mem::take(&mut self.visibility.wake) {
+            self.dirty = true;
+            self.render_wake = true;
+        }
+        wait
+    }
+
+    /// A probe showed through since the last frame: main.rs draws at once.
+    pub fn take_render_wake(&mut self) -> bool {
+        std::mem::take(&mut self.render_wake)
+    }
+
     pub fn next_frame_interval(&self) -> Duration {
         let mode = if self.renderer.all_outputs_suspended() {
             return IDLE_MAX_INTERVAL;
+        } else if let Some(wait) = self.covered_idle() {
+            return wait.clamp(Duration::from_millis(5), visibility::REFRESH);
         } else if self.debug_mode {
             return frame_interval(DEBUG_FRAME_RATE);
         } else if self.is_interactive(Instant::now()) {
@@ -580,6 +640,8 @@ impl NativeApp {
     fn current_frame_rate(&self) -> u32 {
         let mode = if self.renderer.all_outputs_suspended() {
             return 0;
+        } else if self.covered_idle().is_some() {
+            return 1;
         } else if self.debug_mode {
             return DEBUG_FRAME_RATE;
         } else if self.is_interactive(Instant::now()) {
@@ -858,6 +920,33 @@ impl NativeApp {
             self.update_desktop_layout();
             self.layout_dirty = false;
         }
+        // What of each output shows between opaque windows (visibility.rs).
+        // A debug run and a waiting readback always get the whole frame.
+        let mut views: Vec<(u32, crate::vulkan::OutputView)> = Vec::with_capacity(self.layers.len());
+        for id in self.layers.keys() {
+            let (view, changed) = if self.debug_mode || self.renderer.capture_pending(*id) || continuous_rendering() {
+                (crate::vulkan::OutputView::Full, false)
+            } else {
+                self.visibility.view(*id, now)
+            };
+            self.dirty |= changed;
+            views.push((*id, view));
+        }
+        if !views.is_empty() && views.iter().all(|(_, view)| *view == crate::vulkan::OutputView::Hidden) {
+            // Nothing shows anywhere: like outputs asleep, leave streaming,
+            // metering and animation alone until something does.
+            for (id, view) in views {
+                self.renderer.set_output_view(id, view);
+            }
+            self.covered_since.get_or_insert(now);
+            self.last_tick = now;
+            return Ok(());
+        }
+        if self.covered_since.take().is_some_and(|since| now.duration_since(since) > Duration::from_secs(5)) {
+            // Back after a while under cover: meter afresh, as after sleep.
+            self.renderer.snap_exposure();
+            self.dirty = true;
+        }
         let wall_timestamp = unix_utc_timestamp(SystemTime::now())
             .ok_or("system time is outside the supported Unix timestamp range")?;
         let (active_seconds, active_microseconds) = if self.debug_mode {
@@ -1120,9 +1209,23 @@ impl NativeApp {
             self.renderer.steer_exposure();
         }
         let render_started = Instant::now();
+        for (id, view) in &views {
+            let scale = self.outputs.get(id).map_or(1, OutputState::scale_factor);
+            let view = match view {
+                crate::vulkan::OutputView::Region(rects) => crate::vulkan::OutputView::Region(
+                    rects.iter().map(|rect| rect.map(|value| value * scale)).collect()),
+                other => other.clone(),
+            };
+            self.renderer.set_output_view(*id, view);
+        }
         // EARTH_NATIVE_CONTINUOUS=1 disables the motion gate, so a pinned
         // scene keeps rendering: a steady GPU benchmark for A/B work.
         let still_dirty = self.renderer.render(uniforms)? || continuous_rendering();
+        for (id, view) in &views {
+            if *view != crate::vulkan::OutputView::Hidden {
+                self.visibility.drew(*id, *view == crate::vulkan::OutputView::Full, render_started);
+            }
+        }
         self.dirty = still_dirty;
         self.renderer_clean = !still_dirty;
         // The frame on screen now matches the current vectors: rebase the
@@ -2133,6 +2236,16 @@ impl Dispatch<WlRegistry, ()> for NativeApp {
                     state.layer_shell = Some(registry.bind(name, version.min(5), qh, ()));
                     state.create_pending_surfaces(qh);
                 }
+                // The three the visibility probes need (visibility.rs).
+                "wp_presentation" => {
+                    state.visibility.presentation = Some(registry.bind(name, 1, qh, ()));
+                }
+                "wl_subcompositor" => {
+                    state.visibility.subcompositor = Some(registry.bind(name, 1, qh, ()));
+                }
+                "wl_shm" => {
+                    state.visibility.shm = Some(registry.bind(name, 1, qh, ()));
+                }
                 "zxdg_output_manager_v1" => {
                     state.xdg_output_manager = Some(registry.bind(name, version.min(3), qh, ()));
                     state.attach_pending_xdg_outputs(qh);
@@ -2173,6 +2286,7 @@ impl Dispatch<WlRegistry, ()> for NativeApp {
                     power.destroy();
                 }
                 state.renderer.destroy_output(name);
+                state.visibility.remove_output(name);
                 if let Some(layer) = state.layers.remove(&name) {
                     layer.layer_surface.destroy();
                     layer.surface.destroy();
@@ -2719,6 +2833,34 @@ delegate_noop!(NativeApp: ignore WlCompositor);
 delegate_noop!(NativeApp: ignore ZwlrOutputPowerManagerV1);
 delegate_noop!(NativeApp: ignore WlSurface);
 delegate_noop!(NativeApp: ignore WlRegion);
+delegate_noop!(NativeApp: ignore WlShm);
+delegate_noop!(NativeApp: ignore WlShmPool);
+delegate_noop!(NativeApp: ignore wayland_client::protocol::wl_buffer::WlBuffer);
+delegate_noop!(NativeApp: ignore WlSubcompositor);
+delegate_noop!(NativeApp: ignore WlSubsurface);
+delegate_noop!(NativeApp: ignore WpPresentation);
+
+impl Dispatch<WpPresentationFeedback, visibility::ProbeToken> for NativeApp {
+    fn event(
+        state: &mut Self,
+        _: &WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        token: &visibility::ProbeToken,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let presented = match event {
+            wp_presentation_feedback::Event::Presented { .. } => true,
+            wp_presentation_feedback::Event::Discarded => false,
+            _ => return,
+        };
+        state.visibility.answer(*token, presented, Instant::now());
+        if std::mem::take(&mut state.visibility.wake) {
+            state.dirty = true;
+            state.render_wake = true;
+        }
+    }
+}
 
 fn parse_look(heading: &str, pitch: &str, fov: &str) -> Result<PovLook, &'static str> {
     let heading = heading.parse::<f32>().map_err(|_| "heading must be degrees")?;
