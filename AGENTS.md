@@ -16,7 +16,7 @@ Run `tools/check` before you call a change done. It runs everything CI runs:
 3. `cargo clippy --release --locked --all-targets`
 4. `cargo build --manifest-path tools/earth-bake/Cargo.toml --locked`
 5. `shellcheck` on the shell scripts (skipped with a message if shellcheck is missing)
-6. The pipeline unit tests, `python -m unittest test_data_pipeline` in `pipeline/`
+6. The pipeline unit tests, `python -m unittest` over the seven `test_*.py` modules in `pipeline/`
 
 `tools/check --quick` skips the two release builds (steps 2 and 4). The tests
 do not need them. The script ends with `check: all passed` on success.

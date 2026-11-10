@@ -49,12 +49,14 @@ driven by NASA imagery, live NOAA data and exact ephemerides.
   heart), their planets hang textured in their skies, moons cast their
   shadows on their planets and are lit by them at night.
 - **Built to sit in the background.** Block-compressed maps, streamed
-  virtual textures, motion-gated redraws (20 fps while riding the ISS, 8 on
-  the globe), idle CPU priority, and sleep detection on supported Wayland
-  compositors. On an RTX 3080 Ti driving 3440×1440 and 2560×1080 monitors
-  with the high-resolution set: ~458 MiB of VRAM with static clouds or
-  ~500 MiB with live NOAA clouds, ~1–3 % of one CPU core. GPU time varies
-  with the scene and GPU clocks; see the [measured A/B](docs/PERFORMANCE.md).
+  virtual textures, motion-gated redraws (at least 20 fps while riding the
+  ISS and 8 on the globe, more only while the picture moves faster than two
+  pixels a frame, never above 60), idle CPU priority, and sleep detection on
+  supported Wayland compositors. On an RTX 3080 Ti driving 3440×1440 and
+  2560×1080 monitors with the high-resolution set and live NOAA clouds:
+  about 860 MiB of VRAM and 1–3 % of one CPU core (measured 2026-11-09).
+  GPU time varies with the scene and GPU clocks; see the
+  [measured A/B](docs/PERFORMANCE.md).
   The weather feed holds about 24 MB between updates.
 - **Native everywhere.** Wayland via wlr-layer-shell (Hyprland, Sway, KDE
   Plasma, niri, river, labwc, Wayfire…) and Xorg via an EWMH desktop window on

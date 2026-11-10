@@ -29,10 +29,10 @@ fi
 echo "== cargo clippy"
 cargo clippy --release --locked --all-targets
 
-echo "== texture baker build (tools/earth-bake)"
 if [[ $quick -eq 1 ]]; then
   echo "== texture baker build (skipped: --quick)"
 else
+  echo "== texture baker build (tools/earth-bake)"
   cargo build --manifest-path tools/earth-bake/Cargo.toml --locked
 fi
 
@@ -56,7 +56,8 @@ fi
 if ! "$python" -c 'import numpy' >/dev/null 2>&1; then
   echo "skipped: no Python with numpy (set EARTH_NATIVE_CHECK_PYTHON)"
 else
-  (cd pipeline && "$python" -B -m unittest test_data_pipeline)
+  (cd pipeline && "$python" -B -m unittest test_data_pipeline test_body_maps test_ephemeris_kit \
+    test_moon_kit test_saturn_rings test_fetch_bounds test_vegetation_climatology)
 fi
 
 echo "check: all passed"

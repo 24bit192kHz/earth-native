@@ -704,7 +704,10 @@ Spherical Earth surface (WGS84 equatorial radius), UTC ≈ UT1 (< 0.9 s),
 three colour bands (exact only for thin paths), forward-scattered reflected
 light as a two-stream correction (plane-parallel; the haze over clouds is the
 climatology), aerosol sampled once per ray
-(the Sun's path uses the tables' climatology), a 2004 surface composite
-(seasonal but not today's snow or vegetation), clouds as one 5.5 km shell,
-empirical aurora structure, cloud relief from derivatives (no cast
-self-shadows), and a two-parameter camera colour rendering.
+(the Sun's path uses the tables' climatology), a static surface composite
+(today's snow and lake ice are drawn from NOAA IMS while the weather feed
+runs; vegetation keeps the map's season), clouds as one 5.5 km shell
+(a ray-marched volume only where a pixel is finer than 130 m), cloud relief
+from derivatives with one self-shadow step toward the Sun (no shadows cast
+from cloud to cloud or by terrain), no atmospheric refraction, empirical
+aurora structure, and a two-parameter camera colour rendering.
