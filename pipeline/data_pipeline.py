@@ -1485,7 +1485,10 @@ def deep_convection(ir, ir_cold, lat):
     return np.asarray(image.resize((1440, 720), Image.Resampling.BOX), dtype=np.float32) / 255.0
 
 
-def steer_storms(packed, convection):
+LIGHTNING_FULL = 2.0   # flashes in a cell (decayed, lightning_glm.py) that make a full storm
+
+
+def steer_storms(packed, convection, lightning=None):
     """Put the model's thunderstorms where the satellites see them. GFS
     places convection only roughly: on 2026-10-08 one in ten of the coldest
     observed tops had a model storm, and a fifth of the flash rate fell on
@@ -1495,15 +1498,30 @@ def steer_storms(packed, convection):
     storms with no observed cold top within ~2 degrees keep a quarter of
     their rain, so storms move rather than multiply (the model's global
     flash rate is already above climatology). Nothing accumulates: the
-    input is the raw model."""
-    if convection is None:
+    input is the raw model.
+
+    `lightning` is (flashes per cell, where a lightning mapper watches), from
+    lightning_glm.build: where one watches, the storms are where it saw
+    flashes (within ~0.5 degree) and nowhere else; cold tops and the model
+    decide only outside its view."""
+    if convection is None and lightning is None:
         return packed
-    nearby_cape = np.asarray(Image.fromarray(packed[:, :, 1]).filter(ImageFilter.MaxFilter(9)), dtype=np.float32)
-    storm = np.clip(convection * smoothstep(5.0, 25.0, nearby_cape), 0, 1)
-    nearby_cold = np.asarray(Image.fromarray(np.round(convection * 255).astype(np.uint8))
-                             .filter(ImageFilter.MaxFilter(17)), dtype=np.float32) / 255.0
     out = packed.astype(np.float32)
-    out[:, :, 2] *= 0.25 + 0.75 * smoothstep(0.05, 0.3, nearby_cold)
+    storm, keep = 0.0, 1.0
+    if convection is not None:
+        nearby_cape = np.asarray(Image.fromarray(packed[:, :, 1]).filter(ImageFilter.MaxFilter(9)), dtype=np.float32)
+        storm = np.clip(convection * smoothstep(5.0, 25.0, nearby_cape), 0, 1)
+        nearby_cold = np.asarray(Image.fromarray(np.round(convection * 255).astype(np.uint8))
+                                 .filter(ImageFilter.MaxFilter(17)), dtype=np.float32) / 255.0
+        keep = 0.25 + 0.75 * smoothstep(0.05, 0.3, nearby_cold)
+    if lightning is not None:
+        density, watched = lightning
+        seen = Image.fromarray(np.round(np.clip(density / LIGHTNING_FULL, 0, 1) * 255).astype(np.uint8))
+        flash_storm = np.asarray(seen.filter(ImageFilter.MaxFilter(5)), dtype=np.float32) / 255.0
+        nearby_seen = np.asarray(seen.filter(ImageFilter.MaxFilter(17)), dtype=np.float32) / 255.0
+        storm = watched * flash_storm + (1.0 - watched) * storm
+        keep = watched * (0.25 + 0.75 * smoothstep(0.05, 0.3, nearby_seen)) + (1.0 - watched) * keep
+    out[:, :, 2] *= keep
     for channel, level in ((0, 0.85), (1, 0.40), (2, 0.55)):
         out[:, :, channel] = np.maximum(out[:, :, channel], storm * level * 255)
     return np.round(out).astype(np.uint8)
@@ -1726,12 +1744,23 @@ def weather():
             except Exception as error:  # optional: never a failure
                 fallback = "retaining last valid observation" if clouds_meta else "static clouds stay"
                 print(f"GMGSI clouds unavailable, {fallback}: {error}", file=sys.stderr, flush=True)
-            asset = preview(generation, "fields", steer_storms(packed, convection), alpha=aurora)
+            # Where the GOES lightning mappers watch, the storms are where
+            # they saw flashes in the last hour (lightning_glm.py).
+            lightning = None
+            if not os.environ.get("EARTH_NATIVE_NO_GLM"):
+                try:
+                    import lightning_glm
+                    lightning = lightning_glm.build(now, download, DATA / "weather",
+                        log=lambda message: print(message, file=sys.stderr, flush=True))
+                except Exception as error:  # an enhancement, never a failure
+                    print(f"observed lightning unavailable, the model's storms stay: {error}", file=sys.stderr, flush=True)
+            asset = preview(generation, "fields", steer_storms(packed, convection, lightning), alpha=aurora)
             metadata = {"schema_version": 1, "packing_version": 4, "source": "NOAA-GFS", "kind": "model-analysis", "url": base,
                         "valid_unix_utc": int(candidate.timestamp()), "downloaded_unix_utc": int(now.timestamp()),
                         "aurora_unix_utc": aurora_utc, "aurora_source": "NOAA-SWPC-OVATION-forecast",
                         "texture": str(generation / asset["file"]), "sha256": asset["sha256"],
-                        "width": 1440, "height": 720, "lightning": "simulated-from-CAPE-and-precipitation",
+                        "width": 1440, "height": 720,
+                        "lightning": "GOES-GLM-observed+simulated" if lightning is not None else "simulated-from-CAPE-and-precipitation",
                         "channels": {"r": "cloud fraction * (1-exp(-75 * column cloud water kg/m2))", "g": "CAPE / 4000 J/kg", "b": "log1p(precipitation mm/h) / log(51)", "a": "OVATION aurora probability / 100 percent"},
                         **clouds_meta}
             atomic_json(existing_path, metadata)

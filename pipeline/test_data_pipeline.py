@@ -23,6 +23,7 @@ import data_pipeline as pipeline
 os.environ["EARTH_NATIVE_NO_CLOUD_DETAIL"] = "1"
 os.environ["EARTH_NATIVE_NO_CLOUD_VEIL"] = "1"
 os.environ["EARTH_NATIVE_NO_CLOUD_WIND"] = "1"
+os.environ["EARTH_NATIVE_NO_GLM"] = "1"
 
 
 class DataPipelineTests(unittest.TestCase):
@@ -1144,3 +1145,95 @@ class PruneGenerationsTest(unittest.TestCase):
             for path in [retained, foreign, writing] + newest:
                 self.assertTrue(path.exists(), path.name)
             self.assertEqual(len(removed), 5)
+
+
+class LightningTests(unittest.TestCase):
+    def test_flashes_land_on_the_weather_grid(self):
+        import lightning_glm as glm
+        grid = glm.flash_grid([0.1, 0.1, 89.9, -45.0], [0.1, 0.1, -179.9, 179.9])
+        self.assertEqual(grid.shape, (720, 1440))
+        self.assertEqual(float(grid.sum()), 4.0)
+        self.assertEqual(float(grid[359, 720]), 2.0)        # just north-east of 0, 0
+        self.assertEqual(float(grid[0, 0]), 1.0)            # the north-west corner
+        self.assertEqual(float(grid[540, 1439]), 1.0)
+
+    def test_a_mapper_watches_a_disc_around_its_longitude(self):
+        import lightning_glm as glm
+        east = glm.coverage(-75.2)
+        column = lambda lon: int((lon + 180.0) * 4)
+        row = lambda lat: int((90.0 - lat) * 4)
+        self.assertEqual(float(east[row(0.0), column(-75.0)]), 1.0)
+        self.assertEqual(float(east[row(40.0), column(-100.0)]), 1.0)     # Kansas
+        self.assertEqual(float(east[row(0.0), column(-10.0)]), 0.0)       # beyond its limb
+        self.assertEqual(float(east[row(70.0), column(-75.0)]), 0.0)
+        self.assertEqual(float(east[row(50.0), column(10.0)]), 0.0)       # Europe: no mapper here
+        self.assertAlmostEqual(float(east.mean()), 0.154, delta=0.01)
+
+    def test_old_flashes_fade(self):
+        import lightning_glm as glm
+        density = np.full((2, 2), 8.0, np.float32)
+        np.testing.assert_allclose(glm.decayed(density, glm.HALF_LIFE_MINUTES), 4.0)
+        np.testing.assert_allclose(glm.decayed(density, 0.0), 8.0)
+        np.testing.assert_allclose(glm.decayed(density, -5.0), 8.0)       # a clock set back fades nothing
+
+    def test_the_newest_files_of_a_listing_are_taken(self):
+        import lightning_glm as glm
+        names = [f"GLM-L2-LCFA/2026/313/12/OR_GLM-L2-LCFA_G19_s2026313120{n}000_e0_c0.nc" for n in (2, 0, 4, 1)]
+        listing = "".join(f"<Contents><Key>{name}</Key><Size>1</Size></Contents>" for name in names)
+        self.assertEqual(glm.latest_keys(listing, 2), [names[0], names[2]])
+        self.assertEqual(glm.latest_keys("<ListBucketResult></ListBucketResult>", 3), [])
+
+    def test_one_run_reads_both_satellites_and_remembers(self):
+        import h5py
+        import lightning_glm as glm
+        from datetime import datetime, timezone
+
+        def flash_file(lat, lon, quality):
+            buffer = io.BytesIO()
+            with h5py.File(buffer, "w") as out:
+                out["flash_lat"] = np.asarray(lat, np.float32)
+                out["flash_lon"] = np.asarray(lon, np.float32)
+                out["flash_quality_flag"] = np.asarray(quality, np.int16)
+            return buffer.getvalue()
+
+        def download(url, **_):
+            if "list-type=2" in url:
+                if "noaa-goes18" in url:
+                    raise OSError("bucket unreachable")
+                return b"<Key>GLM-L2-LCFA/2026/278/12/a.nc</Key><Key>GLM-L2-LCFA/2026/278/12/b.nc</Key>"
+            return flash_file([10.0, 10.0, 10.0], [-80.0, -80.0, -80.0], [0, 0, 3])
+
+        def offline(url, **_):
+            raise OSError("offline")
+        now = datetime(2026, 10, 5, 12, 30, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as directory:
+            quiet = lambda seconds: None                                  # no waiting between retries
+            density, covered = glm.build(now, download, Path(directory), sleep=quiet)
+            cell = (int((90.0 - 10.0) * 4), int((-80.0 + 180.0) * 4))
+            self.assertEqual(float(density[cell]), 4.0)                   # two good flashes in each of two files
+            self.assertEqual(float(covered[cell]), 1.0)
+            self.assertEqual(float(covered[cell[0], int((-170.0 + 180.0) * 4)]), 0.0)   # GOES-18 did not answer
+            later = datetime(2026, 10, 5, 13, 0, tzinfo=timezone.utc)
+            density, _ = glm.build(later, download, Path(directory), sleep=quiet)
+            self.assertAlmostEqual(float(density[cell]), 4.0 * 0.5 + 4.0, places=4)     # half an hour: half, plus the new
+            with self.assertRaisesRegex(ValueError, "no lightning mapper"):
+                glm.build(later, offline, Path(directory), sleep=quiet)
+
+    def test_watched_storms_are_where_flashes_were_seen(self):
+        packed = np.zeros((720, 1440, 3), np.uint8)
+        packed[..., 1] = 60                                  # unstable everywhere
+        packed[..., 2] = 200                                 # the model rains everywhere
+        convection = np.zeros((720, 1440), np.float32)
+        convection[300:304, 400:404] = 1.0                   # a cold top the mapper saw no flash in
+        convection[300:304, 1000:1004] = 1.0                 # a cold top outside the mapper's view
+        density = np.zeros((720, 1440), np.float32)
+        density[340, 420] = 5.0                              # flashes away from any cold top
+        watched = np.zeros((720, 1440), np.float32)
+        watched[:, :720] = 1.0
+        plain = pipeline.steer_storms(packed, convection)
+        steered = pipeline.steer_storms(packed, convection, (density, watched))
+        self.assertGreaterEqual(int(steered[340, 420, 1]), int(0.40 * 255) - 1)        # a storm where it flashed
+        self.assertGreaterEqual(int(steered[340, 421, 0]), int(0.85 * 255) - 1)        # and just beside it
+        self.assertEqual(int(steered[301, 401, 2]), 50)                                # watched, silent: rain cut, no storm
+        np.testing.assert_array_equal(steered[:, 800:], plain[:, 800:])               # unwatched: as without it
+        np.testing.assert_array_equal(pipeline.steer_storms(packed, None, (density, watched))[:, 800:], packed[:, 800:])
