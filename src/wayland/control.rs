@@ -271,6 +271,17 @@ pub(super) fn user_data_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share/earth-native")
 }
 
+/// Fallback data dir for read-only Unreal assets when `EARTH_NATIVE_DATA_DIR`
+/// points to an isolated scratch or override directory.
+fn default_unreal_fallback_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir).join("earth-native"));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| PathBuf::from(home).join(".local/share/earth-native"))
+}
+
 /// <data>/bookmarks.json (EARTH_NATIVE_BOOKMARKS overrides, e.g. for tests).
 fn bookmarks_path() -> PathBuf {
     std::env::var_os("EARTH_NATIVE_BOOKMARKS").map(PathBuf::from)
@@ -819,6 +830,9 @@ impl NativeApp {
     /// Away from now, shows the typical day's clouds (made on the worker
     /// thread); near now, the observed clouds again.
     pub(super) fn sync_climate_clouds(&mut self, now: Instant) {
+        if self.renderer.cloud_look() == crate::cloud_look::CloudLook::Unreal {
+            return;
+        }
         if self.climate.last_check.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(250)) {
             return;
         }
@@ -1095,7 +1109,26 @@ impl NativeApp {
         let body = self.renderer.body();
         if body != crate::body::Body::Earth {
             let info = body.info();
-            return json!({"body": body.name(), "place": info.display, "kind": format!("{:?}", body.kind()).to_lowercase()});
+            let mut here = json!({"body": body.name(), "place": info.display, "kind": format!("{:?}", body.kind()).to_lowercase()});
+            // Where it is: its distance from the Sun and the Earth, the
+            // sunlight there, and where the Sun stands overhead (its season).
+            if let Some(state) = crate::solar_system::state(&self.celestial_state, body) {
+                let au = crate::astronomy::ASTRONOMICAL_UNIT_KM;
+                let sun_km = f64::from(state.sun_distance_earth_radii) * EARTH_EQUATORIAL_RADIUS_KM;
+                let earth_km = state.position_km.iter().map(|c| c * c).sum::<f64>().sqrt();
+                let s = state.sun_direction.map(f64::from);
+                let row = |i: usize| state.world_to_fixed[i].map(f64::from);
+                let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+                if let Some(object) = here.as_object_mut() {
+                    object.insert("sun_au".into(), json!(sun_km / au));
+                    object.insert("earth_au".into(), json!(earth_km / au));
+                    object.insert("sunlight".into(), json!((au / sun_km).powi(2)));
+                    object.insert("light_hours".into(), json!(sun_km / 299_792.458 / 3600.0));
+                    object.insert("sun_lat".into(), json!(dot(s, row(2)).clamp(-1.0, 1.0).asin().to_degrees()));
+                    object.insert("radius_km".into(), json!(body.equatorial_radius_km()));
+                }
+            }
+            return here;
         }
         let scene = self.scene_unix();
         let view_km = self.view_km();
@@ -1279,9 +1312,12 @@ impl NativeApp {
         let (sun, _) = self.effective_celestial();
         let celestial = self.celestial_state;
         let weather = self.renderer.weather_state().map(|w| (w.clouds_unix_utc, w.valid_unix_utc, w.aurora_unix_utc));
+        let cloud_look = self.renderer.cloud_look();
         // Clouds are satellite photos, not computed: away from now a typical
         // day for the date stands in (nothing is stored), and says so.
-        let clouds_mode = if weather.is_none() {
+        let clouds_mode = if cloud_look == crate::cloud_look::CloudLook::Unreal {
+            "unreal"
+        } else if weather.is_none() {
             "static"
         } else if self.climate.active {
             "typical"
@@ -1307,7 +1343,7 @@ impl NativeApp {
             "moon": {"illumination": celestial.moon_illuminated_fraction, "phase": moon_phase_name(scene)},
             "here": here,
             "next_event": next_event,
-            "data": {"clouds": clouds_mode, "clouds_unix": weather.map(|w| w.0), "gfs_unix": weather.map(|w| w.1), "aurora_unix": weather.map(|w| w.2)},
+            "data": {"clouds": clouds_mode, "cloud_look": cloud_look.as_str(), "clouds_unix": weather.map(|w| w.0), "gfs_unix": weather.map(|w| w.1), "aurora_unix": weather.map(|w| w.2)},
             "perf": {"fps": self.frame_cadence.per_second(Instant::now()), "gpu_ms": self.renderer.last_gpu_ms(), "exposure_ev": self.renderer.exposure_ev()},
         })
     }
@@ -1340,6 +1376,7 @@ impl NativeApp {
                 None => fail("text needs line"),
             },
             "time" => self.json_time(request),
+            "clouds" => self.json_clouds(request),
             "goto" => self.json_goto(request),
             "look_at" => match (num(request, "lat"), num(request, "lon")) {
                 (Some(lat), Some(lon)) => {
@@ -1393,6 +1430,67 @@ impl NativeApp {
         };
         reply["id"] = id;
         reply
+    }
+
+    /// Apply the persisted (or env-overridden) cloud look on startup.
+    pub(super) fn init_cloud_look(&mut self) {
+        let data_dir = user_data_dir();
+        let fallback = default_unreal_fallback_dir();
+        let look = crate::cloud_look::load_look(
+            &data_dir,
+            std::env::var_os(crate::cloud_look::CLOUD_LOOK_ENV),
+        );
+        if look == crate::cloud_look::CloudLook::Unreal {
+            if let Some(assets) = crate::cloud_look::locate_unreal_assets(&data_dir, fallback.as_deref()) {
+                self.renderer.set_cloud_look(crate::cloud_look::CloudLook::Unreal, Some(assets));
+            } else {
+                eprintln!(
+                    "earth-native: max-realism assets missing under {}/unreal; staying in live mode",
+                    data_dir.display()
+                );
+            }
+        }
+    }
+
+    /// Query (`None`) or switch (`Some(...)`) between `live` and `unreal` (max realism).
+    pub(super) fn apply_cloud_look(&mut self, raw: Option<&str>) -> Result<crate::cloud_look::CloudLook, String> {
+        let current = self.renderer.cloud_look();
+        let Some(action) = raw else {
+            return Ok(current);
+        };
+        let target = crate::cloud_look::CloudLook::parse_action(action, current)
+            .ok_or_else(|| format!("unknown cloud look {action:?}; expected live, unreal, max, or toggle"))?;
+        let data_dir = user_data_dir();
+        let assets = if target == crate::cloud_look::CloudLook::Unreal {
+            let fallback = default_unreal_fallback_dir();
+            let found = crate::cloud_look::locate_unreal_assets(&data_dir, fallback.as_deref())
+                .ok_or_else(|| format!("max-realism assets missing under {}/unreal", data_dir.display()))?;
+            if self.climate.active {
+                self.climate.active = false;
+                self.climate.shown = None;
+            }
+            Some(found)
+        } else {
+            None
+        };
+        self.renderer.set_cloud_look(target, assets);
+        if let Err(error) = crate::cloud_look::save_look(&data_dir, target) {
+            eprintln!("earth-native: could not save cloud look: {error}");
+        }
+        self.dirty = true;
+        Ok(target)
+    }
+
+    fn json_clouds(&mut self, request: &Value) -> Value {
+        let raw = match request.get("look") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => return fail("look must be a string (live, unreal, max, or toggle)"),
+        };
+        match self.apply_cloud_look(raw) {
+            Ok(look) => json!({"ok": true, "look": look.as_str()}),
+            Err(error) => fail(error),
+        }
     }
 
     fn json_events(&mut self, request: &Value) -> Value {
@@ -1542,11 +1640,16 @@ impl NativeApp {
         self.subscribers.push(Subscriber { stream, inbox: Vec::new(), outbox: Vec::new(), interval, next_push: Instant::now() + interval });
     }
 
+    pub fn has_subscribers(&self) -> bool {
+        !self.subscribers.is_empty()
+    }
+
     /// Reads subscribers' commands, answers them and pushes state when due;
-    /// returns when to run again.
-    pub fn service_subscribers(&mut self) -> Duration {
+    /// returns `None` when no subscribers remain so the event-loop timer drops
+    /// completely instead of polling idle.
+    pub fn service_subscribers(&mut self) -> Option<Duration> {
         if self.subscribers.is_empty() {
-            return Duration::from_millis(500);
+            return None;
         }
         let now = Instant::now();
         let mut subscribers = std::mem::take(&mut self.subscribers);
@@ -1588,11 +1691,14 @@ impl NativeApp {
             flush_subscriber(sub)
         });
         self.subscribers.append(&mut subscribers);
-        if self.subscribers.iter().any(|s| !s.outbox.is_empty()) {
-            return Duration::from_millis(10);
+        if self.subscribers.is_empty() {
+            return None;
         }
-        self.subscribers.iter().map(|s| s.next_push.saturating_duration_since(Instant::now())).min()
-            .unwrap_or(Duration::from_millis(500)).max(Duration::from_millis(10))
+        if self.subscribers.iter().any(|s| !s.outbox.is_empty()) {
+            return Some(Duration::from_millis(10));
+        }
+        Some(self.subscribers.iter().map(|s| s.next_push.saturating_duration_since(Instant::now())).min()
+            .unwrap_or(Duration::from_millis(100)).max(Duration::from_millis(10)))
     }
 }
 
@@ -1815,7 +1921,7 @@ mod tests {
                 commands.push(name);
             }
         }
-        assert_eq!(commands.len(), 12, "the dispatcher's commands changed: {commands:?}");
+        assert_eq!(commands.len(), 13, "the dispatcher's commands changed: {commands:?}");
         for name in commands {
             assert!(reference.contains(&format!("### `{name}`")), "docs/CONTROL.md has no section for `{name}`");
         }

@@ -89,6 +89,9 @@ void main() {
     direction += (east * pm.x + north * pm.y) * (mas_to_radians * frame.params.x);
     // Annual aberration (first order, <= 20.5 arcsec).
     direction = normalize(direction + vec3(frame.view_right.w, frame.view_up.w, frame.view_forward.w));
+    // Reject stars strictly behind the camera hemisphere (limb refraction bends
+    // <= 1.2 deg) BEFORE running refract_from_sky's 16-step bisection.
+    if (dot(direction, frame.view_forward.xyz) < -0.05) { cull(); return; }
     if (dot(direction, frame.moon.xyz) > frame.moon.w) { cull(); return; }
     // Across the Earth's limb the star is seen lifted, and fainter: its
     // image is squeezed toward the limb as the Sun's disc is.

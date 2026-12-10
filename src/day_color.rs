@@ -288,6 +288,62 @@ impl PreviewTexture {
         &self.mips
     }
 
+    pub fn payload_path(&self) -> &Path {
+        &self.payload_path
+    }
+
+    pub fn payload_bytes(&self) -> u64 {
+        self.payload_bytes
+    }
+
+    /// Reads an exact byte slice from the payload via `read_exact_at` without
+    /// memory-mapping the whole file (keeps host RSS flat during partial loads).
+    pub fn read_slice(&self, offset: u64, len: usize) -> Result<Vec<u8>, DayColorError> {
+        use std::os::unix::fs::FileExt;
+        let end = offset.saturating_add(len as u64);
+        if end > self.payload_bytes {
+            return Err(DayColorError::PayloadTooLarge(end));
+        }
+        let mut buf = vec![0u8; len];
+        self.file.read_exact_at(&mut buf, offset).map_err(|source| DayColorError::MapPayload {
+            path: self.payload_path.clone(),
+            source,
+        })?;
+        Ok(buf)
+    }
+
+    /// Streams a 2x box-downsampled BGRA8 copy directly from disk two rows at
+    /// a time (32 KiB scratch buffer) instead of mmap'ing the full payload.
+    pub fn read_downsampled_bgra_2x(&self) -> Result<Vec<u8>, DayColorError> {
+        use std::os::unix::fs::FileExt;
+        let (w, h) = (self.width as usize, self.height as usize);
+        let (ow, oh) = (w / 2, h / 2);
+        let row_bytes = w * 4;
+        let mut two_rows = vec![0u8; row_bytes * 2];
+        let mut out = vec![0u8; ow * oh * 4];
+        for y in 0..oh {
+            let file_off = (y * 2 * row_bytes) as u64;
+            self.file.read_exact_at(&mut two_rows, file_off).map_err(|source| DayColorError::MapPayload {
+                path: self.payload_path.clone(),
+                source,
+            })?;
+            let r0 = &two_rows[..row_bytes];
+            let r1 = &two_rows[row_bytes..];
+            for x in 0..ow {
+                let s0 = x * 8;
+                let dst = (y * ow + x) * 4;
+                for c in 0..4 {
+                    let sum = u32::from(r0[s0 + c])
+                        + u32::from(r0[s0 + 4 + c])
+                        + u32::from(r1[s0 + c])
+                        + u32::from(r1[s0 + 4 + c]);
+                    out[dst + c] = ((sum + 2) >> 2) as u8;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn map_payload(&self) -> Result<MappedPreviewTexture, DayColorError> {
         let metadata = self
             .file
@@ -413,6 +469,7 @@ pub fn load_optional_day_color_hemispheres() -> Result<Option<DayColorHemisphere
 
 /// Load both optional linear surface-normal hemispheres, or neither. They
 /// deliberately share the day-colour pair's all-or-nothing seam contract.
+#[allow(dead_code)]
 pub fn load_optional_surface_normal_hemispheres(
     day_colours_present: bool,
 ) -> Result<Option<SurfaceNormalHemispheres>, DayColorError> {
@@ -540,6 +597,7 @@ pub fn load_optional_desert_cloud_mask(
 /// Load the packed terrain-height preview only with the cloud previews. The
 /// same asset later feeds surface parallax, but this first consumer is the
 /// cloud terrain permission branch.
+#[allow(dead_code)]
 pub fn load_optional_height_preview(
     cloud_previews_present: bool,
 ) -> Result<Option<HeightPreview>, DayColorError> {
@@ -861,6 +919,7 @@ struct PreviewMetadata {
     mips: Option<Vec<MipMetadata>>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Error)]
 pub enum DayColorError {
     #[error("{0} cannot be empty")]

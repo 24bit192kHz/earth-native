@@ -10,6 +10,9 @@ use ash::{util::read_spv, vk, Device};
 use super::{find_memory_type, find_readback_memory_type, RendererResult};
 
 pub(super) const HDR_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
+/// Bloom writes RGB only (alpha is never read): 32-bit packed float halves
+/// bloom VRAM and memory bandwidth across both monitors with zero visual loss.
+pub(super) const BLOOM_FORMAT: vk::Format = vk::Format::B10G11R11_UFLOAT_PACK32;
 /// Exposure metering reads the first pyramid level at most this wide.
 const METER_MAX_WIDTH: u32 = 64;
 /// The meter's draws render this many pixels per meter texel along each
@@ -45,7 +48,9 @@ pub(super) struct PostPipeline {
     pool: vk::DescriptorPool,
     pub layout: vk::PipelineLayout,
     pub pipeline: vk::Pipeline,
-    /// Half-resolution near-field glare (bloom.frag) into the HDR format.
+    /// Specialized camera-stage pipeline for standalone Unreal mode (CLOUD_LOOK=1).
+    pub pipeline_unreal: vk::Pipeline,
+    /// Half-resolution near-field glare (bloom.frag) into `BLOOM_FORMAT`.
     pub bloom_pipeline: vk::Pipeline,
     sampler: vk::Sampler,
 }
@@ -149,15 +154,21 @@ impl PostPipeline {
             };
             let pipeline = super::create_graphics_pipeline(
                 device, vertex, fragment, layout, swapchain_format, super::Blend::Opaque);
+            let pipeline_unreal = super::create_graphics_pipeline_with_flags(
+                device, vertex, fragment, layout, swapchain_format, super::Blend::Opaque,
+                vk::PipelineCreateFlags::empty(), 0, false, 1);
             let bloom_pipeline = super::create_graphics_pipeline(
-                device, vertex, bloom_fragment, layout, HDR_FORMAT, super::Blend::Opaque);
+                device, vertex, bloom_fragment, layout, BLOOM_FORMAT, super::Blend::Opaque);
             device.destroy_shader_module(vertex, None);
             device.destroy_shader_module(fragment, None);
             device.destroy_shader_module(bloom_fragment, None);
-            match (pipeline, bloom_pipeline) {
-                (Ok(pipeline), Ok(bloom_pipeline)) => Ok(Self { set_layout, pool, layout, pipeline, bloom_pipeline, sampler }),
-                (pipeline, bloom_pipeline) => {
+            match (pipeline, pipeline_unreal, bloom_pipeline) {
+                (Ok(pipeline), Ok(pipeline_unreal), Ok(bloom_pipeline)) => {
+                    Ok(Self { set_layout, pool, layout, pipeline, pipeline_unreal, bloom_pipeline, sampler })
+                }
+                (pipeline, pipeline_unreal, bloom_pipeline) => {
                     if let Ok(pipeline) = pipeline { device.destroy_pipeline(pipeline, None); }
+                    if let Ok(pipeline) = pipeline_unreal { device.destroy_pipeline(pipeline, None); }
                     if let Ok(pipeline) = bloom_pipeline { device.destroy_pipeline(pipeline, None); }
                     destroy_all(device);
                     Err("could not create the camera-stage pipelines".into())
@@ -168,6 +179,7 @@ impl PostPipeline {
 
     pub unsafe fn destroy(&self, device: &Device) {
         device.destroy_pipeline(self.pipeline, None);
+        device.destroy_pipeline(self.pipeline_unreal, None);
         device.destroy_pipeline(self.bloom_pipeline, None);
         device.destroy_sampler(self.sampler, None);
         device.destroy_pipeline_layout(self.layout, None);
@@ -398,7 +410,9 @@ impl HdrTarget {
         post: &PostPipeline,
         extent: vk::Extent2D,
     ) -> RendererResult<Self> {
-        let mip_levels = full_mip_count(extent);
+        // bloom.frag caps pyramid reads at mip 9 (10 levels total: 0..=9), so
+        // building mips 10-11 wasted two sequential blits and barriers per output.
+        let mip_levels = full_mip_count(extent).min(10);
         let mut meter_level = 0;
         while (extent.width >> meter_level) > METER_MAX_WIDTH && meter_level + 1 < mip_levels {
             meter_level += 1;
@@ -564,9 +578,7 @@ impl HdrTarget {
                 bloom: BloomImage::empty(extent, 2),
                 coarse: BloomImage::empty(extent, 8),
             };
-            if let Err(error) = target.create_bloom(device, memory_properties, post)
-                .and_then(|()| target.create_meter_image(device, memory_properties))
-            {
+            if let Err(error) = target.create_bloom(device, memory_properties, post) {
                 target.destroy(device);
                 return Err(error);
             }
@@ -601,6 +613,14 @@ impl HdrTarget {
     pub unsafe fn record_bloom(&self, device: &Device, command_buffer: vk::CommandBuffer, post: &PostPipeline) {
         self.coarse.record(device, command_buffer, post, 1.0);
         self.bloom.record(device, command_buffer, post, 0.0);
+    }
+
+    /// Lazily allocates `meter_image` only when Live exposure metering runs.
+    pub unsafe fn ensure_meter_image(&mut self, device: &Device, memory_properties: vk::PhysicalDeviceMemoryProperties) -> RendererResult<()> {
+        if self.meter_image != vk::Image::null() {
+            return Ok(());
+        }
+        self.create_meter_image(device, memory_properties)
     }
 
     unsafe fn create_meter_image(&mut self, device: &Device, memory_properties: vk::PhysicalDeviceMemoryProperties) -> RendererResult<()> {
@@ -777,25 +797,27 @@ impl HdrTarget {
 
     /// Box-filtered pyramid, then every level readable by the camera pass.
     pub unsafe fn record_resolve(&self, device: &Device, command_buffer: vk::CommandBuffer) {
-        let to_source = vk::ImageMemoryBarrier::default()
+        let mut initial_barriers = Vec::with_capacity(2);
+        initial_barriers.push(vk::ImageMemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
             .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
             .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
             .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
             .image(self.image)
-            .subresource_range(self.levels(0, 1));
-        device.cmd_pipeline_barrier(command_buffer, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-            vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[to_source]);
-        for level in 1..self.mip_levels {
-            let to_destination = vk::ImageMemoryBarrier::default()
+            .subresource_range(self.levels(0, 1)));
+        if self.mip_levels > 1 {
+            // Batch all mip 1..N UNDEFINED -> TRANSFER_DST transitions into one barrier.
+            initial_barriers.push(vk::ImageMemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::empty())
                 .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                 .old_layout(vk::ImageLayout::UNDEFINED)
                 .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
                 .image(self.image)
-                .subresource_range(self.levels(level, 1));
-            device.cmd_pipeline_barrier(command_buffer, vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[to_destination]);
+                .subresource_range(self.levels(1, self.mip_levels - 1)));
+        }
+        device.cmd_pipeline_barrier(command_buffer, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &initial_barriers);
+        for level in 1..self.mip_levels {
             let source = [
                 vk::Offset3D::default(),
                 vk::Offset3D {
@@ -1058,7 +1080,7 @@ impl BloomImage {
         self.image = device.create_image(
             &vk::ImageCreateInfo::default()
                 .image_type(vk::ImageType::TYPE_2D)
-                .format(HDR_FORMAT)
+                .format(BLOOM_FORMAT)
                 .extent(vk::Extent3D { width: self.extent.width, height: self.extent.height, depth: 1 })
                 .mip_levels(1)
                 .array_layers(1)
@@ -1077,7 +1099,7 @@ impl BloomImage {
             &vk::ImageViewCreateInfo::default()
                 .image(self.image)
                 .view_type(vk::ImageViewType::TYPE_2D)
-                .format(HDR_FORMAT)
+                .format(BLOOM_FORMAT)
                 .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1)),
             None,
         )?;

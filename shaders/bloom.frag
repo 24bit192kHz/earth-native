@@ -68,15 +68,11 @@ void main() {
     int first = coarse_pass ? FINE_LEVELS + 1 : 1;
     int last = coarse_pass ? top : min(FINE_LEVELS, top);
     vec3 blur = vec3(0.0);
-    float weight_sum = 0.0;
-    float weight = 1.0;
-    for (int level = 1; level <= top; ++level) {
-        if (level >= first && level <= last) {
-            vec3 level_colour = smooth_level(float(level), uv);
-            level_colour /= 1.0 + max(level_colour.r, max(level_colour.g, level_colour.b)) / BLOOM_KNEE;
-            blur += level_colour * weight;
-        }
-        weight_sum += weight;
+    float weight = pow(0.78, float(first - 1));
+    for (int level = first; level <= last; ++level) {
+        vec3 level_colour = smooth_level(float(level), uv);
+        level_colour /= 1.0 + max(level_colour.r, max(level_colour.g, level_colour.b)) / BLOOM_KNEE;
+        blur += level_colour * weight;
         weight *= 0.78;
     }
     if (coarse_pass) {
@@ -84,6 +80,7 @@ void main() {
         out_color = vec4(min(blur, vec3(65000.0)), 1.0);
         return;
     }
+    float weight_sum = top > 0 ? (1.0 - pow(0.78, float(top))) / 0.22 : 1.0;
     blur += textureLod(coarse_bloom, uv, 0.0).rgb;
     out_color = vec4(min(blur / max(weight_sum, 1.0e-6), vec3(65000.0)), 1.0);
 }

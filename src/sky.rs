@@ -102,6 +102,92 @@ fn aerosol_extinction() -> [f64; 3] {
     aerosol_scattering().map(|s| s / AEROSOL_ALBEDO)
 }
 
+use crate::unreal_profile::{
+    UP_EARTH_MESH_KM, UP_MIE_ABSORPTION_SCALE, UP_MIE_KM, UP_MIE_SCALE, UP_RAYLEIGH_KM,
+    UP_RAYLEIGH_SCALE, UP_SKY_BOTTOM_KM, UP_SKY_HEIGHT_KM,
+};
+pub use crate::unreal_profile::UP_EXPOSURE_FACTOR;
+
+/// IncredibleEarth80K SkyAtmosphere constants scaled to real Earth radii.
+pub const UNREAL_SCALE: f64 = UP_SKY_BOTTOM_KM / 6371.0;
+pub const UNREAL_RAYLEIGH: [f64; 3] = [
+    UP_RAYLEIGH_SCALE * 0.175287 * UNREAL_SCALE,
+    UP_RAYLEIGH_SCALE * 0.409607 * UNREAL_SCALE,
+    UP_RAYLEIGH_SCALE * UNREAL_SCALE,
+];
+pub const UNREAL_RAYLEIGH_KM: f64 = UP_RAYLEIGH_KM / UNREAL_SCALE;
+pub const UNREAL_MIE_SCATTERING: f64 = UP_MIE_SCALE * UNREAL_SCALE;
+pub const UNREAL_MIE_ABSORPTION: [f64; 3] = [
+    UP_MIE_ABSORPTION_SCALE * 0.9 * UNREAL_SCALE,
+    UP_MIE_ABSORPTION_SCALE * 1.1 * UNREAL_SCALE,
+    UP_MIE_ABSORPTION_SCALE * 0.9 * UNREAL_SCALE,
+];
+pub const UNREAL_MIE_KM: f64 = UP_MIE_KM / UNREAL_SCALE;
+pub const UNREAL_GROUND_OFFSET_KM: f64 = (UP_EARTH_MESH_KM - UP_SKY_BOTTOM_KM) / UNREAL_SCALE;
+pub const UNREAL_TOP_KM: f64 =
+    GROUND_KM + (UP_SKY_BOTTOM_KM + UP_SKY_HEIGHT_KM - UP_EARTH_MESH_KM) / UNREAL_SCALE;
+pub const UNREAL_OZONE: [f64; 3] = [
+    0.001881 * 0.345561 * UNREAL_SCALE,
+    0.001881 * UNREAL_SCALE,
+    0.001881 * 0.045189 * UNREAL_SCALE,
+];
+pub const UNREAL_OZONE_TIP_KM: f64 = 25.0 / UNREAL_SCALE;
+pub const UNREAL_OZONE_WIDTH_KM: f64 = 15.0 / UNREAL_SCALE;
+/// UE5 FColor(170, 170, 170) sRGB -> linear 0.402.
+pub const UNREAL_GROUND_ALBEDO: f64 = 0.402;
+
+#[derive(Clone, Copy)]
+enum AtmosphereModel {
+    Physical,
+    Unreal,
+}
+
+impl AtmosphereModel {
+    const fn top_km(self) -> f64 {
+        match self {
+            Self::Physical => TOP_KM,
+            Self::Unreal => UNREAL_TOP_KM,
+        }
+    }
+
+    const fn ground_albedo(self) -> f64 {
+        match self {
+            Self::Physical => GROUND_ALBEDO,
+            Self::Unreal => UNREAL_GROUND_ALBEDO,
+        }
+    }
+
+    fn medium(self, h: f64) -> Medium {
+        let h = h.max(0.0);
+        match self {
+            Self::Physical => {
+                let dr = air_density(h);
+                let dm = (-h / AEROSOL_SCALE_KM).exp();
+                let dozone = (1.0 - (h - OZONE_PEAK_KM).abs() / OZONE_HALF_WIDTH_KM).max(0.0);
+                let (ms, me) = (aerosol_scattering(), aerosol_extinction());
+                let rayleigh = RAYLEIGH_SCATTERING.map(|b| b * dr);
+                let mie = ms.map(|b| b * dm);
+                let extinction =
+                    [0, 1, 2].map(|c| rayleigh[c] + me[c] * dm + OZONE_ABSORPTION[c] * dozone);
+                Medium { rayleigh, mie, extinction }
+            }
+            Self::Unreal => {
+                let hu = h + UNREAL_GROUND_OFFSET_KM;
+                let dr = (-hu / UNREAL_RAYLEIGH_KM).exp();
+                let dm = (-hu / UNREAL_MIE_KM).exp();
+                let rayleigh = UNREAL_RAYLEIGH.map(|b| b * dr);
+                let mie = [UNREAL_MIE_SCATTERING * dm; 3];
+                let ozone =
+                    (1.0 - (hu - UNREAL_OZONE_TIP_KM).abs() / UNREAL_OZONE_WIDTH_KM).max(0.0);
+                let extinction = [0, 1, 2].map(|c| {
+                    rayleigh[c] + mie[c] + UNREAL_MIE_ABSORPTION[c] * dm + UNREAL_OZONE[c] * ozone
+                });
+                Medium { rayleigh, mie, extinction }
+            }
+        }
+    }
+}
+
 /// Sea-level-normalised scattering and extinction at altitude `h` km.
 #[derive(Clone, Copy)]
 struct Medium {
@@ -111,15 +197,7 @@ struct Medium {
 }
 
 fn medium(h: f64) -> Medium {
-    let h = h.max(0.0);
-    let dr = air_density(h);
-    let dm = (-h / AEROSOL_SCALE_KM).exp();
-    let dozone = (1.0 - (h - OZONE_PEAK_KM).abs() / OZONE_HALF_WIDTH_KM).max(0.0);
-    let (ms, me) = (aerosol_scattering(), aerosol_extinction());
-    let rayleigh = RAYLEIGH_SCATTERING.map(|b| b * dr);
-    let mie = ms.map(|b| b * dm);
-    let extinction = [0, 1, 2].map(|c| rayleigh[c] + me[c] * dm + OZONE_ABSORPTION[c] * dozone);
-    Medium { rayleigh, mie, extinction }
+    AtmosphereModel::Physical.medium(h)
 }
 
 pub fn rayleigh_phase(cosine: f64) -> f64 {
@@ -127,15 +205,15 @@ pub fn rayleigh_phase(cosine: f64) -> f64 {
 }
 
 /// Cornette-Shanks, normalised over the sphere.
-pub fn aerosol_phase(cosine: f64) -> f64 {
-    let g = AEROSOL_G;
+fn mie_phase(cosine: f64, g: f64) -> f64 {
     let k = 3.0 / (8.0 * PI) * (1.0 - g * g) / (2.0 + g * g);
     k * (1.0 + cosine * cosine) / (1.0 + g * g - 2.0 * g * cosine).powf(1.5)
 }
 
 /// Distance from radius `r` along zenith cosine `mu` to the top of the air.
-fn distance_to_top(r: f64, mu: f64) -> f64 {
-    (-r * mu + (r * r * (mu * mu - 1.0) + TOP_KM * TOP_KM).max(0.0).sqrt()).max(0.0)
+fn distance_to_top(r: f64, mu: f64, model: AtmosphereModel) -> f64 {
+    let top = model.top_km();
+    (-r * mu + (r * r * (mu * mu - 1.0) + top * top).max(0.0).sqrt()).max(0.0)
 }
 
 /// Distance to the ground, or None when the ray misses it.
@@ -149,15 +227,20 @@ fn exp3(v: [f64; 3]) -> [f64; 3] {
 }
 
 /// Exact (fine midpoint) transmittance from (r, mu) to the top of the air.
+#[cfg(test)]
 pub fn integrate_transmittance(r: f64, mu: f64) -> [f64; 3] {
+    integrate_transmittance_for(r, mu, AtmosphereModel::Physical)
+}
+
+fn integrate_transmittance_for(r: f64, mu: f64, model: AtmosphereModel) -> [f64; 3] {
     const STEPS: usize = 256;
-    let length = distance_to_top(r, mu);
+    let length = distance_to_top(r, mu, model);
     let dt = length / STEPS as f64;
     let mut depth = [0.0; 3];
     for i in 0..STEPS {
         let t = (i as f64 + 0.5) * dt;
         let ri = (r * r + t * t + 2.0 * r * mu * t).sqrt();
-        let m = medium(ri - GROUND_KM);
+        let m = model.medium(ri - GROUND_KM);
         for (sum, extinction) in depth.iter_mut().zip(m.extinction) {
             *sum += extinction * dt;
         }
@@ -174,24 +257,36 @@ fn texel_to_unit(u: f64, size: usize) -> f64 {
 }
 
 /// Bruneton's (r, mu) -> uv, for rays that do not hit the ground.
+#[cfg(test)]
 pub fn transmittance_uv(r: f64, mu: f64) -> (f64, f64) {
-    let h = (TOP_KM * TOP_KM - GROUND_KM * GROUND_KM).sqrt();
+    transmittance_uv_for(r, mu, AtmosphereModel::Physical)
+}
+
+fn transmittance_uv_for(r: f64, mu: f64, model: AtmosphereModel) -> (f64, f64) {
+    let top = model.top_km();
+    let h = (top * top - GROUND_KM * GROUND_KM).sqrt();
     let rho = (r * r - GROUND_KM * GROUND_KM).max(0.0).sqrt();
-    let d = distance_to_top(r, mu);
-    let d_min = TOP_KM - r;
+    let d = distance_to_top(r, mu, model);
+    let d_min = top - r;
     let d_max = rho + h;
     let x_mu = ((d - d_min) / (d_max - d_min)).clamp(0.0, 1.0);
     let x_r = (rho / h).clamp(0.0, 1.0);
     (unit_to_texel(x_mu, TRANSMITTANCE_WIDTH), unit_to_texel(x_r, TRANSMITTANCE_HEIGHT))
 }
 
+#[cfg(test)]
 fn transmittance_r_mu(u: f64, v: f64) -> (f64, f64) {
+    transmittance_r_mu_for(u, v, AtmosphereModel::Physical)
+}
+
+fn transmittance_r_mu_for(u: f64, v: f64, model: AtmosphereModel) -> (f64, f64) {
+    let top = model.top_km();
     let x_mu = texel_to_unit(u, TRANSMITTANCE_WIDTH);
     let x_r = texel_to_unit(v, TRANSMITTANCE_HEIGHT);
-    let h = (TOP_KM * TOP_KM - GROUND_KM * GROUND_KM).sqrt();
+    let h = (top * top - GROUND_KM * GROUND_KM).sqrt();
     let rho = h * x_r;
     let r = (rho * rho + GROUND_KM * GROUND_KM).sqrt();
-    let d_min = TOP_KM - r;
+    let d_min = top - r;
     let d_max = rho + h;
     let d = d_min + x_mu * (d_max - d_min);
     let mu = if d == 0.0 { 1.0 } else { ((h * h - rho * rho - d * d) / (2.0 * r * d)).clamp(-1.0, 1.0) };
@@ -333,11 +428,11 @@ pub struct Tables {
     pub irradiance: Vec<[f32; 3]>,
 }
 
-struct TransmittanceTable<'a>(&'a [[f32; 3]]);
+struct TransmittanceTable<'a>(&'a [[f32; 3]], AtmosphereModel);
 
 impl TransmittanceTable<'_> {
     fn sample(&self, r: f64, mu: f64) -> [f64; 3] {
-        let (u, v) = transmittance_uv(r, mu);
+        let (u, v) = transmittance_uv_for(r, mu, self.1);
         bilinear(self.0, TRANSMITTANCE_WIDTH, TRANSMITTANCE_HEIGHT, u, v)
     }
 
@@ -364,7 +459,7 @@ fn bilinear(table: &[[f32; 3]], width: usize, height: usize, u: f64, v: f64) -> 
 }
 
 fn multiscatter_texel(transmittance: &TransmittanceTable, r: f64, mu_s: f64) -> [f64; 3] {
-    multiscatter_texel_albedo(transmittance, r, mu_s, GROUND_ALBEDO)
+    multiscatter_texel_albedo(transmittance, r, mu_s, transmittance.1.ground_albedo())
 }
 
 fn multiscatter_texel_albedo(transmittance: &TransmittanceTable, r: f64, mu_s: f64, ground_albedo: f64) -> [f64; 3] {
@@ -372,6 +467,7 @@ fn multiscatter_texel_albedo(transmittance: &TransmittanceTable, r: f64, mu_s: f
     // transfer factor f_ms from 64 directions; Psi = L2 / (1 - f_ms).
     const SQRT_SAMPLES: usize = 8;
     const STEPS: usize = 32;
+    let model = transmittance.1;
     let sun = [(1.0 - mu_s * mu_s).max(0.0).sqrt(), 0.0, mu_s];
     let isotropic = 1.0 / (4.0 * PI);
     let solid_angle = 4.0 * PI / (SQRT_SAMPLES * SQRT_SAMPLES) as f64;
@@ -385,7 +481,7 @@ fn multiscatter_texel_albedo(transmittance: &TransmittanceTable, r: f64, mu_s: f
             let dir = [theta.cos() * sin_phi, theta.sin() * sin_phi, cos_phi];
             let mu = dir[2];
             let ground = distance_to_ground(r, mu);
-            let length = ground.unwrap_or_else(|| distance_to_top(r, mu));
+            let length = ground.unwrap_or_else(|| distance_to_top(r, mu, model));
             let dt = length / STEPS as f64;
             let mut throughput = [1.0; 3];
             let mut l = [0.0; 3];
@@ -394,7 +490,7 @@ fn multiscatter_texel_albedo(transmittance: &TransmittanceTable, r: f64, mu_s: f
                 let t = (s as f64 + 0.5) * dt;
                 let p = [dir[0] * t, dir[1] * t, r + dir[2] * t];
                 let rp = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
-                let m = medium(rp - GROUND_KM);
+                let m = model.medium(rp - GROUND_KM);
                 let mu_sp = (p[0] * sun[0] + p[2] * sun[2]) / rp;
                 let sun_t = transmittance.sun(rp, mu_sp);
                 for c in 0..3 {
@@ -428,15 +524,15 @@ fn multiscatter_texel_albedo(transmittance: &TransmittanceTable, r: f64, mu_s: f
     })
 }
 
-fn multiscatter_uv_to_r_mu(u: f64, v: f64) -> (f64, f64) {
+fn multiscatter_uv_to_r_mu(u: f64, v: f64, model: AtmosphereModel) -> (f64, f64) {
     let mu_s = texel_to_unit(u, MULTISCATTER_SIZE) * 2.0 - 1.0;
-    let r = GROUND_KM + texel_to_unit(v, MULTISCATTER_SIZE) * (TOP_KM - GROUND_KM);
+    let r = GROUND_KM + texel_to_unit(v, MULTISCATTER_SIZE) * (model.top_km() - GROUND_KM);
     (r.max(GROUND_KM + 0.01), mu_s)
 }
 
-fn sample_multiscatter(table: &[[f32; 3]], r: f64, mu_s: f64) -> [f64; 3] {
+fn sample_multiscatter(table: &[[f32; 3]], r: f64, mu_s: f64, model: AtmosphereModel) -> [f64; 3] {
     let u = unit_to_texel(0.5 + 0.5 * mu_s, MULTISCATTER_SIZE);
-    let v = unit_to_texel((r - GROUND_KM) / (TOP_KM - GROUND_KM), MULTISCATTER_SIZE);
+    let v = unit_to_texel((r - GROUND_KM) / (model.top_km() - GROUND_KM), MULTISCATTER_SIZE);
     bilinear(table, MULTISCATTER_SIZE, MULTISCATTER_SIZE, u, v)
 }
 
@@ -447,6 +543,11 @@ fn irradiance_texel(transmittance: &TransmittanceTable, multiscatter: &[[f32; 3]
     const AZIMUTHS: usize = 16;
     const ZENITHS: usize = 8;
     const STEPS: usize = 24;
+    let model = transmittance.1;
+    let g = match model {
+        AtmosphereModel::Physical => AEROSOL_G,
+        AtmosphereModel::Unreal => 0.8,
+    };
     let sun = [(1.0 - mu_s * mu_s).max(0.0).sqrt(), 0.0, mu_s];
     let mut e = [0.0; 3];
     for a in 0..AZIMUTHS {
@@ -457,8 +558,8 @@ fn irradiance_texel(transmittance: &TransmittanceTable, multiscatter: &[[f32; 3]
             let sin = (1.0 - mu * mu).sqrt();
             let dir = [phi.cos() * sin, phi.sin() * sin, mu];
             let cosine = dir[0] * sun[0] + dir[2] * sun[2];
-            let (pr, pm) = (rayleigh_phase(cosine), aerosol_phase(cosine));
-            let length = distance_to_top(r, mu);
+            let (pr, pm) = (rayleigh_phase(cosine), mie_phase(cosine, g));
+            let length = distance_to_top(r, mu, model);
             let dt = length / STEPS as f64;
             let mut throughput = [1.0; 3];
             let mut l = [0.0; 3];
@@ -466,10 +567,10 @@ fn irradiance_texel(transmittance: &TransmittanceTable, multiscatter: &[[f32; 3]
                 let t = (s as f64 + 0.5) * dt;
                 let p = [dir[0] * t, dir[1] * t, r + dir[2] * t];
                 let rp = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
-                let m = medium(rp - GROUND_KM);
+                let m = model.medium(rp - GROUND_KM);
                 let mu_sp = (p[0] * sun[0] + p[2] * sun[2]) / rp;
                 let sun_t = transmittance.sun(rp, mu_sp);
-                let psi = sample_multiscatter(multiscatter, rp, mu_sp);
+                let psi = sample_multiscatter(multiscatter, rp, mu_sp, model);
                 for c in 0..3 {
                     let source = sun_t[c] * (m.rayleigh[c] * pr + m.mie[c] * pm)
                         + psi[c] * (m.rayleigh[c] + m.mie[c]);
@@ -517,20 +618,32 @@ fn parallel_map<T: Send + Default + Clone, F: Fn(usize) -> T + Sync>(count: usiz
 /// The three tables, each spread over all cores (367 ms serially at
 /// startup, the largest share of the time to the first frame).
 pub fn bake() -> Tables {
+    bake_model(AtmosphereModel::Physical)
+}
+
+/// The IncredibleEarth80K SkyAtmosphere tables, stacked under the physical
+/// tables in the same LUT textures so switching looks requires no GPU rebuild.
+pub fn bake_unreal() -> Tables {
+    bake_model(AtmosphereModel::Unreal)
+}
+
+fn bake_model(model: AtmosphereModel) -> Tables {
     let transmittance: Vec<[f32; 3]> = parallel_map(TRANSMITTANCE_WIDTH * TRANSMITTANCE_HEIGHT, |index| {
         let (x, y) = (index % TRANSMITTANCE_WIDTH, index / TRANSMITTANCE_WIDTH);
-        let (r, mu) = transmittance_r_mu(
+        let (r, mu) = transmittance_r_mu_for(
             (x as f64 + 0.5) / TRANSMITTANCE_WIDTH as f64,
             (y as f64 + 0.5) / TRANSMITTANCE_HEIGHT as f64,
+            model,
         );
-        integrate_transmittance(r, mu).map(|v| v as f32)
+        integrate_transmittance_for(r, mu, model).map(|v| v as f32)
     });
-    let table = TransmittanceTable(&transmittance);
+    let table = TransmittanceTable(&transmittance, model);
     let multiscatter: Vec<[f32; 3]> = parallel_map(MULTISCATTER_SIZE * MULTISCATTER_SIZE, |index| {
         let (x, y) = (index % MULTISCATTER_SIZE, index / MULTISCATTER_SIZE);
         let (r, mu_s) = multiscatter_uv_to_r_mu(
             (x as f64 + 0.5) / MULTISCATTER_SIZE as f64,
             (y as f64 + 0.5) / MULTISCATTER_SIZE as f64,
+            model,
         );
         multiscatter_texel(&table, r, mu_s).map(|v| v as f32)
     });
@@ -541,6 +654,20 @@ pub fn bake() -> Tables {
         irradiance_texel(&table, &multiscatter, GROUND_KM + h.max(0.0), mu_s).map(|v| v as f32)
     });
     Tables { transmittance, multiscatter, irradiance }
+}
+
+/// Stack two `width x height` tables vertically with a two-row border seam
+/// (repeating the last row of `a` and the first row of `b`) so bilinear
+/// hardware sampling near the edge never bleeds across atmosphere models.
+pub fn stack_tables(a: &[[f32; 3]], b: &[[f32; 3]], width: usize, height: usize) -> Vec<[f32; 3]> {
+    debug_assert_eq!(a.len(), width * height);
+    debug_assert_eq!(b.len(), width * height);
+    let mut out = Vec::with_capacity(width * (2 * height + 2));
+    out.extend_from_slice(a);
+    out.extend_from_slice(&a[(height - 1) * width..]);
+    out.extend_from_slice(&b[..width]);
+    out.extend_from_slice(b);
+    out
 }
 
 /// IEEE half from f32 (round to nearest even; finite inputs only here).
@@ -620,7 +747,7 @@ mod tests {
             let (r, mu) = transmittance_r_mu((x as f64 + 0.5) / TRANSMITTANCE_WIDTH as f64, (y as f64 + 0.5) / TRANSMITTANCE_HEIGHT as f64);
             integrate_transmittance(r, mu).map(|v| v as f32)
         }).collect();
-        let table = TransmittanceTable(&transmittance);
+        let table = TransmittanceTable(&transmittance, AtmosphereModel::Physical);
         for h in [0.5, 3.0, 8.0, 15.0] {
             for mu_s in [0.2, 0.5, 0.8] {
                 let a = multiscatter_texel_albedo(&table, GROUND_KM + h, mu_s, GROUND_ALBEDO);
@@ -874,5 +1001,21 @@ mod tests {
         let e = bilinear(&tables.irradiance, IRRADIANCE_WIDTH, IRRADIANCE_HEIGHT, u, v);
         assert!(e[2] > e[0] && e[1] > 0.05 && e[1] < 0.3, "sky irradiance {e:?}");
         assert!(tables.multiscatter.iter().all(|m| m.iter().all(|v| v.is_finite() && *v >= 0.0)));
+    }
+
+    #[test]
+    fn unreal_tables_are_finite_and_stack_cleanly() {
+        let physical = bake();
+        let unreal = bake_unreal();
+        assert_eq!(unreal.transmittance.len(), TRANSMITTANCE_WIDTH * TRANSMITTANCE_HEIGHT);
+        assert!(unreal.transmittance.iter().all(|t| t.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v))));
+        assert!(unreal.multiscatter.iter().all(|m| m.iter().all(|v| v.is_finite() && *v >= 0.0)));
+        let stacked = stack_tables(&physical.transmittance, &unreal.transmittance, TRANSMITTANCE_WIDTH, TRANSMITTANCE_HEIGHT);
+        assert_eq!(stacked.len(), TRANSMITTANCE_WIDTH * (2 * TRANSMITTANCE_HEIGHT + 2));
+        // Seam rows duplicate the bordering rows of each half.
+        let seam_top = &stacked[TRANSMITTANCE_HEIGHT * TRANSMITTANCE_WIDTH..(TRANSMITTANCE_HEIGHT + 1) * TRANSMITTANCE_WIDTH];
+        let seam_bot = &stacked[(TRANSMITTANCE_HEIGHT + 1) * TRANSMITTANCE_WIDTH..(TRANSMITTANCE_HEIGHT + 2) * TRANSMITTANCE_WIDTH];
+        assert_eq!(seam_top, &physical.transmittance[(TRANSMITTANCE_HEIGHT - 1) * TRANSMITTANCE_WIDTH..]);
+        assert_eq!(seam_bot, &unreal.transmittance[..TRANSMITTANCE_WIDTH]);
     }
 }

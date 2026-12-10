@@ -1,4 +1,6 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
+#include "unreal_profile.glsl"
 
 // Earth: surface, clouds, atmosphere, airglow and aurora, in scene-linear
 // radiance. Unit: a white Lambertian surface under a zenith Sun at 1 AU is
@@ -45,7 +47,7 @@ layout(set = 0, binding = 19) uniform sampler2D sky_irradiance;
 // flat over water; a 1x1 flat texture when not installed.
 layout(set = 0, binding = 20) uniform sampler2D relief_normals;
 
-layout(set = 1, binding = 0) uniform sampler2DArray vt_day_atlas;
+layout(set = 1, binding = 0) uniform sampler2D vt_day_atlas;
 layout(set = 1, binding = 1) uniform usampler2DArray vt_page_table;
 layout(set = 1, binding = 2, std140) uniform VtParams {
     uvec4 base_dimensions_mip_count_enabled;
@@ -61,9 +63,12 @@ layout(set = 1, binding = 4, std140) uniform StaticVtParams {
     uvec4 base_dimensions_mip_count_enabled;
     uvec4 page_table_dimensions_slots_tile_size;
 } svt;
-layout(set = 1, binding = 5) uniform sampler2DArray static_night_atlas;
-layout(set = 1, binding = 6) uniform sampler2DArray static_clouds_atlas;
-layout(set = 1, binding = 7) uniform sampler2DArray static_relief_atlas;
+layout(set = 1, binding = 5) uniform sampler2D static_night_atlas;
+layout(set = 1, binding = 6) uniform sampler2D static_clouds_atlas;
+layout(set = 1, binding = 7) uniform sampler2D static_relief_atlas;
+// Dedicated packed 2D BC4 tile cache + page table for 32K/16K IncredibleEarth80K clouds.
+layout(set = 1, binding = 8) uniform sampler2D unreal_cloud_atlas;
+layout(set = 1, binding = 9) uniform usampler2DArray unreal_cloud_page_table;
 
 layout(push_constant) uniform FrameData {
     vec4 camera_position_distance;  // xyz camera, w pre-exposure
@@ -156,8 +161,15 @@ layout(constant_id = 0) const int METER_MODE = 0;
 // themselves.
 layout(set = 2, binding = 0) uniform sampler2D cloud_layer;
 layout(set = 2, binding = 1) uniform sampler2D cloud_shadow_layer;
+// Standalone IncredibleEarth80K max-realism look specialized at pipeline creation
+// (constant_id = 2) so unreachable Live/Unreal code is completely dead-code-eliminated.
+layout(constant_id = 2) const int CLOUD_LOOK = 0;
+bool unreal_clouds() {
+    return CLOUD_LOOK != 0;
+}
+
 bool cloud_layer_valid() {
-    return METER_MODE == 0;
+    return METER_MODE == 0 && !unreal_clouds();
 }
 
 // Pre-exposure of the night series, EV 16 (post.rs holds the same number for
@@ -255,15 +267,27 @@ bool sphere_span(vec3 origin, vec3 direction, float radius, out float t0, out fl
     return true;
 }
 
+float r_top() {
+    return unreal_clouds() ? R_TOP_UNREAL : R_TOP;
+}
+
+float lut_v(float v, float height) {
+    return (v * height + (unreal_clouds() ? height + 2.0 : 0.0)) / (2.0 * height + 2.0);
+}
+
+const float H_TOP_PHYS = sqrt(R_TOP * R_TOP - R_GROUND * R_GROUND);
+const float H_TOP_UNREAL = sqrt(R_TOP_UNREAL * R_TOP_UNREAL - R_GROUND * R_GROUND);
+
 vec2 transmittance_uv(float r, float mu) {
-    float h = sqrt(R_TOP * R_TOP - R_GROUND * R_GROUND);
+    float top = r_top();
+    float h = unreal_clouds() ? H_TOP_UNREAL : H_TOP_PHYS;
     float rho = sqrt(max(r * r - R_GROUND * R_GROUND, 0.0));
-    float d = max(-r * mu + sqrt(max(r * r * (mu * mu - 1.0) + R_TOP * R_TOP, 0.0)), 0.0);
-    float d_min = R_TOP - r;
+    float d = max(-r * mu + sqrt(max(r * r * (mu * mu - 1.0) + top * top, 0.0)), 0.0);
+    float d_min = top - r;
     float d_max = rho + h;
     float x_mu = clamp((d - d_min) / max(d_max - d_min, 1.0e-3), 0.0, 1.0);
     float x_r = clamp(rho / h, 0.0, 1.0);
-    return vec2(0.5 / 256.0 + x_mu * (255.0 / 256.0), 0.5 / 64.0 + x_r * (63.0 / 64.0));
+    return vec2(0.5 / 256.0 + x_mu * (255.0 / 256.0), lut_v(0.5 / 64.0 + x_r * (63.0 / 64.0), 64.0));
 }
 
 // Transmittance from radius r toward a light at zenith cosine mu, with the
@@ -278,7 +302,7 @@ vec3 light_transmittance(float r, float mu, float angular_radius) {
 
 vec3 multiscatter(float r, float mu) {
     vec2 uv = vec2(0.5 / 32.0 + (0.5 + 0.5 * mu) * (31.0 / 32.0),
-        0.5 / 32.0 + clamp((r - R_GROUND) / (R_TOP - R_GROUND), 0.0, 1.0) * (31.0 / 32.0));
+        lut_v(0.5 / 32.0 + clamp((r - R_GROUND) / (r_top() - R_GROUND), 0.0, 1.0) * (31.0 / 32.0), 32.0));
     return textureLod(sky_multiscatter, uv, 0.0).rgb;
 }
 
@@ -286,7 +310,7 @@ vec3 multiscatter(float r, float mu) {
 // top-of-atmosphere solar irradiance.
 vec3 sky_irradiance_at(float r, float mu) {
     vec2 uv = vec2(0.5 / 64.0 + (0.5 + 0.5 * mu) * (63.0 / 64.0),
-        0.5 / 16.0 + clamp((r - R_GROUND) / 16.0, 0.0, 1.0) * (15.0 / 16.0));
+        lut_v(0.5 / 16.0 + clamp((r - R_GROUND) / 16.0, 0.0, 1.0) * (15.0 / 16.0), 16.0));
     return textureLod(sky_irradiance, uv, 0.0).rgb;
 }
 
@@ -322,7 +346,7 @@ bool live_sea_ice() {
 
 // Observed cloud properties at binding 6 (top height, thickness, ice).
 bool live_cloud_props() {
-    return (uint(frame.material_state.x) & 64u) != 0u;
+    return (uint(frame.material_state.x) & 64u) != 0u && !unreal_clouds();
 }
 
 bool live_cloud_detail() {
@@ -365,14 +389,36 @@ vec3 aerosol_extinction_at(vec3 unit) {
 // (1 + a mu^1.3 (albedo - 0.12) / 0.58). Sen's limb over the Southern Ocean
 // decks is that much brighter than ours (blue 0.55 vs 0.39-0.42).
 vec3 multiscatter_gain(float mu_sun, float albedo_below) {
+    if (unreal_clouds()) return vec3(1.0);
     return 1.0 + vec3(2.5, 2.1, 1.5) * pow(max(mu_sun, 0.0), 1.3) * ((albedo_below - GROUND_HAZE_ALBEDO) / 0.58);
 }
 
 void march(vec3 origin, vec3 direction, float t0, float t1, float dense, int steps,
     Light sun, Light moon, bool with_moon, float albedo_below, inout vec3 radiance, inout vec3 transmittance) {
     if (t1 <= t0) return;
+    if (unreal_clouds() && t0 <= 0.0) t1 = min(t1, t0 + 566.0);
+    // Pure night-umbra fast path in Unreal mode: when both segment endpoints
+    // lie well inside Earth's shadow (below the top-of-atmosphere horizon cosine
+    // -0.201), sunlight and multiscatter vanish along the entire chord — replace
+    // the 12-16 step march with a single analytic transmittance ratio lookup.
+    if (unreal_clouds() && !with_moon) {
+        vec3 p_a = origin + direction * t0 - UNREAL_ATM_CENTER_KM;
+        vec3 p_b = origin + direction * t1 - UNREAL_ATM_CENTER_KM;
+        float ra = length(p_a);
+        float rb = length(p_b);
+        if (dot(p_a, sun.direction) < -0.22 * ra && dot(p_b, sun.direction) < -0.22 * rb) {
+            float mu_a = dot(p_a, -direction) / ra;
+            float mu_b = dot(p_b, -direction) / rb;
+            if (mu_a >= 0.0 && mu_b >= 0.0) {
+                vec3 ta = textureLod(sky_transmittance, transmittance_uv(ra, mu_a), 0.0).rgb;
+                vec3 tb = textureLod(sky_transmittance, transmittance_uv(rb, mu_b), 0.0).rgb;
+                transmittance *= clamp(tb / max(ta, vec3(1.0e-4)), vec3(0.0), vec3(1.0));
+                return;
+            }
+        }
+    }
     dense = clamp(dense, t0, t1);
-    vec3 aerosol_extinction = aerosol_extinction_at(normalize(origin + direction * dense));
+    vec3 aerosol_extinction = unreal_clouds() ? AEROSOL_EXTINCTION : aerosol_extinction_at(normalize(origin + direction * dense));
     float split = (dense - t0) / (t1 - t0);
     float previous = t0;
     for (int i = 1; i <= steps; ++i) {
@@ -388,15 +434,28 @@ void march(vec3 origin, vec3 direction, float t0, float t1, float dense, int ste
         float dt = t - previous;
         vec3 p = origin + direction * (previous + 0.5 * dt);
         previous = t;
-        float r = length(p);
+        vec3 pa = unreal_clouds() ? p - UNREAL_ATM_CENTER_KM : p;
+        float r = length(pa);
         float h = r - R_GROUND;
-        float rayleigh_density = air_density(max(h, 0.0));
-        float aerosol_density = exp(-max(h, 0.0) / AEROSOL_SCALE);
-        float ozone_density = max(1.0 - abs(h - 25.0) / 15.0, 0.0);
-        vec3 rayleigh = RAYLEIGH_SCATTERING * rayleigh_density;
-        vec3 aerosol = aerosol_extinction * AEROSOL_ALBEDO * aerosol_density;
-        vec3 extinction = rayleigh + aerosol_extinction * aerosol_density + OZONE_ABSORPTION * ozone_density;
-        vec3 n = p / r;
+        vec3 rayleigh;
+        vec3 aerosol;
+        vec3 extinction;
+        if (unreal_clouds()) {
+            float hu = max(h + UNREAL_GROUND_OFFSET_KM, 0.0);
+            float dm = exp(-hu / UNREAL_MIE_KM);
+            rayleigh = UNREAL_RAYLEIGH * exp(-hu / UNREAL_RAYLEIGH_KM);
+            aerosol = vec3(UNREAL_MIE_SCATTERING * dm);
+            extinction = rayleigh + aerosol + UNREAL_MIE_ABSORPTION * dm
+                + UNREAL_OZONE * max(1.0 - abs(hu - UNREAL_OZONE_TIP_KM) / UNREAL_OZONE_WIDTH_KM, 0.0);
+        } else {
+            float rayleigh_density = air_density(max(h, 0.0));
+            float aerosol_density = exp(-max(h, 0.0) / AEROSOL_SCALE);
+            float ozone_density = max(1.0 - abs(h - 25.0) / 15.0, 0.0);
+            rayleigh = RAYLEIGH_SCATTERING * rayleigh_density;
+            aerosol = aerosol_extinction * AEROSOL_ALBEDO * aerosol_density;
+            extinction = rayleigh + aerosol_extinction * aerosol_density + OZONE_ABSORPTION * ozone_density;
+        }
+        vec3 n = pa / r;
         float mu_sun = dot(n, sun.direction);
         vec3 source = sun.irradiance * (light_transmittance(r, mu_sun, sun.angular_radius)
                 * (rayleigh * sun.rayleigh + aerosol * sun.aerosol)
@@ -527,6 +586,14 @@ uint vt_page(uint x, uint y, uint mip) {
     return texelFetch(vt_page_table, ivec3(ivec2(x, y), int(mip)), 0).r;
 }
 
+// Sample a 264x264 tile from a packed 2D VT atlas (zero 2D-array slice padding).
+vec4 sample_packed_vt(sampler2D atlas, uint slot, vec2 local) {
+    ivec2 sz = textureSize(atlas, 0);
+    uint cols = max(uint(sz.x) / 264u, 1u);
+    vec2 origin = vec2(float(slot % cols), float(slot / cols)) * 264.0;
+    return textureLod(atlas, (origin + local * 256.0 + 4.0) / vec2(sz), 0.0);
+}
+
 // Must equal `vt_feedback::VT_MIP_BIAS`: shared mip bias, 0.0 = exact match.
 const float VT_MIP_BIAS = 0.0;
 vec4 sample_day_vt(vec2 uv, vec2 dx, vec2 dy, out bool hit) {
@@ -548,11 +615,9 @@ vec4 sample_day_vt(vec2 uv, vec2 dx, vec2 dy, out bool hit) {
         uvec2 page = min(uvec2(wrapped_uv * vec2(dims)), dims - 1u);
         uint slot = vt_page(page.x, page.y, uint(mip));
         if (slot != 0xffffffffu && slot < vt.page_table_dimensions_slots_tile_size.z) {
-            vec2 mip_uv = wrapped_uv * vec2(dims);
-            vec2 local = fract(mip_uv);
-            vec2 atlas_uv = (local * 256.0 + 4.0) / float(vt.page_table_dimensions_slots_tile_size.w);
+            vec2 local = fract(wrapped_uv * vec2(dims));
             hit = true;
-            return texture(vt_day_atlas, vec3(atlas_uv, float(slot)));
+            return sample_packed_vt(vt_day_atlas, slot, local);
         }
     }
     return vec4(0.0);
@@ -561,6 +626,28 @@ vec4 sample_day_vt(vec2 uv, vec2 dx, vec2 dy, out bool hit) {
 vec4 sample_day_material(vec2 mesh_uv0, vec2 dx, vec2 dy) {
     // EarthVT uses the canonical equirectangular coordinates directly. The
     // 5x5 block remap belongs only to the diagnostic fallback preview.
+    if (unreal_clouds()) {
+        // Sample Blue Marble first; skip both Sentinel-2 VT lookups on 71% ocean
+        // pixels (preview.a >= 0.99) and coarse orbital/globe views where
+        // fine == coarse (detail == 1.0).
+        vec4 preview = sample_day_preview(mesh_uv0, dx, dy);
+        if (preview.a < 0.99 && (length(dx) < (1.0 / 8192.0) || length(dy) < (1.0 / 4096.0))) {
+            bool hit;
+            vec4 vt_colour = sample_day_vt(mesh_uv0, dx, dy, hit);
+            if (hit) {
+                vec2 cdx = dx * max(1.0, (1.0 / 8192.0) / max(length(dx), 1.0e-9));
+                vec2 cdy = dy * max(1.0, (1.0 / 4096.0) / max(length(dy), 1.0e-9));
+                bool coarse_hit;
+                vec4 coarse = sample_day_vt(mesh_uv0, cdx, cdy, coarse_hit);
+                const vec3 Y = vec3(0.2126, 0.7152, 0.0722);
+                if (coarse_hit) {
+                    float detail = clamp(dot(vt_colour.rgb, Y) / max(dot(coarse.rgb, Y), 1.0e-4), 0.35, 2.8);
+                    preview.rgb *= mix(1.0, detail, 1.0 - preview.a);
+                }
+            }
+        }
+        return preview;
+    }
     bool hit;
     vec4 vt_colour = sample_day_vt(mesh_uv0, dx, dy, hit);
     return hit ? vt_colour : sample_day_preview(mesh_uv0, dx, dy);
@@ -629,7 +716,7 @@ float static_lod(vec2 dx, vec2 dy) {
 
 // One level of a static layer: the resident page of `mip`, or the nearest
 // coarser resident one, or the tail.
-vec4 static_level(sampler2DArray atlas, sampler2D tail, vec2 uv, int mip) {
+vec4 static_level(sampler2D atlas, sampler2D tail, vec2 uv, int mip) {
     int mips = int(svt.base_dimensions_mip_count_enabled.z);
     vec2 wrapped_uv = vec2(fract(uv.x), clamp(uv.y, 0.0, 1.0));
     for (int level = mip; level < mips; ++level) {
@@ -638,8 +725,7 @@ vec4 static_level(sampler2DArray atlas, sampler2D tail, vec2 uv, int mip) {
         uint slot = texelFetch(static_page_table, ivec3(ivec2(page), level), 0).r;
         if (slot != 0xffffffffu && slot < svt.page_table_dimensions_slots_tile_size.z) {
             vec2 local = fract(wrapped_uv * vec2(dims));
-            vec2 atlas_uv = (local * 256.0 + 4.0) / float(svt.page_table_dimensions_slots_tile_size.w);
-            return textureLod(atlas, vec3(atlas_uv, float(slot)), 0.0);
+            return sample_packed_vt(atlas, slot, local);
         }
     }
     return textureLod(tail, uv, 0.0);
@@ -648,7 +734,7 @@ vec4 static_level(sampler2DArray atlas, sampler2D tail, vec2 uv, int mip) {
 // A static layer with trilinear blending between its two nearest levels;
 // coarser than the streamed levels it is the tail with the hardware's
 // anisotropic filtering. Without the static VT the tail is the full map.
-vec4 sample_static(sampler2DArray atlas, sampler2D tail, vec2 uv, vec2 dx, vec2 dy) {
+vec4 sample_static(sampler2D atlas, sampler2D tail, vec2 uv, vec2 dx, vec2 dy) {
     dx.x -= round(dx.x);
     dy.x -= round(dy.x);
     if (!static_vt()) return textureGrad(tail, uv, dx, dy);
@@ -1410,6 +1496,9 @@ vec3 lightning_light(vec2 uv, vec3 normal, float pixel_km, float time) {
     return light;
 }
 
+#include "unreal_earth.glsl"
+#include "unreal_aurora.glsl"
+
 void main() {
     vec2 surface_uv = in_uv;
     vec2 global_xy = frame.viewport_rect.xy + surface_uv * frame.viewport_rect.zw;
@@ -1440,8 +1529,27 @@ void main() {
     // and drew a dashed line of open water along 180 degrees (Ross Sea).
     map_dx.x -= round(map_dx.x);
     map_dy.x -= round(map_dy.x);
+    // Compute Unreal cloud shell UV gradients in uniform control flow for
+    // 8x hardware anisotropic sampling (`textureGrad`) across all 3440x1440 pixels.
+    vec3 unreal_cloud_normal = earth_normal;
+    vec2 unreal_cloud_uv = map_uv;
+    vec2 unreal_cloud_dx = map_dx;
+    vec2 unreal_cloud_dy = map_dy;
+    float unreal_t_cloud = -1.0;
+    if (unreal_clouds()) {
+        float u_cloud_r = surface_radius * (1.0 + UP_CLOUD_KM / 6378.137);
+        unreal_t_cloud = sphere_intersection(camera, ray, u_cloud_r);
+        unreal_cloud_normal = normalize(camera + ray * max(unreal_t_cloud, 0.0));
+        unreal_cloud_uv = sphere_uv(unreal_cloud_normal);
+        unreal_cloud_dx = dFdx(unreal_cloud_uv);
+        unreal_cloud_dy = dFdy(unreal_cloud_uv);
+        unreal_cloud_dx.x -= round(unreal_cloud_dx.x);
+        unreal_cloud_dy.x -= round(unreal_cloud_dy.x);
+    }
     float atmosphere_t0, atmosphere_t1;
-    bool in_air = sphere_span(camera, ray, atmosphere_radius, atmosphere_t0, atmosphere_t1) && atmosphere_t1 > 0.0;
+    float atm_radius = unreal_clouds() ? surface_radius * (R_TOP_UNREAL / R_GROUND) : atmosphere_radius;
+    vec3 atm_camera = unreal_clouds() ? camera - UNREAL_ATM_CENTER_KM / KM_PER_UNIT : camera;
+    bool in_air = sphere_span(atm_camera, ray, atm_radius, atmosphere_t0, atmosphere_t1) && atmosphere_t1 > 0.0;
     // The Moon in front of the Earth and its air (seen from beyond it: the
     // Artemis II Earthset) is the star pass's: leave it, and at its
     // anti-aliased limb draw only the uncovered share. The meter reads the
@@ -1462,25 +1570,28 @@ void main() {
     if (!in_air && sphere_intersection(camera, ray, night_glow_top_radius) < 0.0) {
         discard;
     }
+    if (unreal_clouds() && !in_air && sphere_intersection(camera, ray, UNREAL_AURORA_TOP_R) < 0.0) {
+        discard;
+    }
 
     float solar_au = frame.celestial_distances.x * (6378.137 / 149597870.7);
     float sun_irradiance = 1.0 / (solar_au * solar_au);
-    float moon_irradiance = moonlight_scale();
+    float moon_irradiance = unreal_clouds() ? 0.0 : moonlight_scale();
     float exposure = preexposure();
     // Moonlight matters only once the camera has opened up for the night.
     // The meter's first draw always counts it (a reading that changed with
     // the exposure would feed back into it); its sunlit draw never does:
     // moonlit air read as sunlit gave a moonlit view the dusk compensation,
     // 2.6 stops under the night exposure.
-    bool with_moon = METER_MODE == 1 || (METER_MODE == 0 && moon_irradiance * exposure > 2.0e-4);
+    bool with_moon = !unreal_clouds() && (METER_MODE == 1 || (METER_MODE == 0 && moon_irradiance * exposure > 2.0e-4));
     float view_sun = dot(ray, sun);
-    float view_moon = dot(ray, moon);
+    float view_moon = unreal_clouds() ? 0.0 : dot(ray, moon);
     // Scattered radiance per unit irradiance is per steradian; the scene
     // unit (white Lambertian = 1) is irradiance / pi, hence the factor pi.
     Light sun_light = Light(sun, vec3(PI * sun_irradiance), SUN_ANGULAR_RADIUS,
-        rayleigh_phase(view_sun), aerosol_phase(view_sun));
+        rayleigh_phase(view_sun), unreal_clouds() ? unreal_mie_phase(view_sun) : aerosol_phase(view_sun));
     Light moon_light = Light(moon, vec3(PI * moon_irradiance), MOON_ANGULAR_RADIUS,
-        rayleigh_phase(view_moon), aerosol_phase(view_moon));
+        unreal_clouds() ? 0.0 : rayleigh_phase(view_moon), unreal_clouds() ? 0.0 : aerosol_phase(view_moon));
 
     vec3 origin_km = camera * KM_PER_UNIT;
     float t_entry = max(atmosphere_t0, 0.0) * KM_PER_UNIT;
@@ -1504,7 +1615,108 @@ void main() {
     float meter_city = 0.0;
     float meter_city_cloud = 0.0;
 
-    if (earth_distance > 0.0) {
+    if (earth_distance > 0.0 && unreal_clouds()) {
+        // Standalone IncredibleEarth80K path: evaluate the 11.49 km cloud layer
+        // FIRST so (1) clouds sit inside true above-cloud Rayleigh atmosphere,
+        // and (2) opaque storm decks (ucloud.a >= 0.995) skip 100% of ground
+        // VT, relief, shadow, specular, night, and under-cloud march work.
+        float t_ground = earth_distance * KM_PER_UNIT;
+        vec3 point = earth_point;
+        vec3 normal = earth_normal;
+        float view_cos = max(dot(normal, -ray), 0.0);
+        float mu_sun = dot(normal, sun);
+        lit_ground = mu_sun > -0.16;
+        float t_cloud = unreal_t_cloud * KM_PER_UNIT;
+        bool through_cloud = t_cloud > 0.0 && t_cloud < t_ground && !clouds_off();
+        vec4 ucloud = vec4(0.0);
+        vec4 shared_aux = vec4(1.0, 0.0, 0.0, 0.0);
+        float cloud_field_val = 0.0;
+        if (through_cloud) {
+            float view_mu = max(dot(unreal_cloud_normal, -ray), 0.05);
+            float cloud_mu = dot(unreal_cloud_normal, sun);
+            vec3 aurora_bounce = unreal_aurora_cloud_bounce(unreal_cloud_normal, sun, sun_irradiance);
+            ucloud = unreal_cloud_layer_eval(
+                unreal_cloud_normal, unreal_cloud_uv, unreal_cloud_dx, unreal_cloud_dy,
+                view_mu, cloud_mu, sun, moon, aurora_bounce, sun_irradiance,
+                cloud_field_val, shared_aux);
+        }
+        if (through_cloud && ucloud.a >= 0.995) {
+            if (view_cos < 0.35) {
+                vec3 above_rad = vec3(0.0);
+                vec3 above_trans = vec3(1.0);
+                march(origin_km, ray, t_entry, t_cloud, t_cloud, 8, sun_light, moon_light, false,
+                    GROUND_HAZE_ALBEDO, above_rad, above_trans);
+                float limb_w = smoothstep(0.35, 0.06, view_cos);
+                radiance = mix(ucloud.rgb, above_rad + above_trans * ucloud.rgb, limb_w * 0.65);
+            } else {
+                radiance = ucloud.rgb;
+            }
+        } else {
+            vec4 day_material = sample_day_material(map_uv, map_dx, map_dy);
+            float pole = smoothstep(0.99966, 0.999994, abs(normal.z));
+            float south_cap = pole * step(normal.z, 0.0);
+            day_material = mix(day_material, vec4(0.88, 0.88, 0.88, 0.0), south_cap);
+            float water = day_material.a;
+            if (!through_cloud) {
+                shared_aux = unreal_aux_sample(map_uv);
+            }
+            // Skip GEBCO relief VT fetches on 71% ocean pixels (flat water).
+            vec3 shading_normal = normal;
+            if (water < 0.99 && pole < 0.999) {
+                vec3 rn = normalize(mix(relief_normal(normal, map_uv, map_dx, map_dy), normal, pole));
+                shading_normal = normalize(mix(normal, rn,
+                    (0.12 + clamp(mu_sun, 0.0, 1.0) / 5.0) * UP_GROUND_NORMAL_STRENGTH));
+            }
+            float unreal_shadow = 0.0;
+            if (mu_sun > -0.05 && !clouds_off()) {
+                float c = max(length(normal.xy), 1.0e-4);
+                vec3 e_u = vec3(normal.y, -normal.x, 0.0) / c;
+                vec3 e_v = vec3(normal.z * normal.x / c, normal.z * normal.y / c, -c);
+                vec2 shift = vec2(dot(sun, e_u) / (2.0 * UP_SHADOW_SHIFT), dot(sun, e_v) / UP_SHADOW_SHIFT);
+                float unreal_km = max(length(vec2(map_dx.x * 40075.0 * c, map_dx.y * 20037.5)),
+                                      length(vec2(map_dy.x * 40075.0 * c, map_dy.y * 20037.5)));
+                vec4 unused_m; vec4 unused_a;
+                unreal_shadow = clamp(unreal_field_sample(map_uv, map_dx, map_dy, normal, unreal_km, shift, false, unused_m, unused_a) * UP_MASTER_OPACITY, 0.0, 1.0);
+            }
+            float toning = clamp(mu_sun, 0.0, 1.0) * 0.25 + UP_NOON_TONING;
+            vec3 base = mix(vec3(UP_GROUND_MIN), vec3(UP_GROUND_MAX), day_material.rgb);
+            float blend = 1.0 - unreal_shadow * shared_aux.g * UP_SHADOW_GROUND;
+            vec3 overlay = mix(2.0 * base * blend, 1.0 - 2.0 * (1.0 - base) * (1.0 - blend), step(0.5, base));
+            vec3 albedo = pow(clamp(overlay, 0.0, 1.0), vec3(toning));
+
+            float sun_visible = solar_visibility(point);
+            vec3 ground_atm = point * KM_PER_UNIT - UNREAL_ATM_CENTER_KM;
+            float r_atm = length(ground_atm);
+            float mu_atm = dot(ground_atm / r_atm, sun);
+            vec3 sun_beam = light_transmittance(r_atm, mu_atm, SUN_ANGULAR_RADIUS) * sun_irradiance * sun_visible;
+            float lambert = max(dot(shading_normal, sun), 0.0);
+            vec3 ground = albedo * (sun_beam * lambert + UP_MOONLIGHT * sun_irradiance * max(dot(shading_normal, moon), 0.0));
+            if (mu_sun > -0.15 && mu_sun < 0.35) {
+                vec3 glow = clamp(albedo * 30.0 * UP_RED_STRENGTH * vec3(1.0, 0.496242, 0.068455)
+                    * ((mu_sun + 0.8) * 0.05) * ((mu_sun - 0.35) * -0.1), 0.0, 1.0);
+                ground += glow * lambert * UP_SUNSET_BOOST * (PI / UP_SUN_LUX) * sun_irradiance;
+            }
+            if (mu_sun > -0.02) {
+                ground += unreal_ground_specular(normal, sun, ray, sun_beam, water, unreal_shadow);
+            }
+            if (mu_sun < 0.18) {
+                ground += unreal_ground_night_emissive(
+                    map_uv, map_dx, map_dy, normal, shading_normal, sun, water,
+                    shared_aux, cloud_field_val, sun_irradiance);
+            }
+            vec3 gnd_rad = vec3(0.0);
+            vec3 gnd_trans = vec3(1.0);
+            int atm_steps = view_cos > 0.35 ? 8 : 12;
+            march(origin_km, ray, t_entry, t_ground, t_ground, atm_steps, sun_light, moon_light, false,
+                GROUND_HAZE_ALBEDO, gnd_rad, gnd_trans);
+            radiance = gnd_rad + gnd_trans * (ground * UNREAL_SURFACE_TRANSMISSION);
+            if (through_cloud) {
+                radiance = mix(radiance, ucloud.rgb, ucloud.a);
+            }
+        }
+        transmittance = vec3(0.0);
+        coverage = 1.0;
+    } else if (earth_distance > 0.0) {
         float t_ground = earth_distance * KM_PER_UNIT;
         vec3 point = earth_point;
         vec3 normal = earth_normal;
@@ -1576,7 +1788,7 @@ void main() {
         // Blue Marble oceans are open all year; lay today's pack ice over
         // them. Snow-covered first-year ice is a little greyer and bluer
         // than the ice sheet, and it has no specular glint.
-        if (live_sea_ice() && water > 0.0) {
+        if (!unreal_clouds() && live_sea_ice() && water > 0.0) {
             float ice = water * textureGrad(cloud_terrain_height, map_uv, map_dx, map_dy).g;
             albedo = mix(albedo, vec3(0.70, 0.75, 0.80), ice);
             water -= ice;
@@ -1592,7 +1804,7 @@ void main() {
         // reads mottled grey (~0.2-0.3, as VIIRS shows it) beside white
         // prairie. IMS lake and coastal ice (G) covers the Great Lakes,
         // Ladoga and the Caspian that the 10 km sea-ice product leaves open.
-        if (live_snow()) {
+        if (!unreal_clouds() && live_snow()) {
             vec4 surface_state = textureGrad(snow_cover, map_uv, map_dx, map_dy);
             vec2 white = surface_state.rg;
             // B: today's wind over the sea (pipeline/surface_state.py), 0
@@ -1651,286 +1863,290 @@ void main() {
         float phase = acos(clamp(dot(sun, -ray), -1.0, 1.0));
         lambert *= 1.0 + 0.3 * (1.0 - water) * exp(-phase / 0.05);
         vec3 ground = albedo * (sun_beam * lambert * sun_shadow + sky * (1.0 - 0.6 * cloud_shadow));
-        // Ocean surface: Cox-Munk sunglint plus the Fresnel reflection of
-        // the sky (~2 % near nadir, rising toward grazing views, where the
-        // mirrored ray sees the bright sky near the horizon rather than the
-        // sky's average).
         float view_cos = max(dot(normal, -ray), 0.0);
-        float fresnel = 0.02037 + 0.97963 * pow(1.0 - view_cos, 5.0);
-        // Calm streaks and slicks (a few km to a few hundred) glint
-        // brighter, rough water dimmer: the texture inside ISS sunglint,
-        // where one 7 m/s everywhere drew a smooth even glow. The clouds'
-        // 1/f^2 fractal stretched 4:1 along the mostly zonal winds (tiles
-        // ~500 by 125 km, read ~4 km fine); isotropic it read as haze.
-        // The wind itself (sea_wind, 25 km cells) sets the glint's width.
-        float calm = 1.0;
-        if (water > 0.0) {
-            // Mip 2 of the 256 texel fractal: four levels down in the 1024
-            // texture that stretches it (two in the old one).
-            const float calm_lod = 4.0;                      // log2(1024 / 64)
-            // A slow warp moves each ~500 x 125 km repeat against its
-            // neighbours (as cloud_noise4 does): read straight, the repeats
-            // lined up into a diamond mesh over the glint in the globe view
-            // (Arabian Sea, 07 Nov), several hundred km of it at a time.
-            vec2 calm_uv = map_uv * vec2(80.0, 160.0) * noise_scale();
-            calm_uv += 0.35 * vec2(sin(calm_uv.y * 1.37 + 1.7) + sin(calm_uv.x * 0.71 + 4.1),
-                                   sin(calm_uv.x * 1.13 + 2.9) + sin(calm_uv.y * 0.83 + 0.6));
-            // At least four levels down, coarser once a pixel spans more
-            // (the globe: its ~2 km texels at mip 4 grained the glint).
-            vec2 calm_texels = vec2(80.0, 160.0) * noise_scale() * vec2(textureSize(tiling_noise, 0));
-            float footprint_lod = log2(max(max(length(map_dx * calm_texels), length(map_dy * calm_texels)), 1.0));
-            calm = clamp(1.0 + 1.5 * (textureLod(tiling_noise, calm_uv, max(calm_lod, footprint_lod)).r
-                - textureLod(tiling_noise, vec2(0.5), 16.0).r), 0.55, 1.45);
-        }
-        // Light scattered through a cloud makes no glint: the cloud's shadow
-        // takes it all, a dark hole in the glint as in the footage. The
-        // camera's saturation tinted a white glint peach; footage shows it
-        // silver under a high Sun.
-        float slope_variance = 0.003 + 0.00512 * sea_wind;
-        vec3 glint = cox_munk_glint(normal, sun, ray, slope_variance) * sun_beam * ((1.0 - cloud_shadow) * calm);
-        glint = mix(vec3(dot(glint, vec3(0.2126, 0.7152, 0.0722))), glint, 0.75);
-        ground += water * (glint + fresnel * sky * (1.0 + 1.5 * (1.0 - view_cos)));
-        // Light the ground reflects and the air then scatters forward still
-        // reaches the camera from about the same place, in the ground's own
-        // colour, but the march's transmittance removes it as if absorbed;
-        // the multiple-scattering table gives it back only as the haze of a
-        // grey 0.12 ground (src/sky.rs GROUND_ALBEDO). From orbit the
-        // Sahara read blue/green 1.02 where a successive-orders solution of
-        // this same atmosphere gives 0.89, and the open sea was too bright.
-        // Add the difference: two-stream forward fractions (Rayleigh 1/2,
-        // aerosol 0.91 x its albedo) match that solution to ~5 % near nadir
-        // and ~10 % at 70 degrees.
-        vec3 forward_depth = 0.5 * RAYLEIGH_SCATTERING * AIR_COLUMN
-            + (0.91 * AEROSOL_ALBEDO * AEROSOL_SCALE) * aerosol_extinction_at(normal);
-        ground += (exp(forward_depth / max(view_cos, 0.2)) - 1.0)
-            * (ground - GROUND_HAZE_ALBEDO * (sun_beam * max(mu_sun, 0.0) + sky));
+        {
+            // Ocean surface: Cox-Munk sunglint plus the Fresnel reflection of
+            // the sky (~2 % near nadir, rising toward grazing views, where the
+            // mirrored ray sees the bright sky near the horizon rather than the
+            // sky's average).
+            float fresnel = 0.02037 + 0.97963 * pow(1.0 - view_cos, 5.0);
+            // Calm streaks and slicks (a few km to a few hundred) glint
+            // brighter, rough water dimmer: the texture inside ISS sunglint,
+            // where one 7 m/s everywhere drew a smooth even glow. The clouds'
+            // 1/f^2 fractal stretched 4:1 along the mostly zonal winds (tiles
+            // ~500 by 125 km, read ~4 km fine); isotropic it read as haze.
+            // The wind itself (sea_wind, 25 km cells) sets the glint's width.
+            float calm = 1.0;
+            if (water > 0.0) {
+                // Mip 2 of the 256 texel fractal: four levels down in the 1024
+                // texture that stretches it (two in the old one).
+                const float calm_lod = 4.0;                      // log2(1024 / 64)
+                // A slow warp moves each ~500 x 125 km repeat against its
+                // neighbours (as cloud_noise4 does): read straight, the repeats
+                // lined up into a diamond mesh over the glint in the globe view
+                // (Arabian Sea, 07 Nov), several hundred km of it at a time.
+                vec2 calm_uv = map_uv * vec2(80.0, 160.0) * noise_scale();
+                calm_uv += 0.35 * vec2(sin(calm_uv.y * 1.37 + 1.7) + sin(calm_uv.x * 0.71 + 4.1),
+                                       sin(calm_uv.x * 1.13 + 2.9) + sin(calm_uv.y * 0.83 + 0.6));
+                // At least four levels down, coarser once a pixel spans more
+                // (the globe: its ~2 km texels at mip 4 grained the glint).
+                vec2 calm_texels = vec2(80.0, 160.0) * noise_scale() * vec2(textureSize(tiling_noise, 0));
+                float footprint_lod = log2(max(max(length(map_dx * calm_texels), length(map_dy * calm_texels)), 1.0));
+                calm = clamp(1.0 + 1.5 * (textureLod(tiling_noise, calm_uv, max(calm_lod, footprint_lod)).r
+                    - textureLod(tiling_noise, vec2(0.5), 16.0).r), 0.55, 1.45);
+            }
+            // Light scattered through a cloud makes no glint: the cloud's shadow
+            // takes it all, a dark hole in the glint as in the footage. The
+            // camera's saturation tinted a white glint peach; footage shows it
+            // silver under a high Sun.
+            float slope_variance = 0.003 + 0.00512 * sea_wind;
+            vec3 glint = cox_munk_glint(normal, sun, ray, slope_variance) * sun_beam * ((1.0 - cloud_shadow) * calm);
+            glint = mix(vec3(dot(glint, vec3(0.2126, 0.7152, 0.0722))), glint, 0.75);
+            ground += water * (glint + fresnel * sky * (1.0 + 1.5 * (1.0 - view_cos)));
+            // Light the ground reflects and the air then scatters forward still
+            // reaches the camera from about the same place, in the ground's own
+            // colour, but the march's transmittance removes it as if absorbed;
+            // the multiple-scattering table gives it back only as the haze of a
+            // grey 0.12 ground (src/sky.rs GROUND_ALBEDO). From orbit the
+            // Sahara read blue/green 1.02 where a successive-orders solution of
+            // this same atmosphere gives 0.89, and the open sea was too bright.
+            // Add the difference: two-stream forward fractions (Rayleigh 1/2,
+            // aerosol 0.91 x its albedo) match that solution to ~5 % near nadir
+            // and ~10 % at 70 degrees.
+            vec3 forward_depth = 0.5 * RAYLEIGH_SCATTERING * AIR_COLUMN
+                + (0.91 * AEROSOL_ALBEDO * AEROSOL_SCALE) * aerosol_extinction_at(normal);
+            ground += (exp(forward_depth / max(view_cos, 0.2)) - 1.0)
+                * (ground - GROUND_HAZE_ALBEDO * (sun_beam * max(mu_sun, 0.0) + sky));
 
-        // Night: moonlight, starlight/airglow and city lights.
-        vec3 moon_beam = light_transmittance(r_ground, mu_moon, MOON_ANGULAR_RADIUS) * moon_irradiance;
-        float night = 1.0 - smoothstep(-0.05, 0.02, mu_sun);
-        float lamps_mu = lamp_mu(mu_sun, sun_visible);
-        float lamps_on = 1.0 - smoothstep(-0.05, 0.02, lamps_mu);
-        vec3 night_light = NIGHT_TINT * night_gain(mu_sun);
-        // The moonlit sky lights the ground as the sunlit sky does by day
-        // (the same table): a tenth of the direct light under a high Moon,
-        // half of it under a low one, and all there is in a shadow.
-        vec3 moon_sky = sky_irradiance_at(r_ground, mu_moon) * moon_irradiance;
-        ground += albedo * (moon_beam * max(dot(shading_normal, moon), 0.0) + moon_sky + NIGHT_SKY_IRRADIANCE) * night_light;
-        ground += water * cox_munk_glint(normal, moon, ray, slope_variance) * moon_beam * night_light;
-        // Lights are hidden by daylight at any exposure; skip the fetches.
-        if (night > 0.0) {
-            // Black Marble lights are grayscale radiance; colour them by lamp
-            // type and intensity: sodium suburbs read orange, LED suburbs
-            // cool white, and dense cores warm white in both.
-            float lights = nasa_lights(sample_static(static_night_atlas, night_emission, map_uv, map_dx, map_dy).r);
-            // In radiance (VIIRS-like): suburbs 10-50 nW (0.4-2), dense
-            // cores 100-400 (4-16).
-            float bright = night_log_radiance() ? smoothstep(0.8, 6.0, lights) : smoothstep(0.02, 0.25, lights);
-            // (Sodium cores stay orange-yellow: brighter, not whiter; a camera
-            // turns them yellow-white only by clipping, which the night
-            // highlight compression in post.frag now avoids. High-pressure
-            // sodium gives a camera little blue: at 0.18 of red the Gulf's
-            // lights read blue/green 0.54 against the footage's 0.29-0.36.)
-            vec3 sodium_lamp = mix(vec3(1.0, 0.42, 0.03), vec3(1.0, 0.58, 0.07), bright);
-            vec3 led_lamp = mix(vec3(0.80, 0.90, 1.0), vec3(1.0, 0.97, 0.90), bright);
-            vec2 lamps = lamp_shares(map_uv);
-            // (Unlit ground, most of the night side, skips the district hash.)
-            vec2 kind = lights > 0.0 ? lamp_district(map_uv, map_dx, map_dy, lamps) : lamps;
-            vec3 city = (led_lamp + (sodium_lamp - led_lamp) * kind.x + (COOL_LAMP - led_lamp) * kind.y) * lights;
-            // Light scattered by the air over a city: a faint wide halo.
-            float texture_width = float(textureSize(night_emission, 0).x);
-            float narrow = city_glow_at(map_uv, max(log2(texture_width * 0.0044), 0.0));
-            float wide = city_glow_at(map_uv, max(log2(texture_width * 0.0120), 0.0));
-            city += diffuse_lamp(lamps) * (narrow * 0.06 + wide * 0.04);
-            ground += city * CITY_RADIANCE * lamps_on * night_gain(lamps_mu);
-            if (METER_MODE == 1) meter_city = dot(city, vec3(0.2126, 0.7152, 0.0722)) * CITY_RADIANCE * night;
+            // Night: moonlight, starlight/airglow and city lights.
+            vec3 moon_beam = light_transmittance(r_ground, mu_moon, MOON_ANGULAR_RADIUS) * moon_irradiance;
+            float night = 1.0 - smoothstep(-0.05, 0.02, mu_sun);
+            float lamps_mu = lamp_mu(mu_sun, sun_visible);
+            float lamps_on = 1.0 - smoothstep(-0.05, 0.02, lamps_mu);
+            vec3 night_light = NIGHT_TINT * night_gain(mu_sun);
+            // The moonlit sky lights the ground as the sunlit sky does by day
+            // (the same table): a tenth of the direct light under a high Moon,
+            // half of it under a low one, and all there is in a shadow.
+            vec3 moon_sky = sky_irradiance_at(r_ground, mu_moon) * moon_irradiance;
+            ground += albedo * (moon_beam * max(dot(shading_normal, moon), 0.0) + moon_sky + NIGHT_SKY_IRRADIANCE) * night_light;
+            ground += water * cox_munk_glint(normal, moon, ray, slope_variance) * moon_beam * night_light;
+            // Lights are hidden by daylight at any exposure; skip the fetches.
+            if (night > 0.0) {
+                // Black Marble lights are grayscale radiance; colour them by lamp
+                // type and intensity: sodium suburbs read orange, LED suburbs
+                // cool white, and dense cores warm white in both.
+                float lights = nasa_lights(sample_static(static_night_atlas, night_emission, map_uv, map_dx, map_dy).r);
+                // In radiance (VIIRS-like): suburbs 10-50 nW (0.4-2), dense
+                // cores 100-400 (4-16).
+                float bright = night_log_radiance() ? smoothstep(0.8, 6.0, lights) : smoothstep(0.02, 0.25, lights);
+                // (Sodium cores stay orange-yellow: brighter, not whiter; a camera
+                // turns them yellow-white only by clipping, which the night
+                // highlight compression in post.frag now avoids. High-pressure
+                // sodium gives a camera little blue: at 0.18 of red the Gulf's
+                // lights read blue/green 0.54 against the footage's 0.29-0.36.)
+                vec3 sodium_lamp = mix(vec3(1.0, 0.42, 0.03), vec3(1.0, 0.58, 0.07), bright);
+                vec3 led_lamp = mix(vec3(0.80, 0.90, 1.0), vec3(1.0, 0.97, 0.90), bright);
+                vec2 lamps = lamp_shares(map_uv);
+                // (Unlit ground, most of the night side, skips the district hash.)
+                vec2 kind = lights > 0.0 ? lamp_district(map_uv, map_dx, map_dy, lamps) : lamps;
+                vec3 city = (led_lamp + (sodium_lamp - led_lamp) * kind.x + (COOL_LAMP - led_lamp) * kind.y) * lights;
+                // Light scattered by the air over a city: a faint wide halo.
+                float texture_width = float(textureSize(night_emission, 0).x);
+                float narrow = city_glow_at(map_uv, max(log2(texture_width * 0.0044), 0.0));
+                float wide = city_glow_at(map_uv, max(log2(texture_width * 0.0120), 0.0));
+                city += diffuse_lamp(lamps) * (narrow * 0.06 + wide * 0.04);
+                ground += city * CITY_RADIANCE * lamps_on * night_gain(lamps_mu);
+                if (METER_MODE == 1) meter_city = dot(city, vec3(0.2126, 0.7152, 0.0722)) * CITY_RADIANCE * night;
+            }
         }
 
         // Air between the cloud tops and the ground, then the ground itself.
         float t_cloud = sphere_intersection(camera, ray, cloud_radius) * KM_PER_UNIT;
         bool through_cloud = t_cloud > 0.0 && t_cloud < t_ground && !clouds_off();
-        float t_split = through_cloud ? t_cloud : t_ground;
-        vec3 above_radiance = vec3(0.0);
-        vec3 above_transmittance = vec3(1.0);
-        // Short downward paths need fewer samples than grazing views;
-        // preserve the 16-step integration near the horizon and the
-        // separate 32-step limb march below.
-        int air_steps = view_cos > 0.35 ? 12 : 16;
-        // What lies below lights the air from beneath: the observed cover.
-        float albedo_below = live_clouds() && !clouds_off()
-            ? mix(GROUND_HAZE_ALBEDO, 0.7, clamp(live_cloud_cover(map_uv, map_dx, map_dy), 0.0, 1.0)) : GROUND_HAZE_ALBEDO;
-        march(origin_km, ray, t_entry, t_split, t_split, air_steps, sun_light, moon_light, with_moon, albedo_below,
-            above_radiance, above_transmittance);
-        vec3 below_radiance = vec3(0.0);
-        vec3 below_transmittance = vec3(1.0);
-        if (through_cloud) {
-            march(origin_km, ray, t_cloud, t_ground, t_ground, 6, sun_light, moon_light, with_moon, GROUND_HAZE_ALBEDO,
-                below_radiance, below_transmittance);
-            // Air under the tops that lies in cloud shadow scatters little
-            // sunlight: over the sea it is most of a cumulus shadow.
-            if (cloud_layer_valid()) below_radiance *= 1.0 - texelFetch(cloud_shadow_layer, ivec2(gl_FragCoord.xy), 0).g;
-        }
-        vec3 under = below_radiance + below_transmittance * ground;
+        {
+            float t_split = through_cloud ? t_cloud : t_ground;
+            vec3 above_radiance = vec3(0.0);
+            vec3 above_transmittance = vec3(1.0);
+            // Short downward paths need fewer samples than grazing views;
+            // preserve the 16-step integration near the horizon and the
+            // separate 32-step limb march below.
+            int air_steps = view_cos > 0.35 ? 12 : 16;
+            // What lies below lights the air from beneath: the observed cover.
+            float albedo_below = live_clouds() && !clouds_off()
+                ? mix(GROUND_HAZE_ALBEDO, 0.7, clamp(live_cloud_cover(map_uv, map_dx, map_dy), 0.0, 1.0)) : GROUND_HAZE_ALBEDO;
+            march(origin_km, ray, t_entry, t_split, t_split, air_steps, sun_light, moon_light, with_moon, albedo_below,
+                above_radiance, above_transmittance);
+            vec3 below_radiance = vec3(0.0);
+            vec3 below_transmittance = vec3(1.0);
+            if (through_cloud) {
+                march(origin_km, ray, t_cloud, t_ground, t_ground, 6, sun_light, moon_light, with_moon, GROUND_HAZE_ALBEDO,
+                    below_radiance, below_transmittance);
+                // Air under the tops that lies in cloud shadow scatters little
+                // sunlight: over the sea it is most of a cumulus shadow.
+                if (cloud_layer_valid()) below_radiance *= 1.0 - texelFetch(cloud_shadow_layer, ivec2(gl_FragCoord.xy), 0).g;
+            }
+            vec3 under = below_radiance + below_transmittance * ground;
 
-        if (through_cloud) {
-            vec3 cloud_normal = normalize(camera + ray * (t_cloud / KM_PER_UNIT));
-            vec2 cloud_uv = sphere_uv(cloud_normal);
-            vec4 props = cloud_props(cloud_uv);
-            // Clouds sit at their observed top height: met at the mean 5.5 km
-            // shell, the ray is carried on to its own layer (one parallax
-            // step; heights vary over ~20 km, so one is enough).
-            if (live_cloud_props()) {
-                float t_layer = sphere_intersection(camera, ray, surface_radius * (1.0 + props.x / R_GROUND)) * KM_PER_UNIT;
-                if (t_layer > 0.0 && t_layer < t_ground) {
-                    cloud_normal = normalize(camera + ray * (t_layer / KM_PER_UNIT));
-                    cloud_uv = sphere_uv(cloud_normal);
-                }
-            }
-            float view_mu = max(dot(cloud_normal, -ray), 0.05);
-            float slant = min(sqrt(1.0 - view_mu * view_mu) / view_mu, 12.0);
-            vec3 cloud_sample;
-            float r_cloud = R_GROUND + props.x;
-            vec3 shell_km = cloud_normal * r_cloud;
-            vec3 px = dFdx(shell_km);
-            vec3 py = dFdy(shell_km);
-            float cloud_mu = dot(cloud_normal, sun);
-            float cloud_moon_mu = dot(cloud_normal, moon);
-            // What multiplies the light at the cloud: for the Sun and the
-            // Moon their cosine on the cloud's relief (and the Sun's cut by
-            // the cloud's shadow on itself), for the sky its share.
-            float sun_factor;
-            float moon_factor;
-            float sky_light = 0.6;
-            // Thick cloud tops scatter strongly back toward the Sun and stay
-            // bright at grazing light (not Lambertian): a small forward/back
-            // term keeps sunset tops lit, as ISS photos show.
-            float cloud_lambert = 0.12 * smoothstep(-0.02, 0.05, cloud_mu) + 0.88 * max(cloud_mu, 0.0);
-            if (live_clouds() && cloud_layer_valid()) {
-                // The pre-pass found this cloud (cloud_layer.frag): opacity,
-                // albedo, the factor of the Sun (the Moon's once the Sun is
-                // down at the cloud; x2) and of the sky. Up close it is the
-                // volume's: a tower's sunlit side, its shaded side.
-                vec4 layer = texelFetch(cloud_layer, ivec2(gl_FragCoord.xy), 0);
-                cloud_sample = vec3(layer.x, layer.y, clamp((layer.y - 0.62) * 1.6, 0.0, 1.0) * 0.5);
-                bool sun_key = cloud_mu > -0.06;
-                sun_factor = sun_key ? 2.0 * layer.z : cloud_lambert;
-                moon_factor = sun_key ? max(cloud_moon_mu, 0.0) : 2.0 * layer.z;
-                sky_light = 0.6 * layer.w;
-            } else {
-                // Low Sun: a cumulus top shades the cloud behind it. Where the
-                // relief one step toward the Sun rises above the sunbeam
-                // (0.4 km over the step), the direct light is cut; some still
-                // diffuses through the tower. The relief is the noise's (the
-                // field's smooth part, ~0.6 km per standard deviation), faded
-                // out as the noise is once a pixel spans kilometres.
-                float self_shadow = 0.0;
-                if (live_clouds()) {
-                    cloud_sample = live_cloud(cloud_uv, cloud_normal, slant, props);
-                    float sun_mu = dot(cloud_normal, sun);
-                    float pixel_km = R_GROUND * max(length(dFdx(cloud_normal)), length(dFdy(cloud_normal)));
-                    if (sun_mu > 0.02 && sun_mu < 0.5 && cloud_sample.x > 0.02 && pixel_km < 6.0) {
-                        float tan_e = sun_mu * inversesqrt(1.0 - sun_mu * sun_mu);
-                        float step_km = min(0.4 / tan_e, 6.0);
-                        float broken = 1.0 - smoothstep(0.15, 0.6, cloud_sample.x);
-                        float here = cloud_field(cloud_normal, broken, props.z, pixel_km).z;
-                        float ahead = cloud_field(normalize(cloud_normal + normalize(sun - cloud_normal * sun_mu) * (step_km / R_GROUND)),
-                                                  broken, props.z, pixel_km).z;
-                        self_shadow = (1.0 - smoothstep(1.5, 6.0, pixel_km))
-                            * smoothstep(0.0, 0.25, (ahead - here) / 0.15 * 0.6 - step_km * tan_e);
+            if (through_cloud) {
+                vec3 cloud_normal = normalize(camera + ray * (t_cloud / KM_PER_UNIT));
+                vec2 cloud_uv = sphere_uv(cloud_normal);
+                vec4 props = cloud_props(cloud_uv);
+                // Clouds sit at their observed top height: met at the mean 5.5 km
+                // shell, the ray is carried on to its own layer (one parallax
+                // step; heights vary over ~20 km, so one is enough).
+                if (live_cloud_props()) {
+                    float t_layer = sphere_intersection(camera, ray, surface_radius * (1.0 + props.x / R_GROUND)) * KM_PER_UNIT;
+                    if (t_layer > 0.0 && t_layer < t_ground) {
+                        cloud_normal = normalize(camera + ray * (t_layer / KM_PER_UNIT));
+                        cloud_uv = sphere_uv(cloud_normal);
                     }
+                }
+                float view_mu = max(dot(cloud_normal, -ray), 0.05);
+                float slant = min(sqrt(1.0 - view_mu * view_mu) / view_mu, 12.0);
+                vec3 cloud_sample;
+                float r_cloud = R_GROUND + props.x;
+                vec3 shell_km = cloud_normal * r_cloud;
+                vec3 px = dFdx(shell_km);
+                vec3 py = dFdy(shell_km);
+                float cloud_mu = dot(cloud_normal, sun);
+                float cloud_moon_mu = dot(cloud_normal, moon);
+                // What multiplies the light at the cloud: for the Sun and the
+                // Moon their cosine on the cloud's relief (and the Sun's cut by
+                // the cloud's shadow on itself), for the sky its share.
+                float sun_factor;
+                float moon_factor;
+                float sky_light = 0.6;
+                // Thick cloud tops scatter strongly back toward the Sun and stay
+                // bright at grazing light (not Lambertian): a small forward/back
+                // term keeps sunset tops lit, as ISS photos show.
+                float cloud_lambert = 0.12 * smoothstep(-0.02, 0.05, cloud_mu) + 0.88 * max(cloud_mu, 0.0);
+                if (live_clouds() && cloud_layer_valid()) {
+                    // The pre-pass found this cloud (cloud_layer.frag): opacity,
+                    // albedo, the factor of the Sun (the Moon's once the Sun is
+                    // down at the cloud; x2) and of the sky. Up close it is the
+                    // volume's: a tower's sunlit side, its shaded side.
+                    vec4 layer = texelFetch(cloud_layer, ivec2(gl_FragCoord.xy), 0);
+                    cloud_sample = vec3(layer.x, layer.y, clamp((layer.y - 0.62) * 1.6, 0.0, 1.0) * 0.5);
+                    bool sun_key = cloud_mu > -0.06;
+                    sun_factor = sun_key ? 2.0 * layer.z : cloud_lambert;
+                    moon_factor = sun_key ? max(cloud_moon_mu, 0.0) : 2.0 * layer.z;
+                    sky_light = 0.6 * layer.w;
                 } else {
-                    float nasa = 1.0 - pow(1.0 - nasa_cloud_opacity(cloud_uv), 1.0 + CLOUD_ASPECT * slant);
-                    cloud_sample = vec3(nasa, nasa_cloud_albedo(cloud_uv), nasa);
+                    // Low Sun: a cumulus top shades the cloud behind it. Where the
+                    // relief one step toward the Sun rises above the sunbeam
+                    // (0.4 km over the step), the direct light is cut; some still
+                    // diffuses through the tower. The relief is the noise's (the
+                    // field's smooth part, ~0.6 km per standard deviation), faded
+                    // out as the noise is once a pixel spans kilometres.
+                    float self_shadow = 0.0;
+                    if (live_clouds()) {
+                        cloud_sample = live_cloud(cloud_uv, cloud_normal, slant, props);
+                        float sun_mu = dot(cloud_normal, sun);
+                        float pixel_km = R_GROUND * max(length(dFdx(cloud_normal)), length(dFdy(cloud_normal)));
+                        if (sun_mu > 0.02 && sun_mu < 0.5 && cloud_sample.x > 0.02 && pixel_km < 6.0) {
+                            float tan_e = sun_mu * inversesqrt(1.0 - sun_mu * sun_mu);
+                            float step_km = min(0.4 / tan_e, 6.0);
+                            float broken = 1.0 - smoothstep(0.15, 0.6, cloud_sample.x);
+                            float here = cloud_field(cloud_normal, broken, props.z, pixel_km).z;
+                            float ahead = cloud_field(normalize(cloud_normal + normalize(sun - cloud_normal * sun_mu) * (step_km / R_GROUND)),
+                                                      broken, props.z, pixel_km).z;
+                            self_shadow = (1.0 - smoothstep(1.5, 6.0, pixel_km))
+                                * smoothstep(0.0, 0.25, (ahead - here) / 0.15 * 0.6 - step_km * tan_e);
+                        }
+                    } else {
+                        float nasa = 1.0 - pow(1.0 - nasa_cloud_opacity(cloud_uv), 1.0 + CLOUD_ASPECT * slant);
+                        cloud_sample = vec3(nasa, nasa_cloud_albedo(cloud_uv), nasa);
+                    }
+                    // Cloud tops are lumpy: shade them as a height field whose
+                    // relief follows the cloud's depth (~1.5 km from edge to core).
+                    // Its slope comes from screen-space derivatives (no fetches),
+                    // solved into the tangent plane of the shell.
+                    vec2 relief_d = 1.5 * vec2(dFdx(cloud_sample.z), dFdy(cloud_sample.z));
+                    float gxx = dot(px, px);
+                    float gxy = dot(px, py);
+                    float gyy = dot(py, py);
+                    float det = gxx * gyy - gxy * gxy;
+                    vec3 slope = det > 1.0e-12
+                        ? ((gyy * relief_d.x - gxy * relief_d.y) * px + (gxx * relief_d.y - gxy * relief_d.x) * py) / det
+                        : vec3(0.0);
+                    slope *= min(1.0, 1.2 / max(length(slope), 1.0e-6));
+                    vec3 top_normal = normalize(cloud_normal - slope);
+                    // Light diffuses inside a cloud, so the shading wraps: a face
+                    // turned from the Sun is dimmed, not black.
+                    float top_mu = dot(top_normal, sun);
+                    sun_factor = cloud_lambert * (1.0 - 0.7 * self_shadow)
+                        * clamp(1.0 + 0.75 * (top_mu - cloud_mu) / max(cloud_mu, 0.12), 0.35, 1.6);
+                    moon_factor = max(cloud_moon_mu, 0.0) * clamp(1.0 + 0.75 * (dot(top_normal, moon) - cloud_moon_mu)
+                        / max(cloud_moon_mu, 0.12), 0.35, 1.6);
                 }
-                // Cloud tops are lumpy: shade them as a height field whose
-                // relief follows the cloud's depth (~1.5 km from edge to core).
-                // Its slope comes from screen-space derivatives (no fetches),
-                // solved into the tangent plane of the shell.
-                vec2 relief_d = 1.5 * vec2(dFdx(cloud_sample.z), dFdy(cloud_sample.z));
-                float gxx = dot(px, px);
-                float gxy = dot(px, py);
-                float gyy = dot(py, py);
-                float det = gxx * gyy - gxy * gxy;
-                vec3 slope = det > 1.0e-12
-                    ? ((gyy * relief_d.x - gxy * relief_d.y) * px + (gxx * relief_d.y - gxy * relief_d.x) * py) / det
-                    : vec3(0.0);
-                slope *= min(1.0, 1.2 / max(length(slope), 1.0e-6));
-                vec3 top_normal = normalize(cloud_normal - slope);
-                // Light diffuses inside a cloud, so the shading wraps: a face
-                // turned from the Sun is dimmed, not black.
-                float top_mu = dot(top_normal, sun);
-                sun_factor = cloud_lambert * (1.0 - 0.7 * self_shadow)
-                    * clamp(1.0 + 0.75 * (top_mu - cloud_mu) / max(cloud_mu, 0.12), 0.35, 1.6);
-                moon_factor = max(cloud_moon_mu, 0.0) * clamp(1.0 + 0.75 * (dot(top_normal, moon) - cloud_moon_mu)
-                    / max(cloud_moon_mu, 0.12), 0.35, 1.6);
-            }
-            float cloud_opacity = cloud_sample.x;
-            float cloud_albedo = cloud_sample.y;
-            float cloud_visible = solar_visibility(cloud_normal * (surface_radius * r_cloud / R_GROUND));
-            float cloud_lamps_mu = lamp_mu(cloud_mu, cloud_visible);
-            vec3 cloud_sun = light_transmittance(r_cloud, cloud_mu, SUN_ANGULAR_RADIUS) * sun_irradiance
-                * cloud_visible;
-            vec3 cloud_sky = sky_irradiance_at(r_cloud, cloud_mu) * sun_irradiance;
-            vec3 cloud_moon = light_transmittance(r_cloud, cloud_moon_mu, MOON_ANGULAR_RADIUS) * moon_irradiance;
-            float cloud_night = 1.0 - smoothstep(-0.12, 0.0, cloud_lamps_mu);
-            vec3 cloud_day = cloud_albedo * (cloud_sun * sun_factor + sky_light * cloud_sky);
-            // As for the ground: the air above the tops scatters their light
-            // forward, in their colour, not the grey 0.12 of the table. The
-            // haze over a cloud is the climatological one: little of the
-            // load is above the tops, and the local fetch cost 8 registers.
-            vec3 above_forward = 0.5 * RAYLEIGH_SCATTERING * air_column_above(props.x)
-                + (0.91 * AEROSOL_ALBEDO * AEROSOL_SCALE) * AEROSOL_EXTINCTION * exp(-props.x / AEROSOL_SCALE);
-            cloud_day += (exp(above_forward / max(view_mu, 0.2)) - 1.0)
-                * (cloud_day - GROUND_HAZE_ALBEDO * (cloud_sun * max(cloud_mu, 0.0) + cloud_sky));
-            vec3 cloud_colour = cloud_day
-                + cloud_albedo * (cloud_moon * moon_factor + NIGHT_SKY_IRRADIANCE
-                    + sky_light * sky_irradiance_at(r_cloud, cloud_moon_mu) * moon_irradiance)
-                    * NIGHT_TINT * night_gain(cloud_mu);
-            if (cloud_night > 0.0) {
-                // Thunderstorm lightning as seen from orbit: the flash lights the
-                // cloud from inside, so it takes the cloud's own shape,
-                // brightest through its thick cores.
-                float scatter = smoothstep(0.20, 0.60, cloud_opacity);
-                float thick = 0.3 + 0.9 * cloud_sample.z;
-                if (scatter > 0.0) {
-                    cloud_colour += lightning_light(cloud_uv, cloud_normal, max(length(px), length(py)), frame.celestial_state.w)
-                        * (cloud_night * scatter * thick * FLASH_RADIANCE * night_gain(cloud_lamps_mu));
+                float cloud_opacity = cloud_sample.x;
+                float cloud_albedo = cloud_sample.y;
+                float cloud_visible = solar_visibility(cloud_normal * (surface_radius * r_cloud / R_GROUND));
+                float cloud_lamps_mu = lamp_mu(cloud_mu, cloud_visible);
+                vec3 cloud_sun = light_transmittance(r_cloud, cloud_mu, SUN_ANGULAR_RADIUS) * sun_irradiance
+                    * cloud_visible;
+                vec3 cloud_sky = sky_irradiance_at(r_cloud, cloud_mu) * sun_irradiance;
+                vec3 cloud_moon = light_transmittance(r_cloud, cloud_moon_mu, MOON_ANGULAR_RADIUS) * moon_irradiance;
+                float cloud_night = 1.0 - smoothstep(-0.12, 0.0, cloud_lamps_mu);
+                vec3 cloud_day = cloud_albedo * (cloud_sun * sun_factor + sky_light * cloud_sky);
+                // As for the ground: the air above the tops scatters their light
+                // forward, in their colour, not the grey 0.12 of the table. The
+                // haze over a cloud is the climatological one: little of the
+                // load is above the tops, and the local fetch cost 8 registers.
+                vec3 above_forward = 0.5 * RAYLEIGH_SCATTERING * air_column_above(props.x)
+                    + (0.91 * AEROSOL_ALBEDO * AEROSOL_SCALE) * AEROSOL_EXTINCTION * exp(-props.x / AEROSOL_SCALE);
+                cloud_day += (exp(above_forward / max(view_mu, 0.2)) - 1.0)
+                    * (cloud_day - GROUND_HAZE_ALBEDO * (cloud_sun * max(cloud_mu, 0.0) + cloud_sky));
+                vec3 cloud_colour = cloud_day
+                    + cloud_albedo * (cloud_moon * moon_factor + NIGHT_SKY_IRRADIANCE
+                        + sky_light * sky_irradiance_at(r_cloud, cloud_moon_mu) * moon_irradiance)
+                        * NIGHT_TINT * night_gain(cloud_mu);
+                if (cloud_night > 0.0) {
+                    // Thunderstorm lightning as seen from orbit: the flash lights the
+                    // cloud from inside, so it takes the cloud's own shape,
+                    // brightest through its thick cores.
+                    float scatter = smoothstep(0.20, 0.60, cloud_opacity);
+                    float thick = 0.3 + 0.9 * cloud_sample.z;
+                    if (scatter > 0.0) {
+                        cloud_colour += lightning_light(cloud_uv, cloud_normal, max(length(px), length(py)), frame.celestial_state.w)
+                            * (cloud_night * scatter * thick * FLASH_RADIANCE * night_gain(cloud_lamps_mu));
+                    }
+                    // City light under the cloud comes through it, diffused over
+                    // about the cloud's thickness (a kilometre or two: the light
+                    // map's own resolution) and dimmed by what the cloud reflects
+                    // back down. Blurred over 48 and 176 km, as before, it lit
+                    // every deck within ~100 km of a town as a grey glow: moonless
+                    // desert cloud near the Nile showed as bright patches, where
+                    // ISS night footage shows black.
+                    float city_signal_cloud = city_signal_at(cloud_uv, vec2(0.0));
+                    // (Black Marble's plateau is <= 1, where the 1.4 power only
+                    // trims faint fog; VIIRS radiance is used as it is.)
+                    float under_lights = night_log_radiance() ? city_signal_cloud : pow(city_signal_cloud, 1.4);
+                    vec3 city_cloud = diffuse_lamp(lamp_shares(cloud_uv)) * ((1.0 - 0.8 * cloud_albedo) * under_lights)
+                        * cloud_night * CITY_RADIANCE * night_gain(cloud_lamps_mu);
+                    cloud_colour += city_cloud;
+                    if (METER_MODE == 1) meter_city_cloud = dot(city_cloud, vec3(0.2126, 0.7152, 0.0722));
                 }
-                // City light under the cloud comes through it, diffused over
-                // about the cloud's thickness (a kilometre or two: the light
-                // map's own resolution) and dimmed by what the cloud reflects
-                // back down. Blurred over 48 and 176 km, as before, it lit
-                // every deck within ~100 km of a town as a grey glow: moonless
-                // desert cloud near the Nile showed as bright patches, where
-                // ISS night footage shows black.
-                float city_signal_cloud = city_signal_at(cloud_uv, vec2(0.0));
-                // (Black Marble's plateau is <= 1, where the 1.4 power only
-                // trims faint fog; VIIRS radiance is used as it is.)
-                float under_lights = night_log_radiance() ? city_signal_cloud : pow(city_signal_cloud, 1.4);
-                vec3 city_cloud = diffuse_lamp(lamp_shares(cloud_uv)) * ((1.0 - 0.8 * cloud_albedo) * under_lights)
-                    * cloud_night * CITY_RADIANCE * night_gain(cloud_lamps_mu);
-                cloud_colour += city_cloud;
-                if (METER_MODE == 1) meter_city_cloud = dot(city_cloud, vec3(0.2126, 0.7152, 0.0722));
+                // Weighted as the image mixes them: ground lights behind the
+                // cloud's opacity, the cloud's own city glow by it.
+                if (METER_MODE == 1) meter_city = mix(meter_city, meter_city_cloud, cloud_opacity);
+                under = mix(under, cloud_colour, cloud_opacity);
             }
-            // Weighted as the image mixes them: ground lights behind the
-            // cloud's opacity, the cloud's own city glow by it.
-            if (METER_MODE == 1) meter_city = mix(meter_city, meter_city_cloud, cloud_opacity);
-            under = mix(under, cloud_colour, cloud_opacity);
+            if (METER_MODE == 1) meter_city *= dot(above_transmittance, vec3(0.2126, 0.7152, 0.0722));
+            radiance = above_radiance + above_transmittance * under;
         }
-        if (METER_MODE == 1) meter_city *= dot(above_transmittance, vec3(0.2126, 0.7152, 0.0722));
-        radiance = above_radiance + above_transmittance * under;
         transmittance = vec3(0.0);
         coverage = 1.0;
     } else if (in_air) {
         // Limb: the densest air is at the ray's closest approach.
         float t_closest = -dot(origin_km, ray);
         float limb_albedo = GROUND_HAZE_ALBEDO;
-        if (live_clouds() && !clouds_off()) {
+        if (!unreal_clouds() && live_clouds() && !clouds_off()) {
             vec2 tangent_uv = sphere_uv(normalize(origin_km + ray * t_closest));
             limb_albedo = mix(GROUND_HAZE_ALBEDO, 0.7, clamp(textureLod(cloud_terrain_height, tangent_uv, 6.0).r, 0.0, 1.0));
         }
-        march(origin_km, ray, t_entry, t_exit, t_closest, 32, sun_light, moon_light, with_moon, limb_albedo,
-            radiance, transmittance);
+        march(origin_km, ray, t_entry, t_exit, t_closest, 32, sun_light, moon_light,
+            with_moon && !unreal_clouds(), limb_albedo, radiance, transmittance);
         coverage = 1.0 - dot(transmittance, vec3(0.2126, 0.7152, 0.0722));
         if (METER_MODE == 2) {
             // Air seen past the limb is sunlit where its closest approach
@@ -1942,17 +2158,24 @@ void main() {
             meter_sunlit = mu_tangent >= 0.0 ? 1.0 : smoothstep(R_GROUND - 60.0, R_GROUND, shadow_axis);
         }
     }
-    float far_half = 0.5 + 0.5 * dot(transmittance, vec3(0.2126, 0.7152, 0.0722));
-    // The aurora as the mean of this pixel and its two neighbours in the
-    // 2x2 quad (each marched at another quarter-step offset): from the
-    // screen-space differences of a value all four pixels compute.
-    vec3 aurora = aurora_emission(camera, ray, sun, earth_distance);
     vec2 quad_side = 1.0 - 2.0 * (gl_FragCoord.xy - 2.0 * floor(gl_FragCoord.xy * 0.5) - 0.5);
-    aurora = max(aurora + (dFdxFine(aurora) * quad_side.x + dFdyFine(aurora) * quad_side.y) * (1.0 / 3.0), vec3(0.0));
-    vec3 night_sky = aurora_display_gain() * aurora * night_gain()
-        + night_airglow(camera, ray, sun, earth_distance, far_half)
-        * (night_sky_gate(camera, sun) * airglow_display_gain(exposure));
-    radiance += night_sky;
+    if (unreal_clouds()) {
+        radiance += unreal_atmosphere_rim(camera, ray, sun, earth_distance, sun_irradiance);
+        vec3 u_aurora = unreal_aurora_emission(camera, ray, sun, earth_distance, sun_irradiance);
+        u_aurora = max(u_aurora + (dFdxFine(u_aurora) * quad_side.x + dFdyFine(u_aurora) * quad_side.y) * (1.0 / 3.0), vec3(0.0));
+        radiance += u_aurora;
+    } else {
+        float far_half = 0.5 + 0.5 * dot(transmittance, vec3(0.2126, 0.7152, 0.0722));
+        // The aurora as the mean of this pixel and its two neighbours in the
+        // 2x2 quad (each marched at another quarter-step offset): from the
+        // screen-space differences of a value all four pixels compute.
+        vec3 aurora = aurora_emission(camera, ray, sun, earth_distance);
+        aurora = max(aurora + (dFdxFine(aurora) * quad_side.x + dFdyFine(aurora) * quad_side.y) * (1.0 / 3.0), vec3(0.0));
+        vec3 night_sky = aurora_display_gain() * aurora * night_gain()
+            + night_airglow(camera, ray, sun, earth_distance, far_half)
+            * (night_sky_gate(camera, sun) * airglow_display_gain(exposure));
+        radiance += night_sky;
+    }
     if (METER_MODE != 0) {
         // The meter's draws: scene luminance (draw 1 keeps red, draw 2
         // green, by write mask) and coverage. Clamped as the image is at a

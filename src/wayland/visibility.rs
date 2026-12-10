@@ -59,12 +59,13 @@ use wayland_protocols::wp::presentation_time::client::{
 use super::hypr_ipc::{request, socket_path};
 use crate::vulkan::OutputView;
 
-/// The window list is read this often; a change is read again at once.
-const POLL_EVERY: Duration = Duration::from_secs(1);
+/// The window list is read this often; Hyprland's event socket wakes immediately
+/// on window/workspace/fullscreen changes via `nudge()`.
+const POLL_EVERY: Duration = Duration::from_secs(3);
 const POLL_AFTER_CHANGE: Duration = Duration::from_millis(250);
 /// A probe that answered asks again after this long (only a compositor that
 /// keeps drawing answers at once; a still one answers at its next frame).
-const REARM: Duration = Duration::from_millis(100);
+const REARM: Duration = Duration::from_millis(250);
 /// After the windows changed the whole output is drawn for this long: the
 /// compositor may still be animating them.
 const SETTLE: Duration = Duration::from_millis(400);

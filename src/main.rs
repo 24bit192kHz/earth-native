@@ -4,6 +4,7 @@ mod astronomy;
 mod atmosphere;
 mod body;
 mod camera;
+mod cloud_look;
 mod data_dir;
 mod day_color;
 mod debug_capture;
@@ -21,6 +22,8 @@ mod sky;
 mod solar_system;
 mod star_catalog;
 mod star_panorama;
+mod unreal_cloud_vt;
+mod unreal_profile;
 mod vt_feedback;
 #[allow(dead_code)]
 mod vt_streamer;
@@ -92,6 +95,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "weather" => {
             if args.next().as_deref() != Some("reload") || args.next().is_some() { return usage(); }
             let response = ipc::request(Request::WeatherReload)?;
+            if response.starts_with("error") { return Err(response.into()); }
+            println!("{response}");
+            Ok(())
+        }
+        "clouds" => {
+            let look = args.next();
+            if args.next().is_some() { return usage(); }
+            let response = ipc::request(Request::Clouds { look })?;
             if response.starts_with("error") { return Err(response.into()); }
             println!("{response}");
             Ok(())
@@ -228,7 +239,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn usage() -> Result<(), Box<dyn std::error::Error>> {
-    Err("usage: earth-native {start [--debug]|stop|restart [--debug]|control [MONITOR]|body {earth|moon|mercury|venus|mars|jupiter|saturn|uranus|neptune} [instant]|status|capture_frame|camera {live|globe|next|aurora|reset|zoom {in|out}|iss HEADING PITCH|auto FOV|pov LAT LON ALT_KM HEADING PITCH|auto [FOV]|moon [YAW PITCH MOON_RADII]|artemis [earth] [HEADING PITCH FOV]|YAW PITCH DISTANCE}|validate-bundle MANIFEST.json|celestial {show|freeze|sun YAW PITCH|moon YAW PITCH|live}|time {show|unix SECONDS|live}|serve [--debug]}".into())
+    Err("usage: earth-native {start [--debug]|stop|restart [--debug]|control [MONITOR]|body {earth|moon|mercury|venus|mars|jupiter|saturn|uranus|neptune} [instant]|status|capture_frame|clouds [live|unreal|max|toggle]|camera {live|globe|next|aurora|reset|zoom {in|out}|iss HEADING PITCH|auto FOV|pov LAT LON ALT_KM HEADING PITCH|auto [FOV]|moon [YAW PITCH MOON_RADII]|artemis [earth] [HEADING PITCH FOV]|YAW PITCH DISTANCE}|validate-bundle MANIFEST.json|celestial {show|freeze|sun YAW PITCH|moon YAW PITCH|live}|time {show|unix SECONDS|live}|serve [--debug]}".into())
 }
 
 fn parse_debug_flag(
@@ -315,9 +326,10 @@ fn serve(debug_screenshots: bool) -> Result<(), Box<dyn std::error::Error>> {
 
     let (listener, socket) = ipc::bind_listener()?;
     let socket = std::rc::Rc::new(socket);
+    let sub_handle = loop_handle.clone();
     loop_handle.insert_source(
         Generic::new(listener, Interest::READ, Mode::Edge),
-        |_, listener, app| {
+        move |_, listener, app| {
             loop {
                 match listener.accept() {
                     Ok((stream, _)) => {
@@ -326,7 +338,16 @@ fn serve(debug_screenshots: bool) -> Result<(), Box<dyn std::error::Error>> {
                         let response = match ipc::read_request(&stream) {
                             Ok(ipc::Request::Json(line)) => match serde_json::from_str::<serde_json::Value>(&line) {
                                 Ok(request) if request["cmd"] == "subscribe" => {
+                                    let was_empty = !app.has_subscribers();
                                     app.add_subscriber(stream, request["hz"].as_f64().unwrap_or(10.0));
+                                    if was_empty {
+                                        let _ = sub_handle.insert_source(Timer::from_duration(Duration::from_millis(10)), |_, _, app| {
+                                            match app.service_subscribers() {
+                                                Some(delay) => TimeoutAction::ToDuration(delay),
+                                                None => TimeoutAction::Drop,
+                                            }
+                                        });
+                                    }
                                     continue;
                                 }
                                 Ok(request) => app.handle_json(&request).to_string(),
@@ -355,11 +376,6 @@ fn serve(debug_screenshots: bool) -> Result<(), Box<dyn std::error::Error>> {
             Ok(PostAction::Continue)
         },
     )?;
-    // The control panels' state stream (and their commands), ~10 Hz while
-    // one listens.
-    loop_handle.insert_source(Timer::immediate(), |_, _, app| {
-        TimeoutAction::ToDuration(app.service_subscribers())
-    })?;
     let render = |app: &mut NativeApp, socket: &ipc::BoundSocket| {
         if let Err(error) = app.render_frame() {
             if let Some(result) = vulkan::unrecoverable_render_error(error.as_ref()) {

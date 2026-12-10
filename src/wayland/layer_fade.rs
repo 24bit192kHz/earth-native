@@ -25,6 +25,9 @@ use serde_json::Value;
 use super::hypr_ipc::{request, socket_path};
 
 const CHECK_EVERY: Duration = Duration::from_secs(1);
+/// Back off blocking Hyprland `j/layers` checks once all layers are healthy;
+/// compositor events immediately re-arm via `arm_now`.
+const CHECK_IDLE: Duration = Duration::from_secs(5);
 const NAMESPACE: &str = "earth-native";
 const PANEL_NAMESPACE: &str = "earth-control";
 /// The panel gets this long to map afresh before it is asked again.
@@ -48,6 +51,10 @@ impl LayerFadeWatch {
         Self { socket: socket_path(), next_check: now, suspects: Vec::new(), panel_suspects: Vec::new(), panel_asked: None, panel_stranded: false }
     }
 
+    pub(super) fn arm_now(&mut self, now: Instant) {
+        self.next_check = now;
+    }
+
     /// Output names whose layer has been stranded for two checks in a row.
     pub(super) fn stranded_outputs(&mut self, now: Instant) -> Vec<String> {
         let Some(socket) = self.socket.as_deref() else {
@@ -56,15 +63,16 @@ impl LayerFadeWatch {
         if now < self.next_check {
             return Vec::new();
         }
-        self.next_check = now + CHECK_EVERY;
         // No answer is not "nothing is stranded": the count carries on.
         let Some((current, panel)) = query_stranded(socket) else {
+            self.next_check = now + CHECK_EVERY;
             return Vec::new();
         };
         let (confirmed, suspects) = split_confirmed(current, &self.suspects);
         self.suspects = suspects;
         let (panel_confirmed, panel_suspects) = split_confirmed(panel, &self.panel_suspects);
         self.panel_suspects = panel_suspects;
+        self.next_check = now + if self.suspects.is_empty() && self.panel_suspects.is_empty() { CHECK_IDLE } else { CHECK_EVERY };
         if !panel_confirmed.is_empty() && self.panel_asked.is_none_or(|at| now.duration_since(at) >= PANEL_RETRY) {
             self.panel_asked = Some(now);
             self.panel_stranded = true;

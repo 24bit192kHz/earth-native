@@ -1,4 +1,7 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
+#include "unreal_profile.glsl"
+#include "unreal_limb.glsl"
 
 // Camera stage: lens glare, exposure, sensor response and quantisation. The
 // scene passes wrote scene-linear, pre-exposed radiance (white Lambertian
@@ -16,6 +19,10 @@
 
 layout(location = 0) noperspective in vec2 in_uv;
 layout(location = 0) out vec4 out_color;
+
+// Specialised at pipeline creation (constant_id = 2) so the Unreal camera stage
+// dead-code-eliminates all Live glare/Sen/tone-curve branches.
+layout(constant_id = 2) const int CLOUD_LOOK = 0;
 
 layout(set = 0, binding = 0) uniform sampler2D scene;
 layout(set = 0, binding = 1) uniform sampler2D bloom_map;
@@ -62,6 +69,29 @@ vec3 camera_curve(vec3 x) {
     const float knee = 0.55;
     vec3 shoulder = knee + (1.0 - knee) * (1.0 - exp(-(x - knee) / (1.0 - knee)));
     return mix(x, shoulder, step(knee, x));
+}
+
+// Unreal IncredibleEarth80K ACES filmic tonemapper + ColorCorrection PostProcessVolume:
+// Pre-multiplied 2-matrix AP1 + BlueCorrection (0.6) + compile-time film constants.
+const vec3 AP1_Y = vec3(0.2722287, 0.6740818, 0.0536895);
+
+vec3 unreal_grade(vec3 linear_srgb) {
+    vec3 c = UNREAL_IN_AP1 * (max(linear_srgb, vec3(0.0)) * UP_WHITE_BALANCE);
+    c = max(pow(max(c, vec3(1.0e-7)) * (1.0 / 0.18), vec3(UP_COLOR_CONTRAST)) * 0.18, vec3(0.0));
+    c = mix(vec3(dot(c, AP1_Y)), c, 0.96);
+    vec3 lc = log2(max(c, vec3(1.0e-7))) * 0.301029996;
+    vec3 straight = UP_FILM_SLOPE * (lc + UNREAL_STRAIGHT_MATCH);
+    vec3 toe_c = (2.0 * UNREAL_TOE_SCALE) / (1.0 + exp((-2.0 * UP_FILM_SLOPE / UNREAL_TOE_SCALE) * (lc - UNREAL_TOE_MATCH)));
+    vec3 sh_c = (1.0 + UP_FILM_WHITE_CLIP) - (2.0 * UNREAL_SH_SCALE) / (1.0 + exp((2.0 * UP_FILM_SLOPE / UNREAL_SH_SCALE) * (lc - UNREAL_SH_MATCH)));
+    toe_c = mix(straight, toe_c, vec3(lessThan(lc, vec3(UNREAL_TOE_MATCH))));
+    sh_c = mix(straight, sh_c, vec3(greaterThan(lc, vec3(UNREAL_SH_MATCH))));
+    vec3 t = clamp((lc - UNREAL_TOE_MATCH) * (1.0 / (UNREAL_SH_MATCH - UNREAL_TOE_MATCH)), 0.0, 1.0);
+    // UNREAL_SH_MATCH (-0.714) < UNREAL_TOE_MATCH (-0.346), so invert t compile-time.
+    t = 1.0 - t;
+    t = (3.0 - 2.0 * t) * t * t;
+    vec3 tone = mix(toe_c, sh_c, t);
+    tone = mix(vec3(dot(tone, AP1_Y)), tone, 0.93);
+    return clamp(UNREAL_OUT_SRGB * max(tone, vec3(0.0)), 0.0, 1.0);
 }
 
 float hash13(vec3 p) {
@@ -142,6 +172,47 @@ void main() {
         vec3 outside = limb_px > 0.0 ? min(textureLod(scene, uv - inward, 0.0).rgb, vec3(65000.0)) : colour;
         colour = mix(outside, inside, clamp(0.5 + limb_px, 0.0, 1.0));
     }
+    vec3 raw_colour = colour;
+    // Reuse limb_ray & limb_ndc everywhere (eliminates duplicate normalize).
+    vec2 ndc = limb_ndc;
+    vec3 ray = limb_ray;
+    float cos_axis = ray.z;
+    float cos2 = cos_axis * cos_axis;
+    float cos4 = cos2 * cos2;
+
+    if (CLOUD_LOOK != 0 || post.tone.y >= 7.5) {
+        vec3 sun_term = vec3(0.0);
+        if (post.sun_light.w > 0.5) {
+            float ang = 2.0 * asin(clamp(0.5 * length(ray - post.sun.xyz), 0.0, 1.0));
+            const float disc_r = 0.02618;
+            vec3 e = post.sun_light.rgb;
+            if (ang < 1.03 * disc_r) {
+                float to_earth = acos(clamp(dot(ray, post.earth.xyz), -1.0, 1.0));
+                float behind = post.earth.w > 0.0 ? smoothstep(post.earth.w - 0.0005, post.earth.w + 0.0005, to_earth) : 1.0;
+                vec3 air = post.earth.w > 0.0 && to_earth < 1.5707
+                    ? unreal_limb_transmission((sin(to_earth) / sin(post.earth.w) - 1.0) * 6371.0)
+                    : vec3(1.0);
+                sun_term += e * vec3(1.0, 0.5, 0.25) * behind * air
+                    * (1.0 - smoothstep(0.97 * disc_r, 1.03 * disc_r, ang)) / (PI * disc_r * disc_r);
+            }
+            sun_term += min(dot(e, vec3(0.2126, 0.7152, 0.0722)) * 4.0, 1.0)
+                * vec3(2.049, 1.305, 0.912)
+                * pow(vec3(degrees(max(ang, disc_r))), -vec3(2.436, 2.587, 2.656));
+        }
+        // Highlight-weighted additive optical bloom: preserves 100% native 1:1
+        // sharpness on coastlines, mountain ridges, city grids, and stars while
+        // giving bright HDR cities, aurora, and sunglint luminous optical halos.
+        vec3 bloom_sample = textureLod(bloom_map, uv, 0.0).rgb;
+        float bloom_peak = max(bloom_sample.r, max(bloom_sample.g, bloom_sample.b));
+        vec3 bloom_add = bloom_sample * (UP_BLOOM_STRENGTH * smoothstep(0.02, 0.25, bloom_peak));
+        float u_vignette = mix(1.0, cos4, UP_VIGNETTE);
+        vec3 graded = unreal_grade((raw_colour + bloom_add + sun_term) * u_vignette);
+        vec3 useed = vec3(gl_FragCoord.xy, post.tone.z);
+        vec3 u_srgb = mix(12.92 * graded, 1.055 * pow(graded, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, graded));
+        u_srgb = clamp(u_srgb + (hash13(useed + 3.7) + hash13(useed + 9.1) - 1.0) / 255.0, 0.0, 1.0);
+        out_color = vec4(mix(u_srgb / 12.92, pow((u_srgb + 0.055) / 1.055, vec3(2.4)), step(0.04045, u_srgb)), 1.0);
+        return;
+    }
 
     // Local adaptation, as for the Moon's disc: above 0.5 the luminance is
     // compressed toward 1.2 with the hue kept. At a night exposure the
@@ -160,11 +231,6 @@ void main() {
     const float bloom = 0.012;
     colour = mix(colour, textureLod(bloom_map, uv, 0.0).rgb, bloom);
 
-    vec2 global_xy = post.viewport.xy + uv * post.viewport.zw;
-    vec2 ndc = vec2(
-        2.0 * (global_xy.x - post.projection.z) / post.canvas.z,
-        2.0 * (post.projection.w - global_xy.y) / post.canvas.w);
-    vec3 ray = normalize(vec3(ndc * post.projection.xy, 1.0));
     float px_per_rad = post.canvas.w * 0.5 / post.projection.y;
 
     // The Sun is a soft glowing disc: no diffraction rays, no ghosts.
@@ -172,23 +238,9 @@ void main() {
     colour += source_glare(ray, ndc, post.moon, post.moon_light, 0.0, px_per_rad);
 
     // Natural vignetting, 60 % corrected (a lens profile's residual).
-    float cos_axis = ray.z;
-    colour *= mix(1.0, cos_axis * cos_axis * cos_axis * cos_axis, 0.4);
+    colour *= mix(1.0, cos4, 0.4);
 
-    // Camera colour rendering. A camera records deep blues less saturated
-    // than the scene's colorimetric colour (the open sea, ~2.4 blue/green in
-    // scene light, reads 1.85 in the Z 9's JPEGs and 1.75 in EPIC): the
-    // channels share a little light. Rows sum to one, so greys stay grey.
-    // Fitted, with no extra saturation, on rendered frames (the vignetting,
-    // bloom veil and toe shape the darkest sea) to raw ISS075 JPEGs once the
-    // haze over the ground was right (earth_textured.frag, forward scatter):
-    // eastern Pacific sea red/green 0.50, blue/green 1.84 (photo 198901:
-    // 0.50/1.85); Sahara 1.39/0.86 and 1.26/0.88 (31051, 167851: 1.40/0.85,
-    // 1.26/0.88). Without the red's share of blue the sea read 0.44/1.94.
-    // y: grade strength (1 for the Earth, 0 for planet maps) plus, above 1,
-    // how far the exposure is into the night series (vulkan.rs
-    // night_weight: EV 4 -> 12).
-    // y of 4 and more: the Sen look is on (vulkan.rs), the rest as below.
+    // y of 4 and more: the Sen look is on (vulkan.rs).
     float sen_look = step(3.5, post.tone.y);
     float tone_y = post.tone.y - 4.0 * sen_look;
     float grade = min(tone_y, 1.0);

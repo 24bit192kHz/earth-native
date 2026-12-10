@@ -187,6 +187,7 @@ fn range() -> vk::ImageSubresourceRange {
 
 pub(super) struct CloudLayer {
     pub extent: vk::Extent2D,
+    layers_extent: vk::Extent2D,
     pool: vk::DescriptorPool,
     layers: Vec<LayerImage>,
     pub descriptor_set: vk::DescriptorSet,
@@ -194,6 +195,9 @@ pub(super) struct CloudLayer {
     pub bake_extent: vk::Extent2D,
     /// The bake is in SHADER_READ_ONLY_OPTIMAL (written, or cleared once).
     bake_ready: bool,
+    /// The cloud layer attachments are in SHADER_READ_ONLY_OPTIMAL.
+    layers_ready: bool,
+    layer_sampler: vk::Sampler,
     bake_sampler: vk::Sampler,
 }
 
@@ -205,9 +209,12 @@ impl CloudLayer {
         extent: vk::Extent2D,
     ) -> RendererResult<Self> {
         unsafe {
+            // Allocate 1x1 dummy layer images at creation (matching `bake`) so
+            // standalone Unreal mode pays 0 MB for unused full-res cloud RTs.
+            let dummy = vk::Extent2D { width: 1, height: 1 };
             let mut layers: Vec<LayerImage> = Vec::with_capacity(CLOUD_LAYER_FORMATS.len());
             for format in CLOUD_LAYER_FORMATS {
-                match LayerImage::create(device, memory_properties, format, extent) {
+                match LayerImage::create(device, memory_properties, format, dummy) {
                     Ok(layer) => layers.push(layer),
                     Err(error) => {
                         for layer in &layers {
@@ -217,7 +224,7 @@ impl CloudLayer {
                     }
                 }
             }
-            let bake_extent = vk::Extent2D { width: 1, height: 1 };
+            let bake_extent = dummy;
             let bake = match LayerImage::create(device, memory_properties, CLOUD_BAKE_FORMAT, bake_extent) {
                 Ok(bake) => bake,
                 Err(error) => {
@@ -240,20 +247,102 @@ impl CloudLayer {
                     return Err(error.into());
                 }
             };
-            let infos: Vec<[vk::DescriptorImageInfo; 1]> = layers.iter().map(|layer| [vk::DescriptorImageInfo::default()
-                .sampler(shared.sampler)
-                .image_view(layer.view)
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)]).collect();
-            let writes: Vec<vk::WriteDescriptorSet> = infos.iter().enumerate().map(|(binding, info)| vk::WriteDescriptorSet::default()
-                .dst_set(descriptor_set)
-                .dst_binding(binding as u32)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(info)).collect();
-            device.update_descriptor_sets(&writes, &[]);
-            let result = Self { extent, pool: shared.pool, layers, descriptor_set, bake, bake_extent, bake_ready: false, bake_sampler: shared.bake_sampler };
+            let result = Self {
+                extent,
+                layers_extent: dummy,
+                pool: shared.pool,
+                layers,
+                descriptor_set,
+                bake,
+                bake_extent,
+                bake_ready: false,
+                layers_ready: false,
+                layer_sampler: shared.sampler,
+                bake_sampler: shared.bake_sampler,
+            };
+            result.write_layer_bindings(device);
             result.write_bake_binding(device);
             Ok(result)
         }
+    }
+
+    unsafe fn write_layer_bindings(&self, device: &Device) {
+        let infos: Vec<[vk::DescriptorImageInfo; 1]> = self.layers.iter().map(|layer| [vk::DescriptorImageInfo::default()
+            .sampler(self.layer_sampler)
+            .image_view(layer.view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)]).collect();
+        let writes: Vec<vk::WriteDescriptorSet> = infos.iter().enumerate().map(|(binding, info)| vk::WriteDescriptorSet::default()
+            .dst_set(self.descriptor_set)
+            .dst_binding(binding as u32)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(info)).collect();
+        device.update_descriptor_sets(&writes, &[]);
+    }
+
+    /// Grows the cloud layer attachments to full scene extent on the first Live
+    /// cloud pre-pass. Caller must ensure the previous frame's fence completed.
+    pub unsafe fn ensure_layers(
+        &mut self,
+        device: &Device,
+        memory_properties: vk::PhysicalDeviceMemoryProperties,
+    ) -> RendererResult<()> {
+        if self.layers_extent == self.extent {
+            return Ok(());
+        }
+        let mut created = Vec::with_capacity(CLOUD_LAYER_FORMATS.len());
+        for format in CLOUD_LAYER_FORMATS {
+            match LayerImage::create(device, memory_properties, format, self.extent) {
+                Ok(layer) => created.push(layer),
+                Err(error) => {
+                    for layer in &created { layer.destroy(device); }
+                    return Err(error);
+                }
+            }
+        }
+        for old in std::mem::replace(&mut self.layers, created) {
+            old.destroy(device);
+        }
+        self.layers_extent = self.extent;
+        self.layers_ready = false;
+        self.write_layer_bindings(device);
+        Ok(())
+    }
+
+    /// Shrinks both full-res layer RTs and bake RT back to 1x1 dummies when
+    /// switching into standalone Unreal mode (frees 28-44 MiB VRAM).
+    pub unsafe fn shrink_to_dummy(
+        &mut self,
+        device: &Device,
+        memory_properties: vk::PhysicalDeviceMemoryProperties,
+    ) -> RendererResult<()> {
+        let dummy = vk::Extent2D { width: 1, height: 1 };
+        if self.layers_extent != dummy {
+            let mut created = Vec::with_capacity(CLOUD_LAYER_FORMATS.len());
+            for format in CLOUD_LAYER_FORMATS {
+                match LayerImage::create(device, memory_properties, format, dummy) {
+                    Ok(layer) => created.push(layer),
+                    Err(error) => {
+                        for layer in &created { layer.destroy(device); }
+                        return Err(error);
+                    }
+                }
+            }
+            for old in std::mem::replace(&mut self.layers, created) {
+                old.destroy(device);
+            }
+            self.layers_extent = dummy;
+            self.layers_ready = false;
+            self.write_layer_bindings(device);
+        }
+        if self.bake_extent != dummy {
+            let bake = LayerImage::create(device, memory_properties, CLOUD_BAKE_FORMAT, dummy)?;
+            self.bake.destroy(device);
+            self.bake = bake;
+            self.bake_extent = dummy;
+            self.bake_ready = false;
+            self.write_bake_binding(device);
+        }
+        Ok(())
     }
 
     unsafe fn write_bake_binding(&self, device: &Device) {
@@ -312,6 +401,32 @@ impl CloudLayer {
             &[to_sampled],
         );
         self.bake_ready = true;
+    }
+
+    /// When the cloud pre-pass is skipped (e.g. standalone max-realism mode),
+    /// ensure set 2's images sit in `SHADER_READ_ONLY_OPTIMAL` once after creation.
+    pub unsafe fn record_idle(&mut self, device: &Device, command_buffer: vk::CommandBuffer) {
+        self.record_bake_idle(device, command_buffer);
+        if self.layers_ready {
+            return;
+        }
+        let to_sampled: Vec<vk::ImageMemoryBarrier> = self.layers.iter().map(|layer| vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::empty())
+            .dst_access_mask(vk::AccessFlags::SHADER_READ)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .image(layer.image)
+            .subresource_range(range())).collect();
+        device.cmd_pipeline_barrier(
+            command_buffer,
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_sampled,
+        );
+        self.layers_ready = true;
     }
 
     /// Opens the bake's rendering scope (last frame's pre-pass read it).
@@ -408,7 +523,7 @@ impl CloudLayer {
 
     /// Closes the scope and hands the layers to the Earth pass's fragment
     /// shader.
-    pub unsafe fn record_end(&self, device: &Device, command_buffer: vk::CommandBuffer) {
+    pub unsafe fn record_end(&mut self, device: &Device, command_buffer: vk::CommandBuffer) {
         device.cmd_end_rendering(command_buffer);
         let to_sampled: Vec<vk::ImageMemoryBarrier> = self.layers.iter().map(|layer| vk::ImageMemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
@@ -426,5 +541,6 @@ impl CloudLayer {
             &[],
             &to_sampled,
         );
+        self.layers_ready = true;
     }
 }

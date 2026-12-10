@@ -274,46 +274,37 @@ void main() {
     // Scene-linear radiance in sunlight units times the camera pre-exposure
     // (post.frag makes glare and the tone curve), for every body.
     float exposure = frame.camera_position_distance.w;
-    // The panorama only supplies the unresolved background (Milky Way,
-    // zodiacal and faint-star glow). A 4-tap minimum (morphological erosion)
-    // removes its magnified, BC1-blocky point stars, which cannot cover all
-    // four taps, while the diffuse light survives.
-    vec2 erosion = 2.5 / vec2(textureSize(star_panorama, 0));
-    vec3 source_colour = min(
-        min(textureGrad(star_panorama, panorama_uv + erosion * vec2(1.0, 1.0), panorama_dx, panorama_dy).rgb,
-            textureGrad(star_panorama, panorama_uv + erosion * vec2(-1.0, 1.0), panorama_dx, panorama_dy).rgb),
-        min(textureGrad(star_panorama, panorama_uv + erosion * vec2(1.0, -1.0), panorama_dx, panorama_dy).rgb,
-            textureGrad(star_panorama, panorama_uv + erosion * vec2(-1.0, -1.0), panorama_dx, panorama_dy).rgb));
-    vec3 colour = pow(max(source_colour, vec3(0.0)), vec3(1.3)) * 0.75;
-    // ISS night frames record the Milky Way in colour (a camera, not the
-    // rod-only eye), but the map's H-alpha red is a photographic stretch:
-    // keep a third of the map's colour.
-    colour = mix(vec3(dot(colour, vec3(0.2126, 0.7152, 0.0722))), colour, 0.35);
-    // The Milky Way's brightest clouds are ~19 mag/arcsec^2, ~7e-8 of
-    // sunlight per steradian. Shown as a long night exposure records it
-    // (ISS footage: star clouds at L ~0.003-0.006 with dark lanes, empty
-    // sky black), gated by the daylight state and dimmed across the limb
-    // below. The map's star clouds are only ~0.04 linear: at a night
-    // series' EV 17 with a 1.7 power the grade took them to exactly zero
-    // between the stars; the gentler 1.3 power keeps empty sky black.
-    colour *= 18.0 * 1.0e-6 * 131072.0;
-    if (body == 0) {
-        colour *= sky_gate(camera, frame.sun_direction.xyz, exposure) * limb_transmission(camera, ray);
-    } else {
-        // No air: the exposure alone (vulkan.rs StarFrame mirrors it).
-        colour *= smoothstep(6.0, 12.0, log2(max(exposure, 1.0e-6)));
+    // Gate the 4-tap star_panorama erosion on sky visibility so day-side sky
+    // pixels skip 4 full-res texture fetches completely.
+    float sky_w = body == 0
+        ? sky_gate(camera, frame.sun_direction.xyz, exposure)
+        : smoothstep(6.0, 12.0, log2(max(exposure, 1.0e-6)));
+    vec3 colour = vec3(0.0);
+    if (sky_w > 0.0) {
+        vec2 erosion = 2.5 / vec2(textureSize(star_panorama, 0));
+        vec3 source_colour = min(
+            min(textureGrad(star_panorama, panorama_uv + erosion * vec2(1.0, 1.0), panorama_dx, panorama_dy).rgb,
+                textureGrad(star_panorama, panorama_uv + erosion * vec2(-1.0, 1.0), panorama_dx, panorama_dy).rgb),
+            min(textureGrad(star_panorama, panorama_uv + erosion * vec2(1.0, -1.0), panorama_dx, panorama_dy).rgb,
+                textureGrad(star_panorama, panorama_uv + erosion * vec2(-1.0, -1.0), panorama_dx, panorama_dy).rgb));
+        colour = pow(max(source_colour, vec3(0.0)), vec3(1.3)) * 0.75;
+        colour = mix(vec3(dot(colour, vec3(0.2126, 0.7152, 0.0722))), colour, 0.35);
+        colour *= 18.0 * 1.0e-6 * 131072.0 * sky_w;
+        if (body == 0) {
+            colour *= limb_transmission(camera, ray);
+        }
     }
     // The catalogue stars themselves are drawn next, one quad per star
     // (stars_points.vert/.frag).
 
 
     // Camera-relative Sun direction and apparent radius arrive precomputed
-    // once per frame (the old per-fragment normalize/length/asin chain).
+    // once per frame; moon_body_z.w holds cos(40 * sun_angular_radius).
     vec3 sun = frame.celestial_sun_view.xyz;
     float sun_angular_radius = frame.celestial_sun_view.w;
     float sun_cosine = dot(sky_ray, sun);
-    float sun_angle = acos(clamp(sun_cosine, -1.0, 1.0));
-    {
+    if (sun_cosine > frame.moon_body_z.w) {
+        float sun_angle = acos(clamp(sun_cosine, -1.0, 1.0));
         // Photosphere: mean radiance = irradiance / disc solid angle, the
         // same from every planet (1 / (R_sun / AU)^2 in sunlight units),
         // with visible-band limb darkening I(mu) = 1 - 0.6 (1 - mu)
@@ -328,31 +319,9 @@ void main() {
         float sun_edge = max(sun_angular_radius * 0.04, 0.5 * (sky_pixel_angle - pixel_angle));
         float disc = celestial_disc(sun_cosine, sun_angular_radius, sun_edge)
             * min(1.0, 2.0 * sun_angular_radius / (sun_angular_radius + sun_edge));
-        // Stored at most 40x white: the lens model (post.frag) carries the
-        // rest of the Sun's energy analytically; this keeps the disc
-        // saturated without the box pyramid spreading 46000x radiance into a
-        // halo. Behind the limb the Earth pass then multiplies it by the
-        // air's transmittance (~0.02-0.3), which left the reddened Sun dimmer
-        // than the twilight arc beside it: in ISS footage it is the brightest
-        // thing in the frame. The cap is raised by the two-way Rayleigh
-        // column (the luminance of limb_transmission squared), so the disc
-        // reaches the camera still saturated and keeps the air's reddening.
         vec3 across = limb_transmission(camera, ray);
         float behind_air = max(dot(across * across, vec3(0.2126, 0.7152, 0.0722)), 0.004);
         colour += vec3(disc * limb * min(mean_radiance * exposure, 40.0 / behind_air));
-        // The corona is always there; the lens glare drowns it until the Moon
-        // or the Earth hides the disc (then the glare goes too, vulkan.rs).
-        // Its brightness is Baumbach's fit to ten eclipses (1937), in millionths
-        // of the disc centre (mean_radiance / 0.8): the steep terms are the
-        // inner corona, the r^-2.5 term the dust's, which runs on into the
-        // zodiacal light. So it has no edge: until 2026-11-08 an r^-3 law was
-        // cut at 14 solar radii, which a night exposure showed as a flat white
-        // disc 7.5 degrees wide behind the Earth. Like the disc and its glare
-        // (vulkan.rs SUN_GLARE) it is shown as the adapted eye sees it, not
-        // through the night side's long exposure: at EV 18 the true corona is
-        // white out to 16 radii and grey across the whole sky. EV 9 keeps the
-        // inner corona white and sinks into black by about 10 radii, as at
-        // totality. The Moon's and the Earth's discs are drawn over it.
         float corona_r = sun_angle / max(sun_angular_radius, 1.0e-6);
         if (body == 0 && corona_r > 1.0 && corona_r < 40.0) {
             const float CORONA_MAX_EXPOSURE = 512.0;

@@ -23,6 +23,8 @@ pub enum Request {
     Status,
     CaptureFrame,
     WeatherReload,
+    /// Query or switch Earth realism mode (`live`, `unreal`/`max`, `toggle`).
+    Clouds { look: Option<String> },
     Camera { yaw: String, pitch: String, distance: String },
     CameraLive,
     /// The far globe view centred under the ISS.
@@ -70,6 +72,8 @@ impl Request {
             Self::Status => "status\n".to_owned(),
             Self::CaptureFrame => "capture_frame\n".to_owned(),
             Self::WeatherReload => "weather reload\n".to_owned(),
+            Self::Clouds { look: None } => "clouds\n".to_owned(),
+            Self::Clouds { look: Some(look) } => format!("clouds {look}\n"),
             Self::Camera { yaw, pitch, distance } => format!("camera {yaw} {pitch} {distance}\n"),
             Self::CameraLive => "camera live\n".to_owned(),
             Self::CameraGlobe => "camera globe\n".to_owned(),
@@ -107,6 +111,8 @@ impl Request {
             ["status"] => Ok(Self::Status),
             ["capture_frame"] => Ok(Self::CaptureFrame),
             ["weather", "reload"] => Ok(Self::WeatherReload),
+            ["clouds"] => Ok(Self::Clouds { look: None }),
+            ["clouds", look] if !look.is_empty() => Ok(Self::Clouds { look: Some((*look).to_owned()) }),
             ["camera", "live"] => Ok(Self::CameraLive),
             ["camera", "globe"] => Ok(Self::CameraGlobe),
             ["camera", "next"] => Ok(Self::CameraNext),
@@ -166,7 +172,7 @@ impl Request {
                 seconds: seconds.parse().map_err(|_| "Unix seconds must be an i64")?,
             }),
             ["time", "live"] => Ok(Self::TimeLive),
-            _ => Err("expected: status | stop | capture_frame | camera {live|globe|next|aurora|zoom in|zoom out|reset|iss HEADING PITCH FOV|pov LAT LON ALT_KM HEADING PITCH FOV|moon [YAW PITCH MOON_RADII]|artemis [earth] [HEADING PITCH FOV]|YAW PITCH DISTANCE} | control <monitor> | body {earth|moon|mercury|venus|mars|jupiter|saturn|uranus|neptune} [instant] | celestial {show|freeze|sun|moon|live} | time {show|unix SECONDS|live}"),
+            _ => Err("expected: status | stop | capture_frame | clouds [live|unreal|max|toggle] | camera {live|globe|next|aurora|zoom in|zoom out|reset|iss HEADING PITCH FOV|pov LAT LON ALT_KM HEADING PITCH FOV|moon [YAW PITCH MOON_RADII]|artemis [earth] [HEADING PITCH FOV]|YAW PITCH DISTANCE} | control <monitor> | body {earth|moon|mercury|venus|mars|jupiter|saturn|uranus|neptune} [instant] | celestial {show|freeze|sun|moon|live} | time {show|unix SECONDS|live}"),
         }
     }
 }
@@ -600,6 +606,10 @@ mod tests {
     #[test]
     fn request_protocol_is_closed_and_unambiguous() {
         assert_eq!(Request::parse("status\n"), Ok(Request::Status));
+        assert_eq!(Request::parse("clouds"), Ok(Request::Clouds { look: None }));
+        assert_eq!(Request::parse("clouds unreal"), Ok(Request::Clouds { look: Some("unreal".to_owned()) }));
+        assert_eq!(Request::parse(&Request::Clouds { look: Some("toggle".to_owned()) }.encode()), Ok(Request::Clouds { look: Some("toggle".to_owned()) }));
+        assert!(Request::parse("clouds live extra").is_err());
         assert_eq!(Request::parse(&Request::CaptureFrame.encode()), Ok(Request::CaptureFrame));
         assert!(Request::parse("capture_frame extra").is_err());
         assert_eq!(Request::parse("stop"), Ok(Request::Stop));

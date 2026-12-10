@@ -77,7 +77,7 @@ pub fn watch_compositor_events(changed: impl Fn() -> bool + Send + 'static) -> b
 const IDLE_FRAME_RATE: u32 = 15;
 // Riding the ISS the ground moves continuously (~16-39 px/s on a 3440 px
 // monitor); 20 fps steps it by ~1-2 px, a third less GPU work than 30.
-const ONBOARD_FRAME_RATE: u32 = 20;
+const ONBOARD_FRAME_RATE: u32 = 12;
 // The globe's own motion is gated below; this cadence only animates
 // lightning flashes and aurora drift (was 15 fps).
 const WEATHER_ANIMATION_FRAME_RATE: u32 = 8;
@@ -484,6 +484,23 @@ pub struct NativeApp {
     debug_scene_index: usize,
     debug_scene_started: Instant,
     debug_scene: DebugScene,
+    /// 1 Hz memoized solar-system point list so ISS/Globe steady-state avoids
+    /// iterating all 484 ephemeris/Kepler bodies on every 20-30 Hz frame.
+    cached_body_points: Option<CachedBodyPoints>,
+}
+
+struct CachedBodyPoints {
+    unix_seconds: i64,
+    body: crate::body::Body,
+    forward: [f32; 3],
+    pixel_angle: f32,
+    points: [crate::vulkan::BodyPoint; crate::vulkan::MAX_BODY_POINTS],
+    count: u32,
+}
+
+fn sun_overhead_env() -> bool {
+    static VALUE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| std::env::var_os("EARTH_NATIVE_SUN_OVERHEAD").is_some())
 }
 
 impl NativeApp {
@@ -596,9 +613,11 @@ impl NativeApp {
             debug_scene_index: 0,
             debug_scene_started: now,
             debug_scene: debug_scenes::scene(0),
+            cached_body_points: None,
         };
         app.camera
             .set_distance_scale_immediate(LIVE_INITIAL_DISTANCE_SCALE);
+        app.init_cloud_look();
         if debug_mode {
             app.apply_debug_scene();
         }
@@ -661,6 +680,7 @@ impl NativeApp {
         self.compositor_events += 1;
         self.wake_asked.get_or_insert(now);
         self.visibility.nudge(now);
+        self.layer_fade.arm_now(now);
         // One switch sends several events: read the list for the first,
         // and once more when the burst is over.
         if self.compositor_polled.is_none_or(|at| now.duration_since(at) >= Duration::from_millis(30)) {
@@ -1184,12 +1204,32 @@ impl NativeApp {
         let (body_points, body_point_count) = if self.debug_mode {
             ([crate::vulkan::BodyPoint::default(); crate::vulkan::MAX_BODY_POINTS], 0)
         } else {
+            let forward_f32 = [pose.forward.x, pose.forward.y, pose.forward.z];
             let pixel_angle = 2.0 * f64::from(view.tan_half_fov_x) / f64::from(bounds.size.x.max(1.0));
-            // The canvas reaches up to twice the lens tangents from the
-            // projection centre when the focus monitor is off-centre.
-            let half_diagonal = 1.0 / (1.0 + 4.0 * f64::from(view.tan_half_fov_x).powi(2) + 4.0 * f64::from(view.tan_half_fov_y).powi(2)).sqrt();
-            let forward = [f64::from(pose.forward.x), f64::from(pose.forward.y), f64::from(pose.forward.z)];
-            travel::body_points(&celestial, body, travel::camera_j2000_km(&celestial, body, pose.position), pixel_angle, (forward, half_diagonal))
+            let hit = self.cached_body_points.as_ref().filter(|c| {
+                c.unix_seconds == celestial.unix_seconds
+                    && c.body == body
+                    && (c.forward[0] * forward_f32[0] + c.forward[1] * forward_f32[1] + c.forward[2] * forward_f32[2]) > 0.999
+                    && (c.pixel_angle - pixel_angle as f32).abs() <= (c.pixel_angle * 0.02).max(1.0e-7)
+            });
+            if let Some(c) = hit {
+                (c.points, c.count)
+            } else {
+                // The canvas reaches up to twice the lens tangents from the
+                // projection centre when the focus monitor is off-centre.
+                let half_diagonal = 1.0 / (1.0 + 4.0 * f64::from(view.tan_half_fov_x).powi(2) + 4.0 * f64::from(view.tan_half_fov_y).powi(2)).sqrt();
+                let forward = [f64::from(pose.forward.x), f64::from(pose.forward.y), f64::from(pose.forward.z)];
+                let (pts, count) = travel::body_points(&celestial, body, travel::camera_j2000_km(&celestial, body, pose.position), pixel_angle, (forward, half_diagonal));
+                self.cached_body_points = Some(CachedBodyPoints {
+                    unix_seconds: celestial.unix_seconds,
+                    body,
+                    forward: forward_f32,
+                    pixel_angle: pixel_angle as f32,
+                    points: pts,
+                    count,
+                });
+                (pts, count)
+            }
         };
         let (drawn_body, companion) = if body == crate::body::Body::Earth {
             (crate::vulkan::DrawnBody::default(), crate::vulkan::Companion::default())
@@ -1204,7 +1244,7 @@ impl NativeApp {
         // Texture review: keep the ground under the camera in daylight, the
         // Sun 30 degrees off the zenith so relief shades and water does not
         // mirror it straight back.
-        let sun_direction = if std::env::var_os("EARTH_NATIVE_SUN_OVERHEAD").is_some() && camera_distance > 0.0 {
+        let sun_direction = if sun_overhead_env() && camera_distance > 0.0 {
             let up = pose.position * (1.0 / camera_distance);
             let side = pose.right - up * pose.right.dot(up);
             let side = side * (1.0 / side.length().max(1e-6));
@@ -1228,6 +1268,8 @@ impl NativeApp {
             night_log_radiance: false,
             live_cloud_detail: false,
             live_snow: false,
+            live_cloud_unreal: false,
+            live_cloud_unreal_vt: false,
             camera_position: [pose.position.x, pose.position.y, pose.position.z],
             camera_distance,
             forward: [pose.forward.x, pose.forward.y, pose.forward.z],
@@ -1340,7 +1382,7 @@ impl NativeApp {
             let direction = self.debug_scene.sun_direction;
             [direction.x, direction.y, direction.z]
         } else if self.celestial_sun.is_none() {
-            crate::solar_system::state(&celestial, body).map_or(celestial.sun_direction, |state| state.sun_direction)
+            crate::solar_system::state(celestial, body).map_or(celestial.sun_direction, |state| state.sun_direction)
         } else {
             self.celestial_sun.unwrap_or(celestial.sun_direction)
         };
@@ -1400,18 +1442,20 @@ impl NativeApp {
             return IDLE_MOTION_THRESHOLD_PX;
         };
         let presented = self.presented_view.unwrap_or(*view);
-        let motion = self.view_motion_px(&presented, view, cached)
+        let view_motion_presented = self.view_motion_px(&presented, view, cached);
+        let motion = view_motion_presented
             + angle(sun, self.presented_sun) * ppr
             + angle(moon, self.presented_moon) * ppr;
         if let (Some(prev), Some(sampled_at)) = (self.prev_view, self.prev_sample_at) {
             let dt = now.saturating_duration_since(sampled_at).as_secs_f32();
             if dt > 1.0e-3 {
-                let step = self.view_motion_px(&prev, view, cached)
-                    + angle(sun, self.prev_sun) * ppr
-                    + angle(moon, self.prev_moon) * ppr;
+                // Avoid duplicate 18-ray projection when prev == presented, and
+                // amortize 1 Hz celestial updates over 1 s instead of spiking by 1/dt.
+                let view_step = if prev == presented { view_motion_presented } else { self.view_motion_px(&prev, view, cached) };
+                let cel_rate = (angle(sun, self.prev_sun) + angle(moon, self.prev_moon)) * ppr / dt.max(1.0);
                 // A jump (a camera command, a switch of view) is no motion to
                 // follow: past this the cadence is at its top anyway.
-                let instant = step / dt;
+                let instant = view_step / dt + cel_rate;
                 if instant.is_finite() {
                     let instant = instant.min(2.0 * MOTION_STEP_PX * MOTION_MAX_FRAME_RATE as f32);
                     self.motion_rate_px_per_s +=
@@ -1442,7 +1486,11 @@ impl NativeApp {
             .max(1) as f32;
         let half = size * (0.5 * scale);
         let mut motion = 0.0_f32;
-        for rect in self.outputs.values().filter_map(OutputState::logical_rect) {
+        for (id, output) in &self.outputs {
+            if !self.renderer.output_is_active(*id) {
+                continue;
+            }
+            let Some(rect) = output.logical_rect() else { continue };
             for fy in [0.02, 0.5, 0.98] {
                 for fx in [0.02, 0.5, 0.98] {
                     let x = rect.origin.x + fx * rect.size.x;
@@ -1620,6 +1668,10 @@ impl NativeApp {
             },
             ipc::Request::WeatherReload => match self.renderer.reload_weather() {
                 Ok(()) => { self.dirty = true; "ok weather queued".to_owned() }
+                Err(error) => format!("error {error}"),
+            },
+            ipc::Request::Clouds { look } => match self.apply_cloud_look(look.as_deref()) {
+                Ok(active) => format!("ok clouds={}", active.as_str()),
                 Err(error) => format!("error {error}"),
             },
             ipc::Request::Stop => {
