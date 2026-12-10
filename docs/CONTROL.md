@@ -78,6 +78,21 @@ rate reads 1 while live).
 Errors: `rate must be a finite number` (also for `at`, `step`),
 `unknown time mode "<mode>"`.
 
+### `clouds`
+
+Queries or switches the Earth realism mode between synced real-time satellite
+clouds (`live`) and standalone IncredibleEarth80K max-realism clouds, lighting,
+and volumetric aurora (`unreal`, requiring no live weather sync). Persisted to
+`<data directory>/cloud-look` (`EARTH_NATIVE_CLOUD_LOOK_FILE` overrides;
+`EARTH_NATIVE_CLOUD_LOOK` overrides at startup).
+
+| Field | Type | |
+|---|---|---|
+| `look` | `"live"`, `"unreal"`, `"max"`, `"max-realism"`, or `"toggle"` | optional; omit to query the current look |
+
+Reply: `look` (`"live"` or `"unreal"`). Errors: `look must be a string (...)`,
+`unknown cloud look "<look>"`, `max-realism assets missing under <dir>/unreal`.
+
 ### `goto`
 
 Flies the camera to a place. On the globe view, without `alt_km` and
@@ -250,7 +265,7 @@ more than 64 KiB without a newline is closed.
 | `moon` | `illumination` (0-1), `phase` (a name such as `"waxing gibbous"`) |
 | `here` | what is at the view's centre; when that is sky, the place under the camera, with `under_camera: true` (below) |
 | `next_event` | the next solar or lunar eclipse, as an `events` entry, or `null` |
-| `data` | `clouds` (`live`, `today`, `typical` or `static`), `clouds_unix`, `gfs_unix`, `aurora_unix` (`null` without the weather feed) |
+| `data` | `clouds` (`live`, `today`, `typical`, `unreal` or `static`), `cloud_look` (`live` or `unreal`), `clouds_unix`, `gfs_unix`, `aurora_unix` (`null` without the weather feed) |
 | `perf` | `fps`, `gpu_ms`, `exposure_ev` |
 | `panel_remap` | a count that rises when the renderer finds the control panel's layer stranded invisible by Hyprland; the panel maps its surface afresh when it changes |
 

@@ -327,3 +327,38 @@ synthetic storm of that Kp (Feldstein-Starkov-style boundaries in magnetic
 latitude and local time), labelled `SYNTHETIC` in the manifest, to review the
 aurora rendering when the real oval is quiet. The next feed update (at most
 30 minutes) or `data_pipeline.py weather` restores the observation.
+
+## Offline Max-Realism clouds
+
+`earth-native clouds unreal` (or `toggle`, `M` in the panel, or
+`EARTH_NATIVE_CLOUD_LOOK=unreal`) switches from live NOAA weather sync to a
+standalone offline look: Unreal-calibrated SkyAtmosphere (`g = 0.8` Mie) and
+ACES film grade, highlight-gated additive bloom, procedural vertical-curtain
+aurora (no OVATION feed or `tiling_noise` texture needed), and two offline
+assets under `<data dir>/unreal/`:
+
+- `unreal/unreal-clouds.bc4` (+ `.json`): linear BC4 equirectangular cloud map
+  with full mip chain. A `32768×16384` map automatically streams visible 32K/16K
+  tiles through a 20.6 MiB packed 2D BC4 cache while keeping only the 21.3 MiB
+  8K mip tail resident.
+- `unreal/unreal-aux.bgra` (+ `.json`): vertically split linear BGRA atlas
+  (top half: 4 cloud-formation masks; bottom half: R desert weight, G land mask,
+  B diffused city glow, A city cores).
+
+Build them directly from your already-installed free NASA / release texture
+pack in a couple of seconds:
+
+```sh
+python3 ~/.local/share/earth-native/pipeline/unreal_pack.py --from-data ~/.local/share/earth-native
+earth-native clouds unreal
+```
+
+If you own a higher-resolution equirectangular cloud map (for example, an
+exported 32K `IncredibleEarth80K` cloud texture — third-party commercial assets
+are never bundled in this repository), pass `--clouds` (and optionally
+`--masks` / `--aux`) to bake your own local pack:
+
+```sh
+python3 pipeline/unreal_pack.py --clouds /path/to/clouds_32k.png \
+    --from-data ~/.local/share/earth-native
+```

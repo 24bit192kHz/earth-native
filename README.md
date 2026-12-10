@@ -52,17 +52,27 @@ driven by NASA imagery, live NOAA data and exact ephemerides.
   maps (Io's volcanoes, Europa's cracks, Ceres' bright spots, Pluto's
   heart), their planets hang textured in their skies, moons cast their
   shadows on their planets and are lit by them at night.
-- **Built to sit in the background.** Block-compressed maps, streamed
-  virtual textures, motion-gated redraws (at least 20 fps while riding the
-  ISS and 8 on the globe, more only while the picture moves faster than two
-  pixels a frame, never above 60), idle CPU priority, and sleep detection on
-  supported Wayland compositors. On Hyprland only what windows leave visible
-  is drawn: under two tiled windows a strip and the borders, under a
-  fullscreen one nothing (6-7 W of GPU power instead of 56-69 W with both
-  monitors covered). On an RTX 3080 Ti driving 3440×1440 and
-  2560×1080 monitors with the high-resolution set and live NOAA clouds:
-  about 860 MiB of VRAM and 1–3 % of one CPU core (measured 2026-11-09).
-  GPU time varies with the scene and GPU clocks; see the
+- **Offline Max-Realism mode (toggleable).** Switch anytime between synced live
+  NOAA clouds and a standalone offline look (`earth-native clouds unreal` /
+  `live` / `toggle`, or `M` in the panel) with streamed 2D BC4 virtual-texture
+  clouds (up to 32K), Unreal-calibrated SkyAtmosphere (`g = 0.8` Mie) and ACES
+  film grade, highlight-gated additive bloom for 1:1 native sharpness, and
+  procedural volumetric vertical-curtain aurora with zero live weather sync.
+  Works immediately from your installed free NASA pack via
+  `pipeline/unreal_pack.py`, or upgrades to a 32K cloud map (see
+  [docs/DATA.md](docs/DATA.md#offline-max-realism-clouds)).
+- **Built to sit in the background.** Packed 2D block-compressed virtual
+  textures (no 2D-array slice padding), lazy Moon & cloud render-target
+  residency, `B10G11R11` bloom, motion-gated redraws (12 fps calm floor up to
+  60 fps during fast motion), event-driven control subscribers, idle CPU
+  priority, and sleep detection on supported Wayland compositors. On Hyprland
+  only what windows leave visible is drawn: under two tiled windows a strip and
+  the borders, under a fullscreen one nothing (6–7 W of GPU power instead of
+  56–69 W with both monitors covered). On an RTX 3080 Ti driving **3440×1440 +
+  1080×2560** simultaneously at full native 1:1 resolution with the 500 m set:
+  **~474 MiB VRAM** and **~1.75 ms GPU** in offline Max-Realism mode (or
+  **~633 MiB VRAM** at 3440×1440 in Live NOAA mode) and **~1–1.5 % of one CPU
+  core**. GPU time varies with the scene and GPU clocks; see the
   [measured A/B](docs/PERFORMANCE.md).
   The weather feed holds about 24 MB between updates.
 - **Native everywhere.** Wayland via wlr-layer-shell (Hyprland, Sway, KDE
@@ -150,6 +160,7 @@ or build it yourself: see [docs/DATA.md](docs/DATA.md).
 
 ```sh
 earth-native status                  # one-line state: outputs, fps, GPU time, data ages
+earth-native clouds toggle           # switch between live NOAA clouds and offline max-realism (`live` / `unreal` / `toggle`)
 earth-native body saturn             # fly there: any planet, moon, dwarf planet, asteroid or the Sun (titan, io, pluto, s/2003 j 23, 606 ...)
 earth-native body saturn instant     # switch at once (scripts and tests)
 earth-native control                 # take the monitor under the cursor for interaction
@@ -186,6 +197,7 @@ live time).
 | --- | --- |
 | `EARTH_NATIVE_BACKEND` | `wayland` or `x11` (default: Wayland if available) |
 | `EARTH_NATIVE_BODY` | body at startup |
+| `EARTH_NATIVE_CLOUD_LOOK` | `live` or `unreal` (`max`): override the persisted cloud look at startup |
 | `EARTH_NATIVE_FOCUS_OUTPUT` | monitor the globe is centred on (default: the largest) |
 | `EARTH_NATIVE_DATA_DIR` | texture pack location |
 | `EARTH_NATIVE_RENDER_SCALE` | internal scene scale, `0.5`–`1` (default `1`); output stays native. `0.875` cut ~20 % of GPU work in night and limb views at 3440×1440 (clock-normalised) and slightly softens city lights. |
