@@ -24,8 +24,14 @@ ShellRoot {
         property bool helpOpen: false
     }
 
-    // Monitor used when control is off (peek, palette, help). EARTH_CONTROL_MONITOR overrides it.
-    readonly property string defaultMonitor: Quickshell.env("EARTH_CONTROL_MONITOR") || "DP-2"
+    // Monitor used when control is off (peek, palette, help). EARTH_CONTROL_MONITOR overrides it;
+    // otherwise falls back to the first connected output so the panel works on any monitor setup.
+    readonly property string envMonitor: Quickshell.env("EARTH_CONTROL_MONITOR") || ""
+    readonly property string defaultMonitor: {
+        if (envMonitor.length > 0)
+            return envMonitor;
+        return Quickshell.screens.length > 0 ? Quickshell.screens[0].name : "";
+    }
     readonly property string wantMonitor: earthClient.controlOn ? earthClient.snapshot.control : root.defaultMonitor
     readonly property bool panelWanted: earthClient.controlOn || uiState.peeking || uiState.paletteOpen || uiState.helpOpen || uiState.pickerOpen
 
@@ -102,6 +108,10 @@ ShellRoot {
         // Addition beyond SPEC section 5: opens the key help without a keyboard.
         function help() {
             uiState.helpOpen = true;
+        }
+
+        function clouds() {
+            earthClient.send("clouds", {"look": "toggle"}, null);
         }
     }
 }

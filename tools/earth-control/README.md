@@ -15,8 +15,7 @@ timeline, search palette and key help cards on one monitor.
 
 ```sh
 mkdir -p ~/.config/quickshell
-cp -r /mnt/ssd-cachy/earth-native-work/control/agents/panel/earth-control \
-      ~/.config/quickshell/earth-control
+cp -r tools/earth-control ~/.config/quickshell/earth-control
 ```
 
 Run it from any directory:
@@ -80,8 +79,8 @@ systemctl --user enable --now earth-control.service
 ## Behaviour (SPEC section 5)
 
 - One overlay surface, on the monitor named by `state.control` while control
-  is on. Default monitor when control is off: `DP-2`. Override with the
-  environment variable `EARTH_CONTROL_MONITOR`.
+  is on. Default monitor when control is off: the first connected screen.
+  Override with the environment variable `EARTH_CONTROL_MONITOR`.
 - Layer bottom (above the wallpaper, under every window), overlay only while
   search, key help or a peek is up. Transparent, no exclusive zone.
 - The surface exists only while control is on, during a 6 s peek, or while

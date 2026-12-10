@@ -49,7 +49,8 @@ Card {
             ["Go to date", "Pick on a calendar, or type a date in search"],
             ["Drag timeline", "Scrub time"],
             ["Wheel on timeline", "Step one hour"],
-            ["Click a bead", "Watch that event"]
+            ["Click a bead", "Watch that event"],
+            ["Live / Max", "Switch between realtime clouds and 80K max realism"]
         ]
         delegate: Item {
             id: line

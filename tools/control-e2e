@@ -16,9 +16,10 @@ spec = importlib.util.spec_from_loader('ri', loader); ri = importlib.util.module
 binary = Path(sys.argv[1]).resolve(); out = Path(sys.argv[2]).resolve(); out.mkdir(parents=True, exist_ok=True)
 snapshot, _ = ri.freeze_weather(out)
 runtime = Path(tempfile.mkdtemp(prefix='earth-e2e-')); runtime.chmod(0o700); (runtime / 'captures').mkdir()
-env = dict(os.environ); env.pop('EARTH_NATIVE_CONTINUOUS', None); env.pop('WAYLAND_DISPLAY', None)
+env = dict(os.environ); env.pop('EARTH_NATIVE_CONTINUOUS', None); env.pop('WAYLAND_DISPLAY', None); env.pop('EARTH_NATIVE_CLOUD_LOOK', None)
 env.update(XDG_RUNTIME_DIR=str(runtime), EARTH_NATIVE_BACKEND='x11', EARTH_NATIVE_WEATHER_MANIFEST=str(snapshot),
-           EARTH_NATIVE_CAPTURE_DIR=str(runtime / 'captures'), EARTH_NATIVE_BOOKMARKS=str(runtime / 'bookmarks.json'))
+           EARTH_NATIVE_CAPTURE_DIR=str(runtime / 'captures'), EARTH_NATIVE_BOOKMARKS=str(runtime / 'bookmarks.json'),
+           EARTH_NATIVE_CLOUD_LOOK_FILE=str(runtime / 'cloud-look'))
 if len(sys.argv) > 3:
     env['EARTH_NATIVE_PLACES_DIR'] = str(Path(sys.argv[3]).resolve())
 sock = runtime / 'earth-native.sock'
@@ -138,6 +139,25 @@ try:
         st = wait_for(lambda s: s['data']['clouds'] == 'live', 8)
         check(st['data']['clouds'] == 'live', 'back to live clouds', st['data'])
         time.sleep(1.0); captures['now_again'] = capture('globe-now-again')
+        # ---- cloud look toggle (live <-> standalone IncredibleEarth80K max realism)
+        cl_q = call({'cmd': 'clouds'})
+        check(cl_q['ok'] and cl_q.get('look') == 'live', 'clouds query starts in live', cl_q)
+        cl_bad = call({'cmd': 'clouds', 'look': 'nonsense'})
+        check(not cl_bad['ok'], 'unknown cloud look is refused', cl_bad.get('error'))
+        cl_u = call({'cmd': 'clouds', 'look': 'unreal'})
+        if cl_u['ok']:
+            st = wait_for(lambda s: s['data'].get('cloud_look') == 'unreal' and s['data'].get('clouds') == 'unreal', 8)
+            check(st['data'].get('cloud_look') == 'unreal' and st['data'].get('clouds') == 'unreal',
+                  'clouds switched to unreal max-realism', st['data'])
+            check((runtime / 'cloud-look').read_text().strip() == 'unreal', 'cloud-look persisted as unreal')
+            cli_cl = ri.run(binary, 'clouds', env=env, timeout=10).stdout.strip()
+            check(cli_cl == 'ok clouds=unreal', 'CLI clouds query matches unreal', cli_cl)
+            time.sleep(1.0); captures['globe_unreal'] = capture('globe-unreal')
+            cl_t = call({'cmd': 'clouds', 'look': 'toggle'})
+            st = wait_for(lambda s: s['data'].get('cloud_look') == 'live' and s['data'].get('clouds') == 'live', 8)
+            check(cl_t['ok'] and cl_t.get('look') == 'live' and st['data'].get('cloud_look') == 'live',
+                  'clouds toggle restores live mode', (cl_t, st['data']))
+            check((runtime / 'cloud-look').read_text().strip() == 'live', 'cloud-look persisted as live')
         # ---- search, bookmarks, errors
         if 'EARTH_NATIVE_PLACES_DIR' in env:
             time.sleep(0.5)
