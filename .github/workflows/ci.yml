@@ -41,4 +41,4 @@ jobs:
         run: python -m pip install --quiet -r pipeline/requirements.txt
       - name: Pipeline unit tests
         working-directory: pipeline
-        run: python -m unittest -v test_data_pipeline test_body_maps test_ephemeris_kit test_moon_kit test_saturn_rings test_fetch_bounds test_vegetation_climatology test_surface_state
+        run: python -m unittest -v test_data_pipeline test_body_maps test_ephemeris_kit test_moon_kit test_saturn_rings test_fetch_bounds test_vegetation_climatology test_surface_state test_unreal_pack
