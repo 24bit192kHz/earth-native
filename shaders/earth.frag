@@ -266,7 +266,14 @@ vec3 generic_body(vec3 normal, vec2 uv, vec2 planet_dx, vec2 planet_dy, vec3 sun
     float terminator_width = frame.celestial_sun_view.w;
     float day = smoothstep(-terminator_width, terminator_width, sunlight);
     float phase_degrees = degrees(acos(clamp(dot(sun, -ray), -1.0, 1.0)));
-    float lit = body_photometry(bodies.drawn.shape.w, sunlight, dot(normal, -ray), phase_degrees) * day;
+    float lit;
+    if (bodies.drawn.look.y > 0.0) {
+        float reflectance = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
+        lit = icy_photometry(reflectance, -bodies.drawn.shape.w, bodies.drawn.look.y, bodies.drawn.colour.w,
+            sunlight, dot(normal, -ray), phase_degrees) * day;
+    } else {
+        lit = body_photometry(bodies.drawn.shape.w, sunlight, dot(normal, -ray), phase_degrees) * day;
+    }
     float visible = occluder_visibility(point, sun);
     float solar_au = frame.celestial_distances.x * (6378.137 / 149597870.7);
     vec3 radiance = albedo * lit * visible / max(solar_au * solar_au, 1.0e-6);
@@ -359,6 +366,75 @@ float ring_shadow(vec3 point) {
     return pow(max(1.0 - alpha, 0.0), 1.0 / max(abs(sun.z), 0.02));
 }
 
+// A thin haze around the drawn body (bodies.drawn.haze; Pluto's): single
+// scattering of sunlight in an exponential layer, in I/F units like the
+// surface (a thin layer: I/F = tau P / 4, P averaging 1 over the sphere,
+// Henyey-Greenstein). Closed form, no march: a ray past the limb crosses
+// the column tau0 exp(-h/H) sqrt(2 pi r / H) about its closest point (the
+// grazing Chapman column), lit unless that point is in the globe's
+// shadow; a ray to the surface crosses tau0 / (mu + sqrt(H / 2 pi R)), lit
+// where the ground below is or the haze above it still sees the Sun.
+// Blue: optical depth as wavelength^-2 at 610, 550, 465 nm (its ~10 nm
+// monomers). rgb light, a the transmittance along the ray.
+vec4 haze(vec3 camera, vec3 ray, vec3 sun, float surface_t, vec3 surface_normal) {
+    vec4 h = bodies.drawn.haze;
+    float radius = surface_radius;
+    float scale = radius * h.y;
+    float top = radius * h.z;
+    float b = dot(camera, ray);
+    vec3 closest = camera - ray * b;
+    float r_min = length(closest);
+    if (r_min >= radius + top) return vec4(0.0, 0.0, 0.0, 1.0);
+    vec3 spectral = vec3(pow(550.0 / 610.0, 2.0), 1.0, pow(550.0 / 465.0, 2.0));
+    float grazing = sqrt(6.28318530718 * radius / scale);
+    float column;
+    float lit;
+    float sun_path;
+    if (surface_t > 0.0) {
+        float mu = max(dot(surface_normal, -ray), 0.0);
+        float mu0 = dot(surface_normal, sun);
+        column = h.x / (mu + 1.0 / grazing);
+        // Haze z above the ground still sees the Sun to mu0 = -sqrt(2z/R):
+        // over the night side, the lit share of the column is
+        // exp(-mu0^2 R / 2H) (twilight).
+        lit = mu0 >= 0.0 ? 1.0 : exp(-mu0 * mu0 / (2.0 * h.y));
+        sun_path = h.x / (max(mu0, 0.0) + 1.0 / grazing);
+    } else {
+        // The ray must pass its closest point ahead of the camera.
+        if (-b <= 0.0) return vec4(0.0, 0.0, 0.0, 1.0);
+        float height = r_min - radius;
+        float fade = 1.0 - smoothstep(0.7 * top, top, height);
+        float local = h.x * exp(-height / scale) * fade;
+        column = local * grazing;
+        // The lit share of the column: the density along the ray falls as
+        // a Gaussian of width sqrt(r H) about the closest point; four
+        // Gauss-Hermite nodes (past the limb the far half can be sunlit
+        // while the closest point is in the globe's shadow).
+        float spread = sqrt(2.0 * r_min * scale);
+        lit = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            float x = i < 2 ? (i == 0 ? -2.3344 : -0.7420) : (i == 2 ? 0.7420 : 2.3344);
+            float w = (i == 0 || i == 3) ? 0.0459 : 0.4541;
+            vec3 p = closest + ray * (x * spread);
+            float along_p = dot(p, sun);
+            float miss_p = length(p - sun * along_p);
+            lit += w * (along_p > 0.0 ? 1.0 : smoothstep(radius, radius + scale, miss_p));
+        }
+        float along = dot(closest, sun);
+        float mu0 = along / max(r_min, 1.0e-6);
+        sun_path = local / (max(mu0, 0.0) + 1.0 / grazing);
+    }
+    float g = h.w;
+    float cos_scatter = dot(ray, sun);
+    float phase = (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * cos_scatter, 1.5);
+    vec3 depth = spectral * column;
+    float solar_au = frame.celestial_distances.x * (6378.137 / 149597870.7);
+    // Self-extinction about half the path; sunlight dimmed on its way in.
+    vec3 radiance = depth * (phase / 4.0) * lit * exp(-0.5 * depth - spectral * sun_path)
+        / max(solar_au * solar_au, 1.0e-6);
+    return vec4(radiance, exp(-column));
+}
+
 vec4 meter_or_image(vec3 premultiplied, float alpha) {
     if (METER_MODE != 0) {
         float luminance = dot(min(premultiplied, vec3(30000.0)), vec3(0.2126, 0.7152, 0.0722));
@@ -448,6 +524,21 @@ void main() {
                     alpha = ring.a;
                 }
             }
+        }
+        // Pluto's haze, over the globe and beyond its limb: its light adds,
+        // and it dims the surface and stars behind it a little.
+        if (body >= 9 && bodies.drawn.haze.x > 0.0) {
+            vec3 hit_normal = alpha > 0.0 ? normalize(camera + ray * body_distance) : vec3(0.0, 0.0, 1.0);
+            vec4 layer = haze(camera, ray, sun, alpha > 0.0 ? body_distance : -1.0, hit_normal);
+            float behind = (1.0 - alpha) * layer.a;
+            vec3 premultiplied = colour * alpha * layer.a + layer.rgb;
+            float covered = 1.0 - behind;
+            if (covered <= 0.0 && dot(layer.rgb, vec3(1.0)) <= 0.0) {
+                discard;
+            }
+            out_color = meter_or_image(premultiplied, max(covered, 1.0e-6));
+            out_transmittance = vec4(vec3(behind), 1.0);
+            return;
         }
         if (alpha <= 0.0) {
             discard;

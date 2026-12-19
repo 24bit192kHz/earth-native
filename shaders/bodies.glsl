@@ -13,12 +13,13 @@ struct BodyPoint {
 };
 // The drawn body, for the ids without a built-in branch (9 and up).
 struct DrawnBody {
-    vec4 shape;          // b/a, c/a, true albedo, Minnaert k (<= 0: Lunar-Lambert)
-    vec4 look;           // map resident, greyscale map, emissive (the Sun), -
-    vec4 colour;         // mean colour (linear, luminance 1)
+    vec4 shape;          // b/a, c/a, true albedo, Minnaert k (<= 0: Lunar-Lambert; -A dark for the icy law)
+    vec4 look;           // map resident, icy law's A bright (0: none), emissive (the Sun), -
+    vec4 colour;         // mean colour (linear, luminance 1); icy law's phase coefficient per degree
     vec4 occluders[4];   // eclipsers: centre (scene units from the body's centre), radius
     vec4 shine;          // direction to its planet; the planet's irradiance (planetshine)
     vec4 shine_colour;   // the planet's colour; its angular radius
+    vec4 haze;           // normal optical depth (550 nm), scale height / R, top / R, HG g (x 0: none)
 };
 // The planet seen from its moon (or Charon from Pluto), traced by the star pass.
 struct Companion {
@@ -66,6 +67,21 @@ float body_photometry(float k, float mu0, float mu, float phase_degrees) {
         return l * 2.0 * mu0 / (mu0 + mu) + (1.0 - l) * mu0;
     }
     return pow(mu0, k) * pow(mu, k - 1.0);
+}
+
+// Pluto's lunar-Lambert law as New Horizons measured it (Hofgartner et al.
+// 2023): I/F = f(alpha) [A cos i / (cos i + cos e) + (1 - A) cos i], A
+// from `a_dark` on terrain of normal reflectance 0.10 (Cthulhu) to
+// `a_bright` at 0.86 (Sputnik Planitia). Written per unit normal
+// reflectance: l = A / (2 - A) of it is Lommel-Seeliger, so bright ice
+// limb-darkens like a matte surface and dark ground stays flat.
+float icy_photometry(float reflectance, float a_dark, float a_bright, float per_degree,
+        float mu0, float mu, float phase_degrees) {
+    mu0 = max(mu0, 0.0);
+    mu = max(mu, 0.05);
+    float a = mix(a_dark, a_bright, clamp((reflectance - 0.10) / 0.76, 0.0, 1.0));
+    float l = a / (2.0 - a);
+    return exp(-per_degree * phase_degrees) * (l * 2.0 * mu0 / (mu0 + mu) + (1.0 - l) * mu0);
 }
 
 // Share of the Sun's disc (angular radius sun_radius, direction sun) seen

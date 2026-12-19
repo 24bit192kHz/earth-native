@@ -38,6 +38,17 @@ pub enum Photometry {
     /// McEwen's Lunar-Lambert law: airless regolith (the Moon, Mercury,
     /// the icy moons, the asteroids).
     LunarLambert,
+    /// A lunar-Lambert law fitted to New Horizons images (Hofgartner et
+    /// al. 2023, PSJ 4:132, eq. 1 and Table 2, LORRI): I/F = f(alpha)
+    /// [A cos i / (cos i + cos e) + (1 - A) cos i], A from `a_dark` on
+    /// Pluto's darkest terrain (Cthulhu, normal reflectance ~0.10) to
+    /// `a_bright` on its brightest (Sputnik Planitia, ~0.86): bright ice
+    /// scatters half Lambertian, so it limb-darkens. f(alpha) =
+    /// exp(-phase_per_degree alpha), set so the sphere's phase integral is
+    /// the measured one. The map is scaled to `mean_reflectance`, the
+    /// whole-globe normal reflectance that gives the body's geometric
+    /// albedo under this law (`albedo`).
+    IcyLunarLambert { a_dark: f32, a_bright: f32, phase_per_degree: f32, mean_reflectance: f32 },
 }
 
 /// JPL mean orbital elements (https://ssd.jpl.nasa.gov/sats/elem/): only
@@ -261,9 +272,20 @@ fn table() -> &'static [BodyInfo] {
             kind: Kind::DwarfPlanet,
             radii_km: [1_188.3; 3],
             size_estimated: false,
-            albedo: 0.52,
+            // Geometric albedo 0.62 +- 0.03 at 0.62 um near the New
+            // Horizons encounter (Buratti et al. 2015, 2017); 0.52 was an
+            // older, pre-encounter value.
+            albedo: 0.62,
             colour: colour_from_b_v(b_v("pluto")),
-            photometry: Photometry::LunarLambert,
+            // A: Hofgartner et al. 2023 Table 2 (LORRI). The phase integral
+            // q = 1.16 (Buratti et al. 2017, after Triton) needs
+            // f(alpha) = exp(-0.0053 alpha); the textures/pluto map (linear
+            // reflectance, pipeline/body_maps.py) gives p = 0.62 averaged
+            // over a rotation from 51 N (2015) at a mean of 0.611, which
+            // puts Sputnik Planitia at 0.98 and Cthulhu at 0.08: Buratti et
+            // al. 2017's 0.08-1.0 range. Checked by
+            // `pluto_photometry_matches_new_horizons`.
+            photometry: Photometry::IcyLunarLambert { a_dark: 0.94, a_bright: 0.70, phase_per_degree: 0.0053, mean_reflectance: 0.611 },
             elements: None,
             // Pluto's V(1,0) (photometry.rs).
             v10: Some(-1.01),
@@ -452,7 +474,25 @@ impl Body {
         match info.photometry {
             Photometry::Minnaert(k) => info.albedo * (2.0 * k + 1.0) / 2.0,
             Photometry::LunarLambert => info.albedo,
+            Photometry::IcyLunarLambert { mean_reflectance, .. } => mean_reflectance,
         }
+    }
+
+    /// The thin haze of an atmosphere drawn around the globe (earth.frag
+    /// `haze`): [normal optical depth at 550 nm, scale height and top
+    /// over the equatorial radius, Henyey-Greenstein g]; zero for none.
+    /// Pluto (Gladstone et al. 2016; Cheng et al. 2017): vertical
+    /// optical depth ~0.013, brightness scale height ~50 km, seen to
+    /// ~200 km and more; forward scattering, I/F = P tau_los / 4 with
+    /// P ~5 at 15 deg scattering (phase 165) and I/F ~0.003 at phase 20,
+    /// P ~0.075: no single Henyey-Greenstein lobe has both; g 0.6 (P 7.1
+    /// and 0.16) is about as far off at each end.
+    pub fn haze(self) -> [f32; 4] {
+        if self == Self::Pluto {
+            let radius = self.info().radii_km[0] as f32;
+            return [0.013, 50.0 / radius, 350.0 / radius, 0.6];
+        }
+        [0.0; 4]
     }
 
     pub fn kind(self) -> Kind {
@@ -634,5 +674,49 @@ mod tests {
         assert!((Body::Venus.true_albedo() - 0.689 * 1.3).abs() < 1e-6);
         assert!((Body::Uranus.true_albedo() - 0.488 * 1.35).abs() < 1e-6);
         assert!((Body::Mercury.true_albedo() - 0.142).abs() < 1e-6);
+    }
+
+    /// Pluto's law (bodies.glsl `icy_photometry`) on a uniform sphere of its
+    /// mean reflectance: the phase integral Buratti et al. 2017 adopt
+    /// (1.16). (Its geometric albedo comes out 0.54 here: the hemisphere
+    /// seen from 51 N in 2015 is brighter than the globe's mean, and the
+    /// map itself averages 0.62 over a rotation, Body::Pluto's comment.)
+    #[test]
+    fn pluto_photometry_matches_new_horizons() {
+        let Photometry::IcyLunarLambert { a_dark, a_bright, phase_per_degree, mean_reflectance } = Body::Pluto.info().photometry else {
+            panic!("Pluto's law");
+        };
+        assert!((Body::Pluto.geometric_albedo() - 0.62).abs() < 1e-6);
+        let reflectance = mean_reflectance as f64;
+        let a = a_dark as f64 + (a_bright as f64 - a_dark as f64) * ((reflectance - 0.10) / 0.76).clamp(0.0, 1.0);
+        let l = a / (2.0 - a);
+        // Disc-integrated brightness at phase alpha, over a Lambert disc's.
+        let brightness = |alpha: f64| {
+            let (n, mut sum) = (200, 0.0);
+            let sun = [alpha.sin(), 0.0, alpha.cos()];
+            for i in 0..n {
+                let theta = ((i as f64 + 0.5) / n as f64 * 2.0 - 1.0).acos();
+                for j in 0..2 * n {
+                    let phi = (j as f64 + 0.5) * std::f64::consts::PI / n as f64;
+                    let normal = [theta.sin() * phi.cos(), theta.sin() * phi.sin(), theta.cos()];
+                    let mu = normal[2];
+                    let mu0 = normal[0] * sun[0] + normal[2] * sun[2];
+                    if mu > 0.0 && mu0 > 0.0 {
+                        let law = (-(phase_per_degree as f64) * alpha.to_degrees()).exp() * (l * 2.0 * mu0 / (mu0 + mu) + (1.0 - l) * mu0);
+                        sum += reflectance * law * mu;
+                    }
+                }
+            }
+            sum * 4.0 * std::f64::consts::PI / (2.0 * n as f64 * n as f64) / std::f64::consts::PI
+        };
+        let p = brightness(0.0);
+        assert!((p - 0.537).abs() < 0.01, "uniform sphere's geometric albedo {p}");
+        let steps = 90;
+        let q: f64 = (0..steps).map(|k| {
+            let alpha = (k as f64 + 0.5) * std::f64::consts::PI / steps as f64;
+            2.0 * brightness(alpha) / p * alpha.sin() * std::f64::consts::PI / steps as f64
+        }).sum();
+        assert!((q - 1.16).abs() < 0.03, "phase integral {q}");
+        assert!(Body::Pluto.haze()[0] > 0.0 && Body::parse("charon").unwrap().haze()[0] == 0.0);
     }
 }

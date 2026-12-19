@@ -41,10 +41,12 @@ pub struct DrawnBody {
     /// or <= 0 for Lunar-Lambert.
     pub shape: [f32; 4],
     /// x: 1 when a map is resident (else the mean albedo and colour; a
-    /// grey map is tinted by `colour`, earth.frag); y: unused; z: 1 to
-    /// draw it emissive (the Sun); w: unused.
+    /// grey map is tinted by `colour`, earth.frag); y: the fitted icy
+    /// law's A on the brightest terrain (0: other laws); z: 1 to draw it
+    /// emissive (the Sun); w: unused.
     pub look: [f32; 4],
-    /// rgb: the body's mean colour (linear, luminance 1); w: unused.
+    /// rgb: the body's mean colour (linear, luminance 1); w: the fitted
+    /// icy law's phase coefficient per degree.
     pub colour: [f32; 4],
     /// Up to four bodies that can eclipse it (its planet, or a planet's
     /// big moons): xyz centre relative to the drawn body's centre in its
@@ -57,6 +59,10 @@ pub struct DrawnBody {
     pub shine: [f32; 4],
     /// rgb: the planet's colour (luminance 1); w: unused.
     pub shine_colour: [f32; 4],
+    /// Haze around the globe (`Body::haze`): x normal optical depth at
+    /// 550 nm, y scale height and z top over the radius, w the
+    /// Henyey-Greenstein g; x 0: none.
+    pub haze: [f32; 4],
 }
 
 /// A second textured globe the star pass traces: the planet seen from its

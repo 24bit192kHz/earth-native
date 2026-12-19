@@ -219,15 +219,20 @@ fn scene_axes(celestial: &CelestialState, body: Body) -> [[f32; 3]; 3] {
 pub(super) fn scene_bodies(celestial: &CelestialState, drawn: Body, camera: V) -> (DrawnBody, Companion) {
     let info = drawn.info();
     let a = info.radii_km[0].max(info.radii_km[1]);
-    let k = match info.photometry {
-        crate::body::Photometry::Minnaert(k) => k,
-        crate::body::Photometry::LunarLambert => -1.0,
+    // shape.w: Minnaert's k, -1 for McEwen's Lunar-Lambert, or -A on the
+    // darkest terrain for the fitted icy law (look.y its A on the
+    // brightest, colour.w its phase coefficient per degree).
+    let (k, a_bright, phase_per_degree) = match info.photometry {
+        crate::body::Photometry::Minnaert(k) => (k, 0.0, 0.0),
+        crate::body::Photometry::LunarLambert => (-1.0, 0.0, 0.0),
+        crate::body::Photometry::IcyLunarLambert { a_dark, a_bright, phase_per_degree, .. } => (-a_dark, a_bright, phase_per_degree),
     };
     let colour = drawn.colour();
     let mut params = DrawnBody {
         shape: [(info.radii_km[1].min(info.radii_km[0]) / a) as f32, (info.radii_km[2] / a) as f32, drawn.true_albedo(), k],
-        look: [0.0, 0.0, if drawn == Body::Sun { 1.0 } else { 0.0 }, 0.0],
-        colour: [colour[0], colour[1], colour[2], 0.0],
+        look: [0.0, a_bright, if drawn == Body::Sun { 1.0 } else { 0.0 }, 0.0],
+        colour: [colour[0], colour[1], colour[2], phase_per_degree],
+        haze: drawn.haze(),
         ..DrawnBody::default()
     };
     let per_unit = radius_km(drawn) / f64::from(SCENE_EARTH_RADIUS);
@@ -264,8 +269,11 @@ pub(super) fn scene_bodies(celestial: &CelestialState, drawn: Body, camera: V) -
     for (slot, (_, occluder)) in shaders.into_iter().take(4).enumerate() {
         params.occluders[slot] = occluder;
     }
-    // Planetshine: the planet's sunlit face lights the moon's night side.
-    if let Some(parent) = drawn.parent() {
+    // Planetshine: the planet's sunlit face lights the moon's night side
+    // (and Charon's lights Pluto's: 0.03 % of its sunlight, as faint as
+    // earthshine on the Moon relative to its day).
+    let lamp = drawn.parent().or_else(|| (drawn == Body::Pluto).then(|| drawn.companion()).flatten());
+    if let Some(parent) = lamp {
         let parent_centre = body_j2000_km(celestial, parent);
         let offset = sub(parent_centre, centre);
         let distance = length(offset);
@@ -292,7 +300,7 @@ pub(super) fn scene_bodies(celestial: &CelestialState, drawn: Body, camera: V) -
         let axes = scene_axes(celestial, other);
         let other_k = match other_info.photometry {
             crate::body::Photometry::Minnaert(k) => k,
-            crate::body::Photometry::LunarLambert => -1.0,
+            crate::body::Photometry::LunarLambert | crate::body::Photometry::IcyLunarLambert { .. } => -1.0,
         };
         let other_to_sun = sub(sun, other_centre);
         let sun_au = length(other_to_sun) / ASTRONOMICAL_UNIT_KM;
@@ -395,6 +403,20 @@ impl BodyFlight {
     }
 }
 
+/// The feature a body is known by, as a J2000 unit direction from its
+/// centre: Pluto's Sputnik Planitia (20 N, 177.5 E, IAU planetocentric
+/// east, the New Horizons convention of the map and pck00011's pole).
+fn showcase_direction(celestial: &CelestialState, body: Body) -> Option<V> {
+    let (lat, lon) = match body {
+        Body::Pluto => (20.0f64.to_radians(), 177.5f64.to_radians()),
+        _ => return None,
+    };
+    let state = crate::solar_system::state(celestial, body)?;
+    let axis = |i: usize| asset_to_j2000(celestial, state.world_to_fixed[i].map(f64::from));
+    let fixed = [lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()];
+    Some(unit(add(add(scale(axis(0), fixed[0]), scale(axis(1), fixed[1])), scale(axis(2), fixed[2]))))
+}
+
 fn plan(
     celestial: &CelestialState,
     from: (V, f64),
@@ -413,7 +435,15 @@ fn plan(
     let incoming = unit(sub(camera, centre));
     let between = dot(to_sun, incoming).clamp(-1.0, 1.0).acos();
     let limit = 35f64.to_radians();
-    let arrival_direction = if between <= limit { incoming } else { slerp(to_sun, incoming, limit / between) };
+    let mut arrival_direction = if between <= limit { incoming } else { slerp(to_sun, incoming, limit / between) };
+    // A body known by one feature arrives facing it while it is in
+    // daylight (Pluto's heart, Sputnik Planitia), turned at most 60
+    // degrees from the Sun's direction so the view stays sunlit.
+    if let Some(feature) = showcase_direction(celestial, to) {
+        let off = dot(to_sun, feature).clamp(-1.0, 1.0).acos();
+        let wide = 60f64.to_radians();
+        arrival_direction = if off <= wide { feature } else { slerp(to_sun, feature, wide / off) };
+    }
     let end = add(centre, scale(arrival_direction, radius * arrival_radii(to)));
     let span = length(sub(end, camera));
     let away = unit(sub(camera, from.0));
