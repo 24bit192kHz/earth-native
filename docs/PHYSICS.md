@@ -744,6 +744,37 @@ a full-frame camera behind an ISS window (`shaders/post.frag`):
 Presents are motion-gated, so an idle desktop re-renders only when the scene
 moves by at least half a pixel, or while the virtual texture is streaming.
 
+### The max-realism look's night
+
+The offline look (`earth-native clouds unreal`) keeps one daylight exposure,
+where real moonlight (2.5e-6 of sunlight at best) is black. Until 2026-12-19
+its only night light was the Unreal level's constant 0.5 lux lamp on the
+ground: every phase lit it alike, clouds and air took none of it, and with the
+Moon down the Earth was exactly black. Now (`shaders/unreal_night.glsl`):
+
+- **How much light:** Allen's phase law, the Moon's distance and the Earth's
+  shadow in a lunar eclipse (`moonlight_share` in `src/vulkan.rs`), times the
+  Moon's height over each place. A half Moon gives about a tenth of a full
+  one's light. A floor of 0.008 of a full Moon stands for starlight,
+  zodiacal light and airglow (~2e-3 lux).
+- **How it is shown:** the picture goes as the 0.3 power of that light, near
+  the eye's own response (Stevens' law, 0.33), with white ground under a
+  full Moon at 0.12 of sunlit white. The gain comes from the light on the smooth
+  globe at each place, not from a meter, so nothing lags or pulses.
+- **What it lights:** ground and its relief, clouds (their slopes shaded
+  toward the Moon once the Sun is 4 degrees down), the sea's moonglint
+  (Cox and Munk, 5 m/s, with wave shadowing), the air, and a halo around the
+  Moon itself. The moonlit air is one sample at half the ray's optical depth
+  instead of a second march.
+- **Colour:** surfaces take the Moon's own warm tint, as in the live look.
+  The air keeps the blue the crew's cameras record (NASA iss071e456772). Air
+  dims the Moon's beam without reddening it: the look's thick air drew a
+  setting Moon's light as orange as a sunset.
+- **Not modelled:** cloud shadows by moonlight.
+
+Daylight is unchanged: the night's share is zero where the Sun is over 3
+degrees up, and complete where it is 3 degrees down.
+
 ## Remaining approximations
 
 Spherical Earth surface (WGS84 equatorial radius), UTC ≈ UT1 (< 0.9 s),

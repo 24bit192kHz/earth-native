@@ -46,6 +46,7 @@ fn main() {
         "refraction.glsl",
         "unreal_profile.glsl",
         "unreal_limb.glsl",
+        "unreal_night.glsl",
         "unreal_earth.glsl",
         "unreal_aurora.glsl",
     ];

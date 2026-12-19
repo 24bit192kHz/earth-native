@@ -4607,6 +4607,51 @@ fn unreal_preexposure() -> f32 {
     })
 }
 
+/// Moonlight on the Earth over the mean full Moon's: Allen's phase law
+/// (10^(-0.4 (0.026 a + 4e-9 a^4)), a the phase angle in degrees), the Moon's
+/// distance, and the Earth's shadow on it in a lunar eclipse (the share of the
+/// Sun's disc seen from the Moon's, averaged over both discs; totality's ~1e-4
+/// of refracted light is under the night sky's own).
+fn moonlight_share(uniforms: &FrameUniforms) -> f64 {
+    let phase_degrees = f64::from(uniforms.moon_phase_angle_radians).to_degrees();
+    let phase_law = 10f64.powf(-0.4 * (0.026 * phase_degrees + 4.0e-9 * phase_degrees.powi(4)));
+    let moon_distance = f64::from(uniforms.moon_distance_earth_radii).max(1.0);
+    let distance_ratio = 60.27 / moon_distance;
+    let unit = |v: [f32; 3]| {
+        let v = v.map(f64::from);
+        let length = v.iter().map(|c| c * c).sum::<f64>().sqrt().max(1.0e-9);
+        v.map(|c| c / length)
+    };
+    let (to_moon, to_sun) = (unit(uniforms.moon_direction), unit(uniforms.sun_direction));
+    let sun_distance = f64::from(uniforms.sun_distance_earth_radii).max(1.0);
+    // The Earth and the Sun as the Moon sees them.
+    let sun_from_moon = [0, 1, 2].map(|c| to_sun[c] * sun_distance - to_moon[c] * moon_distance);
+    let sun_length = sun_from_moon.iter().map(|c| c * c).sum::<f64>().sqrt().max(1.0e-9);
+    let cosine = -(0..3).map(|c| sun_from_moon[c] / sun_length * to_moon[c]).sum::<f64>();
+    let separation = cosine.clamp(-1.0, 1.0).acos();
+    let earth_radius = (1.0 / moon_distance).clamp(0.0, 1.0).asin();
+    let blur = f64::from(uniforms.sun_radius_earth_radii) / sun_length
+        + f64::from(uniforms.moon_radius_earth_radii) / moon_distance;
+    let t = ((separation - (earth_radius - blur)) / (2.0 * blur).max(1.0e-9)).clamp(0.0, 1.0);
+    let eclipse = t * t * (3.0 - 2.0 * t);
+    phase_law * distance_ratio * distance_ratio * eclipse
+}
+
+/// The Moon's halo in the max-realism look (post.frag), over a full Moon's. The
+/// look's camera stays at its daylight exposure, where a full Moon has none; a
+/// night photograph shows it glowing. By the shader's night response (0.3
+/// power of the light, unreal_night.glsl), once the Sun has set under the
+/// camera, and none for a Moon that fills the view.
+fn max_look_moon_halo(uniforms: &FrameUniforms, frame: &ShaderFrame, visible: [f64; 3]) -> [f32; 4] {
+    let camera = uniforms.camera_position;
+    let length = camera.iter().map(|c| c * c).sum::<f32>().sqrt().max(1.0e-6);
+    let sun_height = (0..3).map(|c| camera[c] / length * frame.celestial_sun_view[c]).sum::<f32>();
+    let night = 1.0 - smoothstep(-0.12, 0.02, sun_height);
+    let small = 1.0 - smoothstep(0.02, 0.06, frame.celestial_moon_view[3]);
+    let strength = moonlight_share(uniforms).powf(0.3) * f64::from(night * small);
+    [visible[0] * strength, visible[1] * strength, visible[2] * strength, 1.0].map(|v| v as f32)
+}
+
 fn camera_settings(
     uniforms: FrameUniforms,
     body_selector: f32,
@@ -4652,10 +4697,7 @@ fn camera_settings(
     };
     // Lunar irradiance relative to the Sun: Allen's phase law, mean full
     // Moon 2.5e-6 at 60.27 Earth radii (the shader's moonlight_scale).
-    let phase_degrees = f64::from(uniforms.moon_phase_angle_radians).to_degrees();
-    let phase_law = 10f64.powf(-0.4 * (0.026 * phase_degrees + 4.0e-9 * phase_degrees.powi(4)));
-    let distance_ratio = 60.27 / f64::from(uniforms.moon_distance_earth_radii).max(1.0);
-    let moon_irradiance = 2.5e-6 * phase_law * distance_ratio * distance_ratio;
+    let moon_irradiance = 2.5e-6 * moonlight_share(&uniforms);
     let solar_au = f64::from(uniforms.sun_distance_earth_radii) * crate::sky::GROUND_KM / 149_597_870.7;
     // Every body is lit by the sunlight at its own distance (earth.frag), in
     // the same units: 1 is a white Lambertian under a zenith Sun at 1 AU.
@@ -4705,9 +4747,13 @@ fn camera_settings(
             // eye's local adaptation (stars_textured.frag); so is its glare.
             // A Moon that fills the view (from Orion) is an extended,
             // metered subject: no point-source glare.
-            moon_light: pack_source(moon_vis,
-                moon_irradiance * (0.35 / (0.12 * f64::from(preexposure) * sun_irradiance)).min(1.0)
-                    * f64::from(1.0 - smoothstep(0.02, 0.06, frame.celestial_moon_view[3])), false),
+            moon_light: if unreal_grade && earth {
+                max_look_moon_halo(&uniforms, &frame, moon_vis)
+            } else {
+                pack_source(moon_vis,
+                    moon_irradiance * (0.35 / (0.12 * f64::from(preexposure) * sun_irradiance)).min(1.0)
+                        * f64::from(1.0 - smoothstep(0.02, 0.06, frame.celestial_moon_view[3])), false)
+            },
             earth: {
                 let p = uniforms.camera_position;
                 let distance = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
@@ -8605,7 +8651,13 @@ impl OutputTarget {
             scale_scene_coordinates(&mut shader_frame, self.extent, self.scene_extent);
             // The otherwise unused .w lane carries the camera pre-exposure.
             shader_frame.camera_position_distance[3] = camera.preexposure;
-            shader_frame.material_state[1] = night_lane(shader_frame.material_state[1], camera.night_ev, camera.preexposure);
+            shader_frame.material_state[1] = if uniforms.live_cloud_unreal && body_selector < 1.0 {
+                // The max-realism look has no lightning and no night series:
+                // its night reads the moonlight here (unreal_night.glsl).
+                moonlight_share(&uniforms) as f32
+            } else {
+                night_lane(shader_frame.material_state[1], camera.night_ev, camera.preexposure)
+            };
             // The aurora rides on the night gain; it keeps its display brightness.
             shader_frame.material_state[2] *= aurora_display_gain(nadir_moonlight(&shader_frame))
                 * aurora_night_compensation(camera.night_ev, camera.preexposure);
@@ -10282,6 +10334,76 @@ mod tests {
         uniforms.sun_direction = if sun_behind_camera { [1.0, 0.0, 0.0] } else { [-1.0, 0.0, 0.0] };
         uniforms.sun_distance_earth_radii = 23_455.0;
         uniforms
+    }
+
+    /// The Moon `degrees` off the point opposite the Sun, over the night side
+    /// 420 km under the camera.
+    fn moonlit_night(degrees: f32, phase_degrees: f32) -> FrameUniforms {
+        let mut uniforms = looking_at([1.066 * SCENE_EARTH_RADIUS, 0.0, 0.0], [0.0; 3]);
+        uniforms.sun_direction = [-1.0, 0.0, 0.0];
+        uniforms.sun_distance_earth_radii = 23_455.0;
+        uniforms.sun_radius_earth_radii = (695_700.0 / 6_378.137) as f32;
+        uniforms.moon_direction = [degrees.to_radians().cos(), 0.0, degrees.to_radians().sin()];
+        uniforms.moon_distance_earth_radii = 60.27;
+        uniforms.moon_radius_earth_radii = (1_737.4 / 6_378.137) as f32;
+        uniforms.moon_phase_angle_radians = phase_degrees.to_radians();
+        uniforms
+    }
+
+    #[test]
+    fn moonlight_follows_the_phase_the_distance_and_the_earths_shadow() {
+        let share = |degrees, phase| moonlight_share(&moonlit_night(degrees, phase));
+        assert!((share(6.0, 0.0) - 1.0).abs() < 1.0e-6);
+        // A half Moon gives a tenth of a full one's light, not half.
+        assert!((0.08..0.10).contains(&share(90.0, 90.0)), "{}", share(90.0, 90.0));
+        assert!(share(180.0, 180.0) < 1.0e-3);
+        let mut near = moonlit_night(6.0, 0.0);
+        near.moon_distance_earth_radii = 56.0;
+        assert!((moonlight_share(&near) - (60.27f64 / 56.0).powi(2)).abs() < 1.0e-5);
+        // Totality, the umbra's edge (0.95 degrees at most at the Moon with
+        // its own radius) and clear of the penumbra.
+        assert!(share(0.0, 0.0) < 1.0e-9);
+        let partial = share(0.95, 0.95);
+        assert!(partial > 0.02 && partial < 0.98, "{partial}");
+        assert!(share(1.8, 1.8) > 0.94);
+    }
+
+    #[test]
+    fn the_max_look_moon_glows_at_night_only() {
+        let strength = |uniforms: &FrameUniforms| {
+            let frame = ShaderFrame::from_uniforms(*uniforms, LogicalRect::default(), 0.0);
+            max_look_moon_halo(uniforms, &frame, [1.0; 3])[1]
+        };
+        let full = strength(&moonlit_night(6.0, 0.0));
+        let half = strength(&moonlit_night(6.0, 90.0));
+        assert!((full - 1.0).abs() < 1.0e-3, "{full}");
+        assert!((0.4..0.6).contains(&half), "{half}");
+        // The Sun up under the camera: none.
+        let mut day = moonlit_night(6.0, 0.0);
+        day.sun_direction = [1.0, 0.0, 0.0];
+        day.moon_direction = [-1.0, 0.0, 0.1];
+        assert_eq!(strength(&day), 0.0);
+        // A Moon that fills the view is a lit ground, not a lamp.
+        assert_eq!(strength(&at_the_moon(false)), 0.0);
+    }
+
+    #[test]
+    fn the_max_look_night_is_lit_by_the_real_moon() {
+        let night = include_str!("../shaders/unreal_night.glsl");
+        let earth = include_str!("../shaders/earth_textured.frag");
+        let clouds = include_str!("../shaders/unreal_earth.glsl");
+        // The lane carries the moonlight, and something is left without it.
+        assert!(night.contains("return frame.material_state.y;"));
+        assert!(night.contains("const float UNREAL_NIGHT_SKY = 0.008;"));
+        // The level's constant lamp no longer lights the night by itself.
+        assert!(earth.contains("UP_MOONLIGHT * (1.0 - night_weight)"));
+        assert!(clouds.contains("UP_NIGHT_CLOUDS_COLOR * moon_lift * (1.0 - night_weight)"));
+        // Ground, sea, cloud and air all take it.
+        for (shader, call) in [(earth, "unreal_night_light("), (earth, "unreal_moonglint("),
+                               (earth, "unreal_moonlit_ground_air("),
+                               (earth, "unreal_moonlit_limb_air("), (clouds, "unreal_night_light(")] {
+            assert!(shader.contains(call), "{call}");
+        }
     }
 
     #[test]

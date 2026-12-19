@@ -199,6 +199,13 @@ void main() {
                 * vec3(2.049, 1.305, 0.912)
                 * pow(vec3(degrees(max(ang, disc_r))), -vec3(2.436, 2.587, 2.656));
         }
+        if (post.moon_light.w > 0.5 && post.moon_light.g > 0.0) {
+            // The Moon's halo in the lens and the eye, at night only: the
+            // strength is vulkan.rs's, by the phase.
+            vec2 x = (2.0 * asin(clamp(0.5 * length(ray - post.moon.xyz), 0.0, 1.0))) * vec2(1.0 / 0.007, 1.0 / 0.05);
+            vec2 lobes = 1.0 / (1.0 + x * x);
+            sun_term += post.moon_light.rgb * vec3(1.0, 0.95, 0.86) * dot(lobes * sqrt(lobes), vec2(0.45, 0.035));
+        }
         // Highlight-weighted additive optical bloom: preserves 100% native 1:1
         // sharpness on coastlines, mountain ridges, city grids, and stars while
         // giving bright HDR cities, aurora, and sunglint luminous optical halos.

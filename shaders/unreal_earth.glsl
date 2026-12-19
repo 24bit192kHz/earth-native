@@ -293,16 +293,24 @@ vec4 unreal_cloud_layer_eval(
     vec3 udc = um * ud * uc;
     vec3 ubase = (clamp((usun + udc) * (UP_SUNSET_HIGHLIGHT * clamp(cloud_mu, 0.0, 1.0)), 0.0, 1.0) + udc) * 0.5;
     float moon_lift = 0.28 + 0.72 * clamp(dot(cloud_normal, moon) + 0.15, 0.0, 1.0);
-    vec3 uemis = (UP_DAY_CLOUDS_RAW * um * ud + 0.3 * sqrt(um) * UP_NIGHT_CLOUDS * UP_NIGHT_CLOUDS_COLOR * moon_lift)
+    float night_weight = unreal_night_weight(cloud_mu);
+    vec3 uemis = (UP_DAY_CLOUDS_RAW * um * ud
+            + 0.3 * sqrt(um) * UP_NIGHT_CLOUDS * UP_NIGHT_CLOUDS_COLOR * moon_lift * (1.0 - night_weight))
         * UP_SHADOW_TINT_BRIGHTNESS * UP_SHADOW_TINT;
 
-    // Smoothly ramped 1-direction analytic sunward slope relief (zero edge contour
-    // on thin wisps, zero atan/asin, and L2-friendly mip >= 1 neighbor lookup).
-    float sun_dot = cloud_mu;
+    // Smoothly ramped 1-direction analytic slope relief toward the light (zero edge
+    // contour on thin wisps, zero atan/asin, and L2-friendly mip >= 1 neighbor
+    // lookup): toward the Sun, or the Moon once the Sun has set on the cloud tops.
+    float moon_mu = dot(cloud_normal, moon);
+    bool by_moon = cloud_mu < -0.065;
+    vec3 key = by_moon ? moon : sun;
+    float key_mu = by_moon ? moon_mu : cloud_mu;
+    float key_dot = key_mu;
     float self_shadow = 1.0;
     float relief_w = smoothstep(0.03, 0.22, um);
-    if (relief_w > 0.0 && cloud_mu > -0.05) {
-        vec3 s_tan = sun - cloud_normal * cloud_mu;
+    if (by_moon) relief_w *= (1.0 - smoothstep(-0.13, -0.065, cloud_mu)) * smoothstep(0.0, 0.01, unreal_moon_share());
+    if (relief_w > 0.0 && key_mu > -0.05) {
+        vec3 s_tan = key - cloud_normal * key_mu;
         float s_len = length(s_tan);
         if (s_len > 1.0e-4) {
             s_tan /= s_len;
@@ -315,19 +323,33 @@ vec4 unreal_cloud_layer_eval(
             float u_ahead = clamp(unreal_field_neighbor(cloud_uv + duv, n_step, ukm, masks, aux_out.r), 0.0, 1.0);
             float slope_s = clamp(UNREAL_CLOUD_RELIEF * (u_ahead - um), -0.55, 0.55) * relief_w;
             vec3 unormal = normalize(cloud_normal - s_tan * slope_s);
-            sun_dot = dot(unormal, sun);
-            float low_sun = 1.0 - smoothstep(0.05, 0.45, cloud_mu);
-            self_shadow = 1.0 - 0.28 * relief_w * low_sun * smoothstep(0.06, 0.45, u_ahead - um);
+            key_dot = dot(unormal, key);
+            float low_key = 1.0 - smoothstep(0.05, 0.45, key_mu);
+            self_shadow = 1.0 - 0.28 * relief_w * low_key * smoothstep(0.06, 0.45, u_ahead - um);
         }
     }
+    float sun_dot = by_moon ? cloud_mu : key_dot;
+    float sun_shadow = by_moon ? 1.0 : self_shadow;
     vec3 cloud_trans = cloud_mu > -0.065
         ? mix(vec3(1.0), light_transmittance(R_GROUND + UP_CLOUD_KM, cloud_mu, SUN_ANGULAR_RADIUS), smoothstep(0.35, -0.02, cloud_mu))
         : vec3(0.0);
-    vec3 ulight = cloud_trans * (max(0.25 + 0.5 * sun_dot, 0.0) * self_shadow)
+    vec3 ulight = cloud_trans * (max(0.25 + 0.5 * sun_dot, 0.0) * sun_shadow)
         + UP_MOONLIGHT * max(0.25 + 0.5 * dot(cloud_normal, moon), 0.0);
 
     vec3 colour = (ubase * ulight + uemis * (PI / UP_SUN_LUX)) * sun_irradiance * UNREAL_CLOUD_GAIN
         + aurora_bounce * (0.03 * um);
+    if (night_weight > 0.0) {
+        // Thick tops scatter some of a low Moon's light up, as the Sun's.
+        float moon_dot = by_moon ? key_dot : moon_mu;
+        float moon_shadow = by_moon ? self_shadow : 1.0;
+        const float r_cloud = R_GROUND + UP_CLOUD_KM;
+        // Like the sunbeam on these clouds, dimmed by the air only when low.
+        float moon_beam = mix(1.0, unreal_moon_beam(r_cloud, moon_mu), smoothstep(0.35, -0.02, moon_mu));
+        float flat_light = max(0.15 + 0.85 * moon_mu, 0.0) * moon_beam;
+        vec3 night = unreal_night_light(moon_beam,
+            max(0.15 + 0.85 * moon_dot, 0.0) * moon_shadow, 0.6 * sky_irradiance_at(r_cloud, moon_mu).g);
+        colour += night * (night_weight * UNREAL_NIGHT_CLOUD_ALBEDO * sqrt(um) * unreal_night_gain(flat_light));
+    }
     return vec4(colour, opacity);
 }
 

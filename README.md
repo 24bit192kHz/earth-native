@@ -58,6 +58,7 @@ driven by NASA imagery, live NOAA data and exact ephemerides.
   clouds (up to 32K), Unreal-calibrated SkyAtmosphere (`g = 0.8` Mie) and ACES
   film grade, highlight-gated additive bloom for 1:1 native sharpness, and
   procedural volumetric vertical-curtain aurora with zero live weather sync.
+  Nights are lit by the real Moon's phase, distance and height.
   Works immediately from your installed free NASA pack via
   `pipeline/unreal_pack.py`, or upgrades to a 32K cloud map (see
   [docs/DATA.md](docs/DATA.md#offline-max-realism-clouds)).

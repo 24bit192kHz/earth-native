@@ -409,6 +409,15 @@ void march(vec3 origin, vec3 direction, float t0, float t1, float dense, int ste
         if (dot(p_a, sun.direction) < -0.22 * ra && dot(p_b, sun.direction) < -0.22 * rb) {
             float mu_a = dot(p_a, -direction) / ra;
             float mu_b = dot(p_b, -direction) / rb;
+            if (mu_a >= 0.0 && mu_b < 0.0 && min(ra, rb) >= R_TOP_UNREAL - 1.0) {
+                // Past the limb, from space to space: twice the way from the
+                // closest approach up (the chord cannot see the Sun between
+                // two ends 12 degrees under its horizon).
+                vec3 p_c = origin + direction * dense - UNREAL_ATM_CENTER_KM;
+                vec3 half_way = textureLod(sky_transmittance, transmittance_uv(length(p_c), 0.0), 0.0).rgb;
+                transmittance *= half_way * half_way;
+                return;
+            }
             if (mu_a >= 0.0 && mu_b >= 0.0) {
                 vec3 ta = textureLod(sky_transmittance, transmittance_uv(ra, mu_a), 0.0).rgb;
                 vec3 tb = textureLod(sky_transmittance, transmittance_uv(rb, mu_b), 0.0).rgb;
@@ -1496,6 +1505,7 @@ vec3 lightning_light(vec2 uv, vec3 normal, float pixel_km, float time) {
     return light;
 }
 
+#include "unreal_night.glsl"
 #include "unreal_earth.glsl"
 #include "unreal_aurora.glsl"
 
@@ -1626,6 +1636,8 @@ void main() {
         float view_cos = max(dot(normal, -ray), 0.0);
         float mu_sun = dot(normal, sun);
         lit_ground = mu_sun > -0.16;
+        float night_weight = unreal_night_weight(mu_sun);
+        float mu_moon = dot(normal, moon);
         float t_cloud = unreal_t_cloud * KM_PER_UNIT;
         bool through_cloud = t_cloud > 0.0 && t_cloud < t_ground && !clouds_off();
         vec4 ucloud = vec4(0.0);
@@ -1646,8 +1658,13 @@ void main() {
                 vec3 above_trans = vec3(1.0);
                 march(origin_km, ray, t_entry, t_cloud, t_cloud, 8, sun_light, moon_light, false,
                     GROUND_HAZE_ALBEDO, above_rad, above_trans);
+                if (night_weight > 0.0) {
+                    above_rad += night_weight
+                        * unreal_moonlit_ground_air(origin_km, ray, t_cloud, view_cos, moon, above_trans);
+                    above_trans = mix(above_trans, unreal_dim_transmittance(above_trans), night_weight);
+                }
                 float limb_w = smoothstep(0.35, 0.06, view_cos);
-                radiance = mix(ucloud.rgb, above_rad + above_trans * ucloud.rgb, limb_w * 0.65);
+                radiance = mix(ucloud.rgb, above_rad + above_trans * ucloud.rgb, limb_w * mix(0.65, 1.0, night_weight));
             } else {
                 radiance = ucloud.rgb;
             }
@@ -1665,7 +1682,7 @@ void main() {
             if (water < 0.99 && pole < 0.999) {
                 vec3 rn = normalize(mix(relief_normal(normal, map_uv, map_dx, map_dy), normal, pole));
                 shading_normal = normalize(mix(normal, rn,
-                    (0.12 + clamp(mu_sun, 0.0, 1.0) / 5.0) * UP_GROUND_NORMAL_STRENGTH));
+                    (0.12 + clamp(max(mu_sun, night_weight * mu_moon), 0.0, 1.0) / 5.0) * UP_GROUND_NORMAL_STRENGTH));
             }
             float unreal_shadow = 0.0;
             if (mu_sun > -0.05 && !clouds_off()) {
@@ -1690,7 +1707,18 @@ void main() {
             float mu_atm = dot(ground_atm / r_atm, sun);
             vec3 sun_beam = light_transmittance(r_atm, mu_atm, SUN_ANGULAR_RADIUS) * sun_irradiance * sun_visible;
             float lambert = max(dot(shading_normal, sun), 0.0);
-            vec3 ground = albedo * (sun_beam * lambert + UP_MOONLIGHT * sun_irradiance * max(dot(shading_normal, moon), 0.0));
+            float moonglint = 0.0;
+            vec3 ground = albedo * (sun_beam * lambert
+                + UP_MOONLIGHT * (1.0 - night_weight) * sun_irradiance * max(dot(shading_normal, moon), 0.0));
+            if (night_weight > 0.0) {
+                float moon_beam = unreal_moon_beam(r_atm, mu_moon);
+                vec3 night = albedo * unreal_night_light(moon_beam, max(dot(shading_normal, moon), 0.0),
+                    sky_irradiance_at(r_atm, mu_moon).g);
+                night *= unreal_night_gain(mu_moon);
+                // The Unreal water's wide sheen does not draw the moonglint.
+                ground += night_weight * night;
+                moonglint = night_weight * water * unreal_moonglint(normal, moon, ray, moon_beam);
+            }
             if (mu_sun > -0.15 && mu_sun < 0.35) {
                 vec3 glow = clamp(albedo * 30.0 * UP_RED_STRENGTH * vec3(1.0, 0.496242, 0.068455)
                     * ((mu_sun + 0.8) * 0.05) * ((mu_sun - 0.35) * -0.1), 0.0, 1.0);
@@ -1709,7 +1737,10 @@ void main() {
             int atm_steps = view_cos > 0.35 ? 8 : 12;
             march(origin_km, ray, t_entry, t_ground, t_ground, atm_steps, sun_light, moon_light, false,
                 GROUND_HAZE_ALBEDO, gnd_rad, gnd_trans);
-            radiance = gnd_rad + gnd_trans * (ground * UNREAL_SURFACE_TRANSMISSION);
+            if (night_weight > 0.0) {
+                gnd_rad += night_weight * unreal_moonlit_ground_air(origin_km, ray, t_ground, view_cos, moon, gnd_trans);
+            }
+            radiance = gnd_rad + (gnd_trans * ground + unreal_dim_transmittance(gnd_trans) * (moonglint * UNREAL_MOON_TINT)) * UNREAL_SURFACE_TRANSMISSION;
             if (through_cloud) {
                 radiance = mix(radiance, ucloud.rgb, ucloud.a);
             }
@@ -2147,6 +2178,12 @@ void main() {
         }
         march(origin_km, ray, t_entry, t_exit, t_closest, 32, sun_light, moon_light,
             with_moon && !unreal_clouds(), limb_albedo, radiance, transmittance);
+        if (unreal_clouds()) {
+            float night_weight = unreal_night_weight(dot(normalize(origin_km + ray * t_closest), sun));
+            if (night_weight > 0.0) {
+                radiance += night_weight * unreal_moonlit_limb_air(origin_km, ray, t_closest, moon, transmittance);
+            }
+        }
         coverage = 1.0 - dot(transmittance, vec3(0.2126, 0.7152, 0.0722));
         if (METER_MODE == 2) {
             // Air seen past the limb is sunlit where its closest approach
@@ -2164,6 +2201,14 @@ void main() {
         vec3 u_aurora = unreal_aurora_emission(camera, ray, sun, earth_distance, sun_irradiance);
         u_aurora = max(u_aurora + (dFdxFine(u_aurora) * quad_side.x + dFdyFine(u_aurora) * quad_side.y) * (1.0 / 3.0), vec3(0.0));
         radiance += u_aurora;
+        // The airglow line over the limb, as in the live look (against the
+        // ground its column is far under this look's night).
+        float sky_gate = earth_distance > 0.0 ? 0.0 : night_sky_gate(camera, sun);
+        if (sky_gate > 0.0) {
+            radiance += night_airglow(camera, ray, sun, earth_distance,
+                0.5 + 0.5 * dot(transmittance, vec3(0.2126, 0.7152, 0.0722)))
+                * (sky_gate * airglow_display_gain(exposure));
+        }
     } else {
         float far_half = 0.5 + 0.5 * dot(transmittance, vec3(0.2126, 0.7152, 0.0722));
         // The aurora as the mean of this pixel and its two neighbours in the
