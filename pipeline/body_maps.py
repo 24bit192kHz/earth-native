@@ -28,8 +28,15 @@ colour data stay grey and take their measured B-V in the renderer.
 
 Pluto and Charon were imaged sharply on one hemisphere only (235 m/px at
 best; about 30 km/px on the far side): the edge where the sharp images stop
-(SOFTEN) is eased over ~100 km so it is no hard line. The far side keeps
-exactly what New Horizons saw; nothing is invented there.
+(SOFTEN) is eased over ~300 km so it is no line that reads as a terminator,
+and the far side is low-passed to its real resolution (FAR_SIDE_SIGMA_KM),
+which removes the mosaic's sharpening streaks and seams while keeping its
+real features (the ~250 km ring crater at 15N 330E). Nothing is invented.
+
+The New Horizons mosaics of Pluto and Charon store reflectance linearly
+(LINEAR_DN), not sRGB: Pluto's DN 13 (Cthulhu) to 163 (Sputnik Planitia)
+is the 0.08-1.0 normal-reflectance range of Buratti et al. 2017 and the
+6-9x of the MVIC I/F cube; read as sRGB it became 91x.
 
 Titan has no visible-light surface map on purpose: through its haze it is
 a featureless orange disc (the Cassini ISS maps are at 938 nm).
@@ -155,6 +162,13 @@ CHROMA_STRENGTH = {"mars": 0.3}
 # the mosaic's fine-detail threshold.
 SOFTEN = {"pluto": 0.03, "charon": 0.03}
 
+# The far side's real resolution: a Gaussian of this sigma (km) over the
+# areas without fine detail (Pluto's approach images are 15-30 km/px).
+FAR_SIDE_SIGMA_KM = {"pluto": 10.0, "charon": 10.0}
+
+# Mosaics whose 8-bit values are linear in reflectance (see the docstring).
+LINEAR_DN = {"pluto", "charon"}
+
 # Equatorial radius (km), for the softening's scale.
 RADIUS_KM = {"pluto": 1188.3, "charon": 606.0}
 
@@ -234,16 +248,17 @@ def to_linear(srgb):
 SRGB_TO_LINEAR = None
 
 
-def linear_resized(data, size, resample, floor=None):
+def linear_resized(data, size, resample, floor=None, linear_dn=False):
     """An 8-bit map converted to linear light and resized a strip at a time:
     a 2-gigapixel source costs its own bytes and the result's, not the 30 GB
     of converting it whole. Each strip carries the filter's support past its
     edges, so this equals resizing the whole map. With `floor`, values at or
-    below it (unimaged) take the imaged area's mean before the filter."""
+    below it (unimaged) take the imaged area's mean before the filter. With
+    `linear_dn` the values are already linear (DN / 255), not sRGB."""
     global SRGB_TO_LINEAR
     if SRGB_TO_LINEAR is None:
         SRGB_TO_LINEAR = to_linear(np.arange(256, dtype=np.uint8)).astype(np.float32)
-    lut = SRGB_TO_LINEAR
+    lut = np.arange(256, dtype=np.float32) / 255.0 if linear_dn else SRGB_TO_LINEAR
     unknown = lambda part: (part if part.ndim == 2 else part.max(axis=2)) <= floor
     height, width = data.shape[:2]
     fill = None
@@ -365,9 +380,10 @@ def far_side_mask(energy, threshold):
 
 def soften_unresolved(name, linear, threshold):
     """Ease the edge where the sharp encounter images stop into the distant
-    approach images: inside the sharp area, over ~100 km from that edge, it
-    fades to the far side's softness. The far side and the rest of the
-    resolved area keep every pixel."""
+    approach images: inside the sharp area, over ~300 km from that edge, it
+    fades to the far side's softness; the far side itself is low-passed to
+    its real resolution (FAR_SIDE_SIGMA_KM). The rest of the resolved area
+    keeps every pixel."""
     height, width = linear.shape
     analysis = resized(linear, (4096, 2048), Image.Resampling.BOX)
     relative = np.abs(analysis - gaussian(analysis, 1.5)) / (gaussian(analysis, 8.0) + 0.02)
@@ -375,12 +391,12 @@ def soften_unresolved(name, linear, threshold):
     far = far_side_mask(resized(energy, (1024, 512), Image.Resampling.BOX), threshold)
     sharp = (~far).astype(np.float32)
     km_per_analysis_px = 2.0 * math.pi * RADIUS_KM[name] / 1024.0
-    eased = np.clip((gaussian(sharp, 60.0 / km_per_analysis_px) - 0.5) * 2.0, 0.0, 1.0)
-    # 1 keeps the source pixel: everywhere but the band inside the sharp edge.
-    keep = np.where(far, 1.0, eased * eased * (3.0 - 2.0 * eased))
+    eased = np.clip((gaussian(sharp, 180.0 / km_per_analysis_px) - 0.5) * 2.0, 0.0, 1.0)
+    # 1 keeps the source pixel: the resolved area away from its edge.
+    keep = np.where(far, 0.0, eased * eased * (3.0 - 2.0 * eased))
     keep = resized(keep, (width, height), Image.Resampling.BILINEAR)
     km_per_px = 2.0 * math.pi * RADIUS_KM[name] / width
-    return gaussian(linear, 8.0 / km_per_px) * (1.0 - keep) + linear * keep
+    return gaussian(linear, FAR_SIDE_SIGMA_KM[name] / km_per_px) * (1.0 - keep) + linear * keep
 
 
 def colour_ratio(rgb, valid, size):
@@ -445,7 +461,7 @@ def reproject(name, source_path, centre_east, colour, partial, max_width=MAX_WID
     # it in the Photojournal figure's JPEG-softened black.
     floor = 6 if name in ("phoebe",) else 0
     # Unimaged areas take the imaged area's mean (in linear light).
-    linear = linear_resized(data, size, Image.Resampling.LANCZOS, floor if partial else None)
+    linear = linear_resized(data, size, Image.Resampling.LANCZOS, floor if partial else None, name in LINEAR_DN)
     del data
     if name in SOFTEN:
         linear = soften_unresolved(name, linear, SOFTEN[name])

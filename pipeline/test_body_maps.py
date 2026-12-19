@@ -117,6 +117,18 @@ def test_strips_fill_unimaged_areas_with_the_imaged_mean():
     assert np.abs(out - expected).max() < 1e-4
 
 
+def test_linear_mosaics_keep_their_reflectance_ratio():
+    # Pluto's mosaic stores reflectance linearly: Cthulhu's DN 13 and
+    # Sputnik Planitia's 163 must stay 1 : 12.5, not the 1 : 91 an sRGB
+    # decode makes of them.
+    source = np.zeros((64, 128), dtype=np.uint8)
+    source[:, :64] = 13
+    source[:, 64:] = 163
+    out = body_maps.linear_resized(source, (128, 64), Image.Resampling.BOX, linear_dn=True)
+    assert abs(out[32, 10] / out[32, 100] - 13 / 163) < 1e-4
+    assert {"pluto", "charon"} <= body_maps.LINEAR_DN
+
+
 def test_area_mean_weights_by_latitude_and_stays_exact():
     # Pole rows count for almost nothing; the equator counts most.
     height = 1024
