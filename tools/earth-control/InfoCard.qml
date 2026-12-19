@@ -19,7 +19,11 @@ Card {
     // The place under the view, or on land the city that best describes it.
     readonly property string title: here.place || (onLand && here.near ? "Near " + here.near
         : (here.region || (st.body ? Fmt.capitalise(st.body) : "Earth")))
-    readonly property string where: title === here.region ? (onLand ? "Land" : "Open water") : (here.region || "")
+    // Another body: what it is and where it is in the solar system.
+    readonly property bool away_body: !!here.body && Fmt.isNum(here.sun_au)
+    readonly property var kinds: ({"dwarfplanet": "Dwarf planet", "planet": "Planet", "moon": "Moon", "asteroid": "Asteroid", "star": "Star"})
+    readonly property string where: here.body ? (kinds[here.kind] || "")
+        : (title === here.region ? (onLand ? "Land" : "Open water") : (here.region || ""))
     readonly property string away: !placed ? ""
         : (here.place && Fmt.isNum(here.place_km) ? Fmt.num(here.place_km, 0) + " km away"
             : (here.near && !onLand ? here.near + " " + Fmt.num(here.near_km, 0) + " km" : ""))
@@ -89,6 +93,48 @@ Card {
             width: (parent.width - parent.columnSpacing) / 2
             label: "Position"
             value: Fmt.coordPretty(root.here.lat, root.here.lon)
+        }
+    }
+    Rectangle {
+        visible: root.away_body
+        width: parent.width
+        height: 1
+        color: Theme.hairline
+    }
+    Grid {
+        visible: root.away_body
+        width: parent.width
+        columns: 2
+        columnSpacing: Theme.s(12)
+        rowSpacing: Theme.s(10)
+
+        Stat {
+            width: (parent.width - parent.columnSpacing) / 2
+            label: "From the Sun"
+            value: Fmt.num(root.here.sun_au, root.here.sun_au < 10 ? 2 : 1)
+            unit: "AU"
+        }
+        Stat {
+            width: (parent.width - parent.columnSpacing) / 2
+            label: "Sunlight"
+            value: !Fmt.isNum(root.here.sunlight) ? "--"
+                : (root.here.sunlight >= 0.5 ? Fmt.num(root.here.sunlight * 100, 0) + " %" : "1/" + Fmt.num(1 / root.here.sunlight, 0))
+            unit: "of Earth's"
+        }
+        Stat {
+            width: (parent.width - parent.columnSpacing) / 2
+            label: "Sun overhead at"
+            value: Fmt.isNum(root.here.sun_lat) ? Fmt.num(Math.abs(root.here.sun_lat), 0) + "°" : "--"
+            unit: Fmt.isNum(root.here.sun_lat) ? (root.here.sun_lat >= 0 ? "N" : "S") : ""
+            tone: Theme.day
+            dot: Theme.day
+        }
+        Stat {
+            width: (parent.width - parent.columnSpacing) / 2
+            label: "Sunlight takes"
+            value: !Fmt.isNum(root.here.light_hours) ? "--"
+                : (root.here.light_hours >= 1 ? Fmt.num(root.here.light_hours, 1) : Fmt.num(root.here.light_hours * 60, 1))
+            unit: Fmt.isNum(root.here.light_hours) && root.here.light_hours >= 1 ? "hours" : "min"
         }
     }
     Rectangle {
