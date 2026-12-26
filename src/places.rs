@@ -854,11 +854,9 @@ Broken;Broken;;city;not-a-number;0;0;XX;;;;0.1;420
 4\tcountry\tFrance\tFR
 ";
 
-    /// Writes a fixture gazetteer under the temp dir and returns its path.
-    fn fixture(name: &str, with_regions: bool) -> PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("earth-native-places-test-{}", std::process::id()))
-            .join(name);
+    /// Writes a fixture gazetteer under the temp dir, loads it and removes it.
+    fn fixture(name: &str, with_regions: bool) -> Gazetteer {
+        let dir = std::env::temp_dir().join(format!("earth-native-places-test-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("places.tsv"), PLACE_TSV.replace(';', "\t")).unwrap();
@@ -873,7 +871,9 @@ Broken;Broken;;city;not-a-number;0;0;XX;;;;0.1;420
             fs::write(dir.join("regions.u16"), bytes).unwrap();
             fs::write(dir.join("regions.tsv"), REGION_TSV).unwrap();
         }
-        dir
+        let gazetteer = Gazetteer::load(&dir).expect("load fixture");
+        fs::remove_dir_all(&dir).unwrap();
+        gazetteer
     }
 
     fn paint(grid: &mut [u16], lat_s: f64, lat_n: f64, lon_w: f64, lon_e: f64, id: u16) {
@@ -887,7 +887,7 @@ Broken;Broken;;city;not-a-number;0;0;XX;;;;0.1;420
     /// The fixture gazetteer with regions, loaded once and shared by the tests.
     fn gaz() -> &'static Gazetteer {
         static G: OnceLock<Gazetteer> = OnceLock::new();
-        G.get_or_init(|| Gazetteer::load(&fixture("main", true)).expect("load fixture"))
+        G.get_or_init(|| fixture("main", true))
     }
 
     fn names(hits: &[(f32, &Place)]) -> Vec<String> {
@@ -910,8 +910,7 @@ Broken;Broken;;city;not-a-number;0;0;XX;;;;0.1;420
 
     #[test]
     fn load_without_region_files_still_searches() {
-        let dir = fixture("no_regions", false);
-        let g = Gazetteer::load(&dir).unwrap();
+        let g = fixture("no_regions", false);
         assert!(!g.has_regions());
         assert!(g.region_at(21.5, 39.2).is_none());
         assert_eq!(names(&g.search("jed", 3)), vec!["Jeddah"]);
