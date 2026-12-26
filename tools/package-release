@@ -20,6 +20,8 @@ command -v cargo-zigbuild >/dev/null || { echo "cargo-zigbuild is not on the PAT
 rm -rf dist/release
 mkdir -p dist/release
 export CARGO_TARGET_DIR="$root/target/portable"
+# The builder's home directory stays out of the program's messages.
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry/src= --remap-path-prefix=$root=earth-native"
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 for machine in "$@"; do
