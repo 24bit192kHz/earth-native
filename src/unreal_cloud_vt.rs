@@ -29,6 +29,10 @@ pub const UNREAL_ATLAS_WIDTH: u32 = UNREAL_ATLAS_COLS * UNREAL_TILE_PADDED; // 8
 pub const UNREAL_ATLAS_HEIGHT: u32 = UNREAL_ATLAS_ROWS * UNREAL_TILE_PADDED; // 5280
 pub const UNREAL_UPLOAD_BATCH: usize = 64;
 
+/// How far a pixel's footprint is followed in a tile (`UNREAL_TILE_ANISOTROPY`
+/// in `shaders/unreal_earth.glsl`): a slanted view reads finer levels.
+pub const TILE_ANISOTROPY: f32 = 4.0;
+
 const KM_PER_UNIT: f32 = 6378.137 / SCENE_EARTH_RADIUS;
 const UNREAL_TEXEL_KM: f32 = 40075.0 / 32768.0;
 const UP_CLOUD_KM: f32 = 11.4921;
@@ -244,7 +248,8 @@ pub fn collect_unreal_cloud_tiles(
                 if t <= 0.0 { continue; }
                 let n = norm3([cam[0] + ray[0] * t, cam[1] + ray[1] * t, cam[2] + ray[2] * t]);
                 let view_mu = (-dot3(n, ray)).max(0.15);
-                let footprint_km = (t * pixel_angle * KM_PER_UNIT / view_mu).max(0.05);
+                // The footprint's short side, or a quarter of its long one.
+                let footprint_km = (t * pixel_angle * KM_PER_UNIT * (1.0 / (view_mu * TILE_ANISOTROPY)).max(1.0)).max(0.05);
                 let az = n[2].abs();
                 if az < UP_POLE_LAT_END {
                     let uv = sphere_uv(n);
@@ -287,6 +292,12 @@ pub fn collect_unreal_cloud_tiles(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn the_shader_reads_the_levels_that_are_asked_for() {
+        let shader = include_str!("../shaders/unreal_earth.glsl");
+        assert!(shader.contains(&format!("UNREAL_TILE_ANISOTROPY = {TILE_ANISOTROPY:.1};")));
+    }
 
     #[test]
     fn wrapped_bc4_tile_wraps_all_four_borders() {

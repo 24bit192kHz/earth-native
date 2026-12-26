@@ -1870,6 +1870,7 @@ void main() {
                     snow += ice.y;
                 }
             }
+            snow = max(snow, (1.0 - water) * unreal_lasting_snow(land_map));
             if (water < 0.99) day_material.rgb = unreal_season(day_material.rgb, textureLod(lamp_mix, map_uv, 0.0).b * (1.0 - water));
             // Snow hides the shadows that the ground map holds, and shows the
             // slopes' own.
@@ -1964,7 +1965,11 @@ void main() {
             if (night_weight > 0.0) {
                 gnd_rad += night_weight * unreal_moonlit_ground_air(origin_km, ray, t_ground, view_cos, moon, gnd_trans);
             }
-            radiance = gnd_rad + (gnd_trans * ground + unreal_dim_transmittance(gnd_trans) * (moonglint * UNREAL_MOON_TINT)) * UNREAL_SURFACE_TRANSMISSION;
+            // The air between takes the blue from the ground's light, and none
+            // from the clouds' (this look draws them above it): snow beside
+            // them was beige. It keeps its colour and loses half as much.
+            vec3 snow_trans = mix(gnd_trans, vec3(sqrt(dot(gnd_trans, vec3(0.2126, 0.7152, 0.0722)))), 0.85 * snow);
+            radiance = gnd_rad + (snow_trans * ground + unreal_dim_transmittance(gnd_trans) * (moonglint * UNREAL_MOON_TINT)) * UNREAL_SURFACE_TRANSMISSION;
             if (through_cloud) {
                 radiance = mix(radiance, ucloud.rgb, ucloud.a);
             }

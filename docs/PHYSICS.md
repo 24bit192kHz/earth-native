@@ -85,17 +85,36 @@ near that plane (Regulus 156.7 degrees from the Sun six hours after their
   whole flux of a Lambert sphere of the body's albedo spread over the lens
   blur, or once it spans a pixel a sunlit disc. Jupiter from the Earth
   comes out at magnitude about -2.5, Ganymede about 4.6.
-- Flights: `body NAME` flies from wherever the camera is, along a curve
-  laid out in J2000 (the scene turns with the Earth; a distant planet
-  sweeps 44 000 km a second through it), leaving radially and arriving on
-  the target's sunlit side (at least 36 degrees from the Sun's own
-  direction, so that craters and edges have shadows, and over the feature worth
-  seeing where the Sun allows it), at a speed proportional to the distance from
-  the nearer body (an exponential zoom out and in, a quick cruise; 4-10
-  s). The nearer body is the drawn one; they trade places mid-cruise,
-  where both are a pixel or less. With nothing in frame the camera opens
-  to the stars (EV 13). Planet views then orbit in the planet's own pole-
-  up axes, fixed against the stars.
+- Flights (`wayland/glide.rs`): every change of view is one move from the
+  view that was to the view that will be, along a curve laid out in J2000
+  (the scene turns with the Earth; a distant planet sweeps 44 000 km a
+  second through it). Both ends are the live views themselves, their own
+  motion included, computed anew each frame: the last picture of a move and
+  the first after it are the same (tests: under 1e-6 of the distance over 20
+  pairs of worlds and four kinds of view). The speed is proportional to the
+  distance from the nearer body (an exponential zoom out and in, a quick
+  cruise; at most 10 s). The camera turns once to face where it goes and
+  once to the attitude it arrives in, at most 1.8 degrees in a sixtieth of a
+  second. A whole-globe view is reached on the sunlit side (at least 36
+  degrees from the Sun's own direction, so that craters and edges have
+  shadows, and over the feature worth seeing where the Sun allows it). The
+  nearer body is the drawn one; they trade places mid-cruise, where both are
+  a pixel or less, and the camera opens to the stars between 50 and 400
+  radii out. Until 2026-12-26 a flight ended in an attitude of its own, and
+  the picture jumped to the view.
+- Low orbit (`wayland/low_orbit.rs`, `camera orbit`): at any world but the
+  Sun, the height that shows as much of it as the ISS sees of the Earth
+  (420 km over 6378, 6.6 % of the radius: Mars 224 km, the Moon 114 km),
+  higher where that would be inside the air or nearer than the map carries
+  (Titan 1000 km, over its haze; Jupiter 11 %; bodies under 120 km across
+  their radius 40 %). The orbit is the circle gravity gives it (GM from
+  NAIF's `gm_de440.tpc`; mean density for bodies without one), so Jupiter is
+  rounded at 40 km/s in 3.5 hours. It starts over the best-known sunlit
+  place, tilted to pass over it; about a third of every orbit is night, and
+  the night side of a world without lights is black.
+- Places (`assets/landmarks.tsv`): the names of the IAU's Gazetteer of
+  Planetary Nomenclature, planetocentric like the maps, and the giants'
+  storms and belts where they are on the maps installed.
 
 **The Moon as a body** (`shaders/moon_body.glsl`, drawn by the star pass):
 a sphere of 1737.4 km at its Astronomy Engine place, ray traced from the
@@ -787,15 +806,25 @@ from photographs taken from the ISS, it follows the photographs:
   ([DATA.md](DATA.md#snow-and-ice-for-the-max-realism-look)). Within a map cell
   the snow takes open and north-leaning ground first; forest hides most of it.
   It is lit as this look lights a thick cloud (in iss074e0603570 the two are
-  equally white). Fast ice is one sheet; in the open it drifts in floes, whose
-  shapes are the cloud map's and not observed.
+  equally white), and the air above takes its brightness but not its blue: the
+  sky gives back what a low sunbeam loses, and until 2026-12-26 snow was beige
+  beside the clouds. Glaciers, ice sheets and salt that the ground map has of
+  itself are lit the same way; they are told from sand by their blue (0.4-1.0
+  against 0.07-0.19). Fast ice is one sheet; in the open it drifts in floes,
+  from grey and thin to white, whose shapes are the cloud map's and not
+  observed.
 - **Sea:** a small blue-green return from the water, as the map alone came out
   purple (compared with ISS075-E-198901). The Sun's glint is Cox and Munk's, for
   a wind of 2.5-9 m/s that varies in long streaks; the streaks are plausible,
   not observed.
 - **Clouds:** optical depth gain 1.4 (they were too grey), and structure finer
   than the map's 0.6 km texels, cut from the map itself. It is plausible, not
-  observed, and fades out at dusk and where a pixel is coarser than the map.
+  observed, a little weaker at night, and fades out where a pixel is coarser
+  than the map. Past 50 degrees of latitude it is laid flat over the pole, as
+  the map's own grid is squeezed there. The map is read along each pixel's
+  footprint, up to four taps, at the level of its short side: from the ISS a
+  footprint is two or three times as long as wide, and by its long side the
+  clouds were blurred sideways by as much.
   Each shadow lies beside its cloud, along the sunbeam from 4 km up; the level's
   lay 50 km away whatever the Sun's height.
 - **The Sun:** no disc with an edge but a white core that melts into a warm halo,
@@ -821,7 +850,8 @@ Moon down the Earth was exactly black. Now (`shaders/unreal_night.glsl`):
   full Moon at 0.12 of sunlit white. The gain comes from the light on the smooth
   globe at each place, not from a meter, so nothing lags or pulses.
 - **What it lights:** ground and its relief, clouds (their slopes shaded
-  toward the Moon once the Sun is 4 degrees down), the sea's moonglint
+  toward the Moon once the Sun is 4 degrees down, as softly as by day: thick
+  cloud glows through; by the plain cosine every edge had a black rim), the sea's moonglint
   (Cox and Munk, 5 m/s, with wave shadowing), the air, and a halo around the
   Moon itself. The moonlit air is one sample at half the ray's optical depth
   instead of a second march.

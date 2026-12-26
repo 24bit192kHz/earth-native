@@ -154,6 +154,12 @@ float unreal_white(vec3 normal, float pixel_km) {
 // (dark and green) hides most of the snow under it, and streets are cleared
 // (`lamps`): the crew see white plains with grey towns and dark woods
 // (iss075e0327335, iss068e044249).
+// The snow that the summer map has itself, on glaciers and ice sheets (and
+// salt, as white): sand is as bright, but holds a third of the blue.
+float unreal_lasting_snow(vec3 map) {
+    return smoothstep(0.30, 0.60, map.b);
+}
+
 float unreal_snow_cover(float white, vec3 map, float first, float lamps) {
     float bright = smoothstep(0.006, 0.06, dot(map, vec3(0.2126, 0.7152, 0.0722)));
     float trees = (1.0 - bright) * smoothstep(0.0, 0.12, (map.g - map.r) / max(map.g + map.r, 1.0e-4));
@@ -184,6 +190,47 @@ vec3 unreal_season(vec3 map, float gone) {
     return map * (1.0 + (mix(vec3(2.2, 1.0, 1.5), vec3(3.2, 1.5, 2.2), bright) - 1.0) * (gone * smoothstep(0.0, 0.2, green)));
 }
 
+// The most a pixel's footprint may be drawn out in a tile: as many taps are
+// read along it. The level is at most twice as fine as its short side, so the
+// outer taps lie three texels out, inside the tile's 4 px border.
+const float UNREAL_TILE_ANISOTROPY = 4.0;
+
+// One level of the tiles, read along the footprint (`dx`, `dy` in the map's
+// uv). By hand, not by an anisotropic sampler: some drivers ignore the given
+// gradients there, and draw the tiles' borders.
+float unreal_cloud_vt_grad(vec2 uv, vec2 dx, vec2 dy, int mip, uint cols, vec2 inv_atlas) {
+    for (int m = mip; m < 2; ++m) {
+        vec2 origin, local;
+        if (unreal_cloud_tile_coords(uv, m, cols, origin, local)) {
+            vec2 texels = vec2(uvec2(32768u, 16384u) >> uint(m));
+            vec2 a = dx * texels, b = dy * texels;
+            float aa = dot(a, a), bb = dot(b, b);
+            float along2 = max(aa, bb);
+            float across = max(abs(a.x * b.y - a.y * b.x) * inversesqrt(max(along2, 1.0e-6)), 1.0);
+            float taps = clamp(ceil(sqrt(along2) / across - 0.25), 1.0, UNREAL_TILE_ANISOTROPY);
+            vec2 step_uv = (aa > bb ? a : b) * (inv_atlas / taps);
+            vec2 at = (origin + local) * inv_atlas - step_uv * (0.5 * taps - 0.5);
+            float sum = 0.0;
+            for (float t = 0.0; t < taps; t += 1.0) {
+                sum += textureLod(unreal_cloud_atlas, at + step_uv * t, 0.0).r;
+            }
+            return sum / taps;
+        }
+    }
+    return textureGrad(clouds_ba, uv, dx, dy).r;
+}
+
+// A pixel's footprint on the ground, km: its long side, and the side that
+// sets how fine a level is read. The ISS sees the ground at a slant: by the
+// long side alone its clouds were blurred two or three times over sideways.
+vec2 unreal_footprint(vec2 dx, vec2 dy, float ucl) {
+    vec2 km = vec2(40075.0 * ucl, 20037.5);
+    vec2 a = dx * km, b = dy * km;
+    float along = max(length(a), length(b));
+    float across = abs(a.x * b.y - a.y * b.x) / max(along, 1.0e-6);
+    return vec2(along, max(across, along / UNREAL_TILE_ANISOTROPY));
+}
+
 // 32K tiled BC4 cache + 8x anisotropic 8K tail (1 tap at native ISS scale;
 // cubic B-spline only when magnified >1.4x; single rounded-mip tap for shadows/slope).
 float unreal_cloud_tap_grad(vec2 uv, vec2 dx, vec2 dy, float lod, bool high_quality) {
@@ -204,17 +251,17 @@ float unreal_cloud_tap_grad(vec2 uv, vec2 dx, vec2 dy, float lod, bool high_qual
             if (unreal_cloud_tile_coords(uv, 0, cols, origin, local)) {
                 return unreal_cloud_bspline(unreal_cloud_atlas, origin, local, inv_atlas);
             }
-            return unreal_cloud_vt_level(uv, 1, cols, inv_atlas);
+            return unreal_cloud_vt_grad(uv, dx, dy, 1, cols, inv_atlas);
         }
         if (lod <= 0.10) {
-            return unreal_cloud_vt_level(uv, 0, cols, inv_atlas);
+            return unreal_cloud_vt_grad(uv, dx, dy, 0, cols, inv_atlas);
         }
         int first = int(floor(lod));
         float blend = lod - float(first);
-        float c0 = unreal_cloud_vt_level(uv, first, cols, inv_atlas);
+        float c0 = unreal_cloud_vt_grad(uv, dx, dy, first, cols, inv_atlas);
         if (blend < 0.08) return c0;
-        float c1 = first == 0 ? unreal_cloud_vt_level(uv, 1, cols, inv_atlas)
-                              : textureLod(clouds_ba, uv, 0.0).r;
+        float c1 = first == 0 ? unreal_cloud_vt_grad(uv, dx, dy, 1, cols, inv_atlas)
+                              : textureGrad(clouds_ba, uv, dx, dy).r;
         return mix(c0, c1, blend);
     }
     if (!high_quality || lod >= -0.5) {
@@ -287,6 +334,16 @@ vec3 unreal_cloud_detail(vec2 uv, vec2 dx, vec2 dy) {
     return vec3(8.0 * s.x, 16.0 * (0.896 * s.y + 0.444 * s.z), 16.0 * (0.896 * s.z - 0.444 * s.y));
 }
 
+// The same around the poles, where the lattice above is squeezed between the
+// meridians: laid flat over the pole, at the same size on the ground. The
+// slope comes out along `east` and `south` as well.
+const float UNREAL_DETAIL_POLAR = 6378.137 / 156.1;
+vec3 unreal_polar_detail(vec3 n, vec3 east, vec3 south, vec3 dx, vec3 dy) {
+    const float scale = UNREAL_DETAIL_POLAR * UNREAL_DETAIL_SOFTNESS;
+    vec3 s = textureGrad(tiling_noise, UNREAL_DETAIL_POLAR * n.xy, scale * dx.xy, scale * dy.xy).rgb - 128.0 / 255.0;
+    return vec3(8.0 * s.x, 16.0 * dot(s.yz, east.xy), 16.0 * dot(s.yz, south.xy));
+}
+
 // Ice on a sea or a lake: how much of the water it covers, and how much of the
 // ground is as white as snow with it. `white` holds the ice's share of the
 // water around, from a half up (pipeline/snow_cover.py white_map), `open_sea`
@@ -298,11 +355,17 @@ vec2 unreal_ice(float white, float open_sea, vec2 uv, vec2 dx, vec2 dy) {
     float edge = clamp(2.0 - 2.0 * white, 0.0, 1.0);
     float pack = smoothstep(0.55, 0.95, open_sea);
     float drift = sqrt(textureGrad(clouds_ba, 16.0 * uv + vec2(0.37, 0.11), 16.0 * dx, 16.0 * dy).r);
-    float cover = smoothstep(-0.07, 0.09, drift - mix(-0.09, 0.05, pack) - edge * (0.30 + 0.60 * edge * edge));
+    // From open water to a closed sheet over a wide range: with a narrow one
+    // the ice was cut out like paper, white or nothing.
+    float over = drift - mix(-0.09, 0.05, pack) - edge * (0.30 + 0.60 * edge * edge);
+    float cover = smoothstep(-0.08, 0.18, over);
     if (cover <= 0.0) return vec2(0.0);
-    float cracks = smoothstep(-1.0, -1.9, unreal_cloud_detail(uv, dx, dy).x);
-    float bright = mix(0.92, 0.30 + 0.90 * drift, pack) * (1.0 - 0.5 * pack * cracks);
-    return cover * vec2(1.0, clamp(bright, 0.2, 0.95));
+    float grain = unreal_cloud_detail(uv, dx, dy).x;
+    float cracks = smoothstep(-0.6, -2.0, grain);
+    float sheet = 0.88 + 0.10 * (drift - 0.5) + 0.03 * grain;
+    float floes = 0.26 + 0.70 * smoothstep(0.0, 0.42, over) + 0.04 * grain;
+    float bright = mix(sheet, floes, pack) * (1.0 - 0.5 * pack * cracks);
+    return cover * vec2(1.0, clamp(bright, 0.12, 0.98));
 }
 
 // Fast 1-direction neighbor tap reusing centre masks & desert (zero atan/asin,
@@ -451,7 +514,9 @@ vec3 unreal_snow_light(float mu_sun, float slope_dot, vec3 beam) {
     vec3 shade;
     vec3 lit = unreal_day_paint(UNREAL_SNOW_DEPTH, mu_sun, shade);
     float slope = clamp(slope_dot / max(mu_sun, 0.08), 0.0, 2.4);
-    vec3 snow = lit * mix(vec3(1.0), beam, smoothstep(0.35, -0.02, mu_sun))
+    // Half of what the air takes from a low sunbeam comes down from the sky,
+    // and it is the blue half: snow stays white where the beam is orange.
+    vec3 snow = lit * mix(vec3(1.0), sqrt(beam), smoothstep(0.35, -0.02, mu_sun))
             * ((0.40 + 0.25 * mu_sun) * mix(1.0, slope, smoothstep(-0.02, 0.06, mu_sun)))
         + shade * (PI / UP_SUN_LUX);
     return mix(vec3(dot(snow, vec3(0.2126, 0.7152, 0.0722))), snow, 0.55) * UNREAL_CLOUD_GAIN;
@@ -463,18 +528,31 @@ vec4 unreal_cloud_layer_eval(
     out float cloud_field_out, out vec4 aux_out
 ) {
     float ucl = sqrt(max(1.0 - cloud_normal.z * cloud_normal.z, 0.0));
-    float ukm = max(length(vec2(udx.x * 40075.0 * ucl, udx.y * 20037.5)),
-                    length(vec2(udy.x * 40075.0 * ucl, udy.y * 20037.5)));
+    vec2 footprint = unreal_footprint(udx, udy, ucl);
+    float ukm = footprint.y;
+    // One tap for the slope: neither side of the footprint, the middle.
+    float slope_km = sqrt(footprint.x * footprint.y);
     vec4 masks;
     float um = clamp(unreal_field_sample(cloud_uv, udx, udy, cloud_normal, ukm, vec2(0.0), true, masks, aux_out), 0.0, 1.0);
     // Fine structure where a pixel is finer than the map: it frays edges and
-    // breaks up decks, and leaves clear sky clear. By moonlight it read as
-    // feathery strokes on clouds that are soft there, so it ends at dusk.
-    float detail_w = (1.0 - smoothstep(0.45, 1.3, ukm)) * smoothstep(0.06, 0.45, um)
-        * (1.0 - smoothstep(0.80, 0.92, abs(cloud_normal.z))) * smoothstep(-0.07, 0.0, cloud_mu);
+    // breaks up decks, and leaves clear sky clear. Less of it by moonlight,
+    // where the film curve makes more of every difference.
+    float detail_w = (1.0 - smoothstep(0.45, 1.3, ukm)) * smoothstep(0.06, 0.45, um) * mix(0.7, 1.0, smoothstep(-0.07, 0.0, cloud_mu));
     vec3 detail = vec3(0.0);
+    // East and south here, along u and v of the maps.
+    float inv_c = 1.0 / max(ucl, 1.0e-3);
+    vec3 eu = vec3(cloud_normal.y, -cloud_normal.x, 0.0) * inv_c;
+    vec3 ev = cross(cloud_normal, eu);
     if (detail_w > 0.0) {
-        detail = detail_w * unreal_cloud_detail(cloud_uv, udx, udy);
+        float polar = smoothstep(0.76, 0.86, abs(cloud_normal.z));
+        if (polar < 1.0) {
+            detail = (1.0 - polar) * unreal_cloud_detail(cloud_uv, udx, udy);
+        }
+        if (polar > 0.0) {
+            detail += polar * unreal_polar_detail(cloud_normal, eu, ev,
+                eu * (udx.x * 2.0 * PI * ucl) + ev * (udx.y * PI), eu * (udy.x * 2.0 * PI * ucl) + ev * (udy.y * PI));
+        }
+        detail *= detail_w;
     }
     float smooth_um = um;
     um = clamp(um + UNREAL_DETAIL_GAIN * detail.x, 0.0, 1.0);
@@ -507,13 +585,10 @@ vec4 unreal_cloud_layer_eval(
         float s_len = length(s_tan);
         if (s_len > 1.0e-4) {
             s_tan /= s_len;
-            float ustep = max(ukm, 1.8);
+            float ustep = max(slope_km, 1.8);
             vec3 n_step = normalize(cloud_normal + s_tan * (ustep / 6378.137));
-            float inv_c = 1.0 / max(ucl, 1.0e-3);
-            vec3 eu = vec3(cloud_normal.y, -cloud_normal.x, 0.0) * inv_c;
-            vec3 ev = cross(cloud_normal, eu);
             vec2 duv = vec2(dot(s_tan, eu) * inv_c * (ustep / 40075.0), dot(s_tan, ev) * (ustep / 20037.5));
-            float u_ahead = clamp(unreal_field_neighbor(cloud_uv + duv, n_step, ukm, masks, aux_out.r), 0.0, 1.0);
+            float u_ahead = clamp(unreal_field_neighbor(cloud_uv + duv, n_step, slope_km, masks, aux_out.r), 0.0, 1.0);
             float slope = UNREAL_CLOUD_RELIEF * (u_ahead - smooth_um)
                 + UNREAL_DETAIL_RELIEF * dot(detail.yz, vec2(dot(s_tan, eu), dot(s_tan, ev)));
             float slope_s = clamp(slope, -0.55, 0.55) * relief_w;
@@ -541,8 +616,13 @@ vec4 unreal_cloud_layer_eval(
         // Like the sunbeam on these clouds, dimmed by the air only when low.
         float moon_beam = mix(1.0, unreal_moon_beam(r_cloud, moon_mu), smoothstep(0.35, -0.02, moon_mu));
         float flat_light = max(0.15 + 0.85 * moon_mu, 0.0) * moon_beam;
+        // A slope takes its share of that as it does of sunlight: thick cloud
+        // glows through, by either light. (Shaded by the cosine alone, every
+        // edge had a black rim and thin decks looked carved.) To the power
+        // 0.85, as the film curve steepens what is dark.
+        float share = pow(max(0.25 + 0.5 * moon_dot, 0.0) / max(0.25 + 0.5 * moon_mu, 0.05), 0.85) * moon_shadow;
         vec3 night = unreal_night_light(moon_beam,
-            max(0.15 + 0.85 * moon_dot, 0.0) * moon_shadow, 0.6 * sky_irradiance_at(r_cloud, moon_mu).g);
+            max(0.15 + 0.85 * moon_mu, 0.0) * share, 0.6 * sky_irradiance_at(r_cloud, moon_mu).g);
         colour += night * (night_weight * UNREAL_NIGHT_CLOUD_ALBEDO * sqrt(um) * unreal_night_gain(flat_light));
     }
     return vec4(colour, opacity);
