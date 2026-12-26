@@ -1445,7 +1445,7 @@ impl NativeApp {
                 self.renderer.set_cloud_look(crate::cloud_look::CloudLook::Unreal, Some(assets));
             } else {
                 eprintln!(
-                    "earth-native: max-realism assets missing under {}/unreal; staying in live mode",
+                    "earth-native: the max-realism look needs {}/unreal (earth-native data get earth); staying in live mode",
                     data_dir.display()
                 );
             }
@@ -1464,7 +1464,7 @@ impl NativeApp {
         let assets = if target == crate::cloud_look::CloudLook::Unreal {
             let fallback = default_unreal_fallback_dir();
             let found = crate::cloud_look::locate_unreal_assets(&data_dir, fallback.as_deref())
-                .ok_or_else(|| format!("max-realism assets missing under {}/unreal", data_dir.display()))?;
+                .ok_or_else(|| format!("the max-realism look needs {}/unreal: earth-native data get earth", data_dir.display()))?;
             if self.climate.active {
                 self.climate.active = false;
                 self.climate.shown = None;

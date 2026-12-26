@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Pack a data directory into the texture sets `earth-native data get` fetches.
+
+    tools/package-data DATA_DIR [--out dist/data] [--release data-1]
+
+DATA_DIR is one the renderer runs from (vt/, textures/, climate/, places/).
+Everything is packed without loss: the streamed containers tile by tile
+(`earthvt-pack compress`), the flat maps as seekable zstd (`earthvt-pack
+squeeze`), each checked against its source before it counts. What is already
+packed in OUT and newer than its source is taken as it is.
+
+Written:
+    OUT/pack/...                 the packed files, laid out as installed
+    OUT/assets/*                 what to upload: one asset a file, files over
+                                 1.9 GB in parts (GitHub's limit is 2 GiB)
+    assets/data-manifest.json    compiled into the binary: sizes, SHA-256
+
+The max-realism look's own files are always built here from NASA's cloud map
+(pipeline/unreal_pack.py), never taken from DATA_DIR/unreal, which may hold
+somebody's commercial maps. Upload with:
+
+    gh release create data-1 --title "Texture sets" OUT/assets/*
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parent.parent
+PART_BYTES = 1_900_000_000
+
+BASE_TEXTURES = """day-east.bc3 day-west.bc3 height.bc4 normal-east.bgra normal-west.bgra night-tail.bc4 clouds-tail.bc4
+relief-tail.bc5 cloud-empty.bgra desert.bgra tiling-noise.bgra stars.bc1 moon.bc1 moon-relief.bc5 moon-height.bc4
+venus.bc1 saturn.bgra saturn-ring.bgra uranus.bgra neptune.bgra deimos.bc1 phoebe.bc1 miranda.bc1 ariel.bc1
+umbriel.bc1 titania.bc1 oberon.bc1""".split()
+PLANET_TEXTURES = """mercury.bc1 mars.bc1 mars-relief.bc5 jupiter.bc1 phobos.bc1 io.bc1 europa.bc1 ganymede.bc1 callisto.bc1
+mimas.bc1 enceladus.bc1 tethys.bc1 dione.bc1 rhea.bc1 iapetus.bc1 triton.bc1 pluto.bc1 charon.bc1 ceres.bc1
+vesta.bc1""".split()
+PLAIN = """textures/ephemeris.bin places/places.tsv places/regions.tsv places/regions.u16 climate/clouds-monthly.u8
+climate/ndvi-monthly.u8""".split()
+TEXT = "places/SOURCES.txt climate/clouds-monthly.json climate/ndvi-monthly.json".split()
+
+SETS = [
+    ("base", "needed by the others: the Earth at 5 km, the Moon, the stars, places, small worlds",
+     [f"textures/{name}" for name in BASE_TEXTURES] + PLAIN + TEXT),
+    ("earth", "the Earth at 0.3 km with its lights, relief and clouds, and the max-realism look",
+     ["vt/earth-day.earthvt", "textures/earth-static.earthvt", "unreal/unreal-clouds.bc4", "unreal/unreal-aux.bgra"]),
+    ("planets", "Mercury, Mars, Jupiter, Pluto and 15 moons and small worlds at full resolution",
+     [f"textures/{name}" for name in PLANET_TEXTURES]),
+]
+# The earth set without its two finest levels and the planets at 4096 pixels,
+# for small devices: the same paths, so either replaces the other.
+LIGHT = ("light", "for little space, instead of `earth` and `planets`: the Earth at 1.2 km, the other worlds at 4K", "earth")
+LIGHT_DROPS = {"vt/earth-day.earthvt": 2, "textures/earth-static.earthvt": 2, "unreal/unreal-clouds.bc4": 1, "unreal/unreal-aux.bgra": 0}
+LIGHT_WIDTH = 4096
+
+
+def run(*command):
+    result = subprocess.run([str(part) for part in command], capture_output=True, text=True)
+    if result.returncode:
+        raise SystemExit(f"{' '.join(map(str, command))}\n{result.stdout}{result.stderr}")
+
+
+def sha256(path, start=0, count=None):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        handle.seek(start)
+        left = count if count is not None else path.stat().st_size - start
+        while left > 0:
+            block = handle.read(min(1 << 22, left))
+            if not block:
+                raise SystemExit(f"{path}: shorter than expected")
+            digest.update(block)
+            left -= len(block)
+    return digest.hexdigest()
+
+
+def without_finest(source, target, drop):
+    """A flat map (blob and sidecar) without its `drop` largest mips."""
+    info = json.loads(source.with_name(source.name + ".json").read_text())
+    mips = info["mips"][drop:]
+    start = mips[0]["byte_offset"]
+    scale = info["width"] // mips[0]["width"]
+    info.update(width=mips[0]["width"], height=mips[0]["height"], row_stride_bytes=info["row_stride_bytes"] // scale,
+                payload_bytes=info["payload_bytes"] - start,
+                mips=[{**mip, "byte_offset": mip["byte_offset"] - start} for mip in mips])
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open(source, "rb") as whole, open(target, "wb") as part:
+        whole.seek(start)
+        shutil.copyfileobj(whole, part, 1 << 24)
+    target.with_name(target.name + ".json").write_text(json.dumps(info))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("data", type=Path)
+    parser.add_argument("--out", type=Path, default=ROOT / "dist/data")
+    parser.add_argument("--release", default="data-1")
+    parser.add_argument("--packer", type=Path, default=ROOT / "target/release/earthvt-pack")
+    parser.add_argument("--manifest", type=Path, default=ROOT / "assets/data-manifest.json")
+    args = parser.parse_args()
+    try:
+        active = json.loads((args.data / "active.json").read_text()).get("textures", "textures")
+    except OSError:
+        active = "textures"
+    pack, assets = args.out / "pack", args.out / "assets"
+    assets.mkdir(parents=True, exist_ok=True)
+
+    look = args.out / "look"
+    if not (look / "unreal-aux.bgra").is_file():
+        run(sys.executable, ROOT / "pipeline/unreal_pack.py", "--from-data", args.data, "--out", look)
+
+    def source(path):
+        folder, name = path.split("/", 1)
+        return {"unreal": look, "textures": args.data / active}.get(folder, args.data / folder) / name
+
+    missing = [path for _, _, files in SETS for path in files if not source(path).is_file()]
+    if missing:
+        raise SystemExit("missing in the data directory: " + ", ".join(missing))
+
+    def fresh(target, origin):
+        return target.is_file() and target.stat().st_mtime >= origin.resolve().stat().st_mtime
+
+    def packed(path, drop):
+        """The packed file for `path` and the name it is installed under."""
+        origin = source(path)
+        flat = Path(path).suffix in (".bc1", ".bc3", ".bc4", ".bc5", ".bgra")
+        folder = args.out / "pack-light" if drop else pack
+        target = folder / (path + ".zst" if flat else path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not fresh(target, origin):
+            if flat:
+                # The packer writes beside its input: give it a link in OUT.
+                link = folder / path
+                link.unlink(missing_ok=True)
+                if drop:
+                    without_finest(origin, link, drop)
+                else:
+                    link.symlink_to(origin.resolve())
+                run(args.packer, "squeeze", link)
+                link.unlink()
+            elif path.endswith(".earthvt"):
+                run(args.packer, "compress", origin.resolve(), target, "--drop-mips", drop)
+                run(args.packer, "verify", origin.resolve(), target, "--drop-mips", drop)
+            else:
+                shutil.copyfile(origin, target)
+        return target, str(target.relative_to(folder))
+
+    # Text goes into the manifest itself.
+    def entry(path, drop=0):
+        if path in TEXT:
+            return [{"path": path, "text": source(path).read_text()}]
+        target, name = packed(path, drop)
+        size = target.stat().st_size
+        parts = []
+        for index, start in enumerate(range(0, size, PART_BYTES)):
+            count = min(PART_BYTES, size - start)
+            asset = ("light-" if drop else "") + name.replace("textures/", "").replace("/", "-") + (f".{index}" if size > PART_BYTES else "")
+            place = assets / asset
+            if size <= PART_BYTES:
+                place.unlink(missing_ok=True)
+                os.link(target, place)
+            elif not (place.is_file() and place.stat().st_size == count and fresh(place, target)):
+                with open(target, "rb") as whole, open(place, "wb") as part:
+                    whole.seek(start)
+                    left = count
+                    while left:
+                        block = whole.read(min(1 << 24, left))
+                        part.write(block)
+                        left -= len(block)
+            parts.append({"asset": asset, "bytes": count, "sha256": sha256(place)})
+        out = [{"path": name, "parts": parts}]
+        plain = args.out / "pack-light" / path if drop else source(path)
+        sidecar = plain.with_name(plain.name + ".json")
+        if sidecar.is_file():
+            out.append({"path": f"{path}.json", "text": json.dumps(json.loads(sidecar.read_text()), separators=(",", ":"))})
+        return out
+
+    def light_drop(path):
+        if path in LIGHT_DROPS:
+            return LIGHT_DROPS[path]
+        widths = [mip["width"] for mip in json.loads(Path(f"{source(path)}.json").read_text())["mips"]]
+        return sum(width > LIGHT_WIDTH for width in widths)
+
+    sets = []
+    # One file at a time is packed (the packer has its own threads).
+    for name, about, files, instead_of in [(*each, None) for each in SETS] + [(*LIGHT[:2], [*LIGHT_DROPS, *SETS[2][2]], LIGHT[2])]:
+        entries = []
+        for path in files:
+            new = entry(path, light_drop(path) if instead_of else 0)
+            entries += new
+            print(f"{path}: {sum(part['bytes'] for item in new for part in item.get('parts', [])) / 1e6:.1f} MB", flush=True)
+        sets.append({"name": name, "about": about, **({"instead_of": instead_of} if instead_of else {}), "files": entries})
+        print(f"== {name}: {sum(part['bytes'] for item in entries for part in item.get('parts', [])) / 1e9:.2f} GB", flush=True)
+    wanted = {part["asset"] for each in sets for item in each["files"] for part in item.get("parts", [])}
+    for stale in set(os.listdir(assets)) - wanted:
+        (assets / stale).unlink()
+    url = f"https://github.com/24bit192kHz/earth-native/releases/download/{args.release}"
+    text = json.dumps({"url": url, "sets": sets}, indent=1)
+    args.manifest.write_text(text + "\n")
+    print(f"{len(wanted)} assets, {len(text) / 1e3:.0f} kB of manifest")
+
+
+if __name__ == "__main__":
+    main()

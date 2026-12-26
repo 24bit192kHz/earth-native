@@ -113,12 +113,12 @@ def heights_km(path, size):
     return np.asarray(Image.fromarray(km, mode="F").resize(size, Image.Resampling.BOX), dtype=np.float32)
 
 
-def relief_normals(h):
+def relief_normals(h, radius_km=MOON_RADIUS_KM):
     """Unit normals (east, north) of an equirectangular height grid (km)."""
     height, width = h.shape
     latitude = np.radians(90.0 - (np.arange(height) + 0.5) * 180.0 / height)
-    dx = 2.0 * np.pi * MOON_RADIUS_KM * np.maximum(np.cos(latitude), 0.05) / width
-    dy = np.pi * MOON_RADIUS_KM / height
+    dx = 2.0 * np.pi * radius_km * np.maximum(np.cos(latitude), 0.05) / width
+    dy = np.pi * radius_km / height
     east = (np.roll(h, -1, axis=1) - np.roll(h, 1, axis=1)) / (2.0 * dx[:, None])
     north = np.empty_like(h)
     north[1:-1] = (h[:-2] - h[2:]) / (2.0 * dy)

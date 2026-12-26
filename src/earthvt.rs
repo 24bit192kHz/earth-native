@@ -20,6 +20,12 @@
 //! Tiles have a 256x256 interior and a four-pixel gutter on all sides. Each
 //! stored tile is therefore 264x264 pixels. Edge tiles are padded by the asset
 //! baker, which keeps every tile's block-compressed byte count identical.
+//!
+//! Version 2 is the same directory with compressed payloads, for the texture
+//! pack (`earthvt-pack compress`): a tile flagged `TILE_FLAG_ZSTD` is one zstd
+//! frame of its version 1 bytes, `payload_bytes` long, at any offset, and
+//! tiles with equal content share one payload. Decoding gives the version 1
+//! tile bit for bit, in the I/O worker.
 
 use std::{
     cmp::Ordering,
@@ -32,6 +38,7 @@ use std::{
 
 pub const MAGIC: [u8; 8] = *b"EARTHVT\0";
 pub const VERSION: u16 = 1;
+pub const VERSION_COMPRESSED: u16 = 2;
 pub const HEADER_BYTES: usize = 96;
 pub const LAYER_ENTRY_BYTES: usize = 48;
 pub const INDEX_ENTRY_BYTES: usize = 48;
@@ -43,7 +50,9 @@ pub const PAYLOAD_ALIGNMENT: u64 = 16;
 pub const MAX_LAYERS: usize = 64;
 
 pub const HEADER_FLAGS_KNOWN: u32 = 0;
-pub const TILE_FLAGS_KNOWN: u32 = 0;
+/// The payload is one zstd frame (version 2 only).
+pub const TILE_FLAG_ZSTD: u32 = 1 << 0;
+pub const TILE_FLAGS_KNOWN: u32 = TILE_FLAG_ZSTD;
 
 /// The color-space and addressing metadata the sampler needs for a layer.
 pub const LAYER_FLAG_SRGB: u32 = 1 << 0;
@@ -294,6 +303,12 @@ pub struct TileIndexEntry {
     pub content_hash: u32,
 }
 
+impl TileIndexEntry {
+    pub const fn is_compressed(self) -> bool {
+        self.flags & TILE_FLAG_ZSTD != 0
+    }
+}
+
 /// Borrowed payload paired with its validated index entry.
 #[derive(Clone, Copy, Debug)]
 pub struct TileRef<'a> {
@@ -395,7 +410,7 @@ pub struct EarthVt<'a> {
 }
 
 impl<'a> EarthVt<'a> {
-    /// Parse and fully validate a version 1 container without decoding payloads.
+    /// Parse and fully validate a container without decoding payloads.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, EarthVtError> {
         let header = parse_header(bytes)?;
         let layer_bytes = u64::from(header.layer_count)
@@ -870,7 +885,7 @@ fn parse_header(bytes: &[u8]) -> Result<Header, EarthVtError> {
         return Err(EarthVtError::InvalidMagic);
     }
     let version = read_u16(bytes, 8);
-    if version != VERSION {
+    if version != VERSION && version != VERSION_COMPRESSED {
         return Err(EarthVtError::UnsupportedVersion(version));
     }
     if usize::from(read_u16(bytes, 10)) != HEADER_BYTES {
@@ -884,7 +899,7 @@ fn parse_header(bytes: &[u8]) -> Result<Header, EarthVtError> {
     let gutter_size = read_u16(bytes, 18);
     if tile_size != TILE_SIZE || gutter_size != GUTTER_SIZE {
         return Err(EarthVtError::InvalidHeader(
-            "version 1 requires 256-pixel tiles with 4-pixel gutters",
+            "tiles must be 256 pixels with 4-pixel gutters",
         ));
     }
     let layer_count = read_u16(bytes, 20);
@@ -1100,7 +1115,7 @@ fn validate_layer_index(
             }
         }
         previous = Some(entry.key);
-        if entry.flags & !TILE_FLAGS_KNOWN != 0 {
+        if entry.flags & !TILE_FLAGS_KNOWN != 0 || (entry.is_compressed() && header.version == VERSION) {
             return Err(EarthVtError::InvalidIndex {
                 index,
                 reason: "tile has unknown flags",
@@ -1118,13 +1133,19 @@ fn validate_layer_index(
                 reason: "payload precedes the payload region",
             });
         }
-        if entry.payload_offset % PAYLOAD_ALIGNMENT != 0 {
+        if !entry.is_compressed() && entry.payload_offset % PAYLOAD_ALIGNMENT != 0 {
             return Err(EarthVtError::InvalidIndex {
                 index,
                 reason: "payload offset is not sixteen-byte aligned",
             });
         }
-        if entry.payload_bytes != layer.format.encoded_tile_bytes() {
+        let plain_bytes = layer.format.encoded_tile_bytes();
+        let fits = if entry.is_compressed() {
+            entry.payload_bytes > 0 && entry.payload_bytes < plain_bytes
+        } else {
+            entry.payload_bytes == plain_bytes
+        };
+        if !fits {
             return Err(EarthVtError::InvalidIndex {
                 index,
                 reason: "payload byte length does not match the fixed tile format",

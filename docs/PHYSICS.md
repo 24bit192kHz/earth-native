@@ -67,9 +67,10 @@ near that plane (Regulus 156.7 degrees from the Sun six hours after their
   (A = p (2k + 1) / 2 for Minnaert's k, p for Mercury's regolith, from the
   NASA geometric albedos; the maps are display-stretched, Mercury's twice
   too bright). Venus keeps a fifth of its cloud map's contrast (visible
-  markings are a percent or two); Uranus and Neptune take their true pale
-  greenish-blue (Irwin et al. 2024; Voyager's deep-blue Neptune was a
-  stretch). The camera exposes each planet as a photographer would there:
+  markings are a percent or two). Jupiter, Saturn, Uranus and Neptune have the
+  colours of Hubble's calibrated OPAL maps, seen in sunlight taken as white
+  ([DATA.md](DATA.md)); so Neptune is the pale blue of Irwin et al. 2024 and not
+  Voyager's stretched deep one. The camera exposes each planet as a photographer would there:
   sunny 16 scaled by the sunlight, up to 1.5 stops more for a dark
   subject (Venus -0.9 EV, Mars +2.2, Jupiter +4.8, Saturn +6.5, Uranus
   +8.6, Neptune +9.8). Stars show at a night exposure only.
@@ -87,7 +88,9 @@ near that plane (Regulus 156.7 degrees from the Sun six hours after their
 - Flights: `body NAME` flies from wherever the camera is, along a curve
   laid out in J2000 (the scene turns with the Earth; a distant planet
   sweeps 44 000 km a second through it), leaving radially and arriving on
-  the target's sunlit side, at a speed proportional to the distance from
+  the target's sunlit side (at least 36 degrees from the Sun's own
+  direction, so that craters and edges have shadows, and over the feature worth
+  seeing where the Sun allows it), at a speed proportional to the distance from
   the nearer body (an exponential zoom out and in, a quick cruise; 4-10
   s). The nearer body is the drawn one; they trade places mid-cruise,
   where both are a pixel or less. With nothing in frame the camera opens
@@ -480,7 +483,12 @@ lunar shadow falls over Mexico and Texas as in the DSCOVR/EPIC image of that day
 `earth.frag` intersects the true ellipsoid (polar/equatorial ratio per body)
 and applies disk-resolved photometry: Lunar-Lambert with McEwen's phase
 function for the airless Moon and Mercury, Minnaert limb darkening for Mars
-(k = 0.75), Venus (0.80), Uranus/Neptune (0.85) and Jupiter/Saturn (0.90).
+(k = 0.75) and Venus (0.80). The giant planets take a k for red, green and blue
+each, as Hubble's OPAL team fitted them band by band: Jupiter 0.99, 0.97, 0.95,
+Saturn 0.78, 0.70, 0.66, Uranus 0.72, 0.80, 0.84, Neptune 0.71, 0.80, 0.86 (the ice
+giants' spread halved). Those fits stop well short of the rim, so the colour stops
+changing where the cosines reach 0.4 and only the brightness falls on. Mars has the
+relief measured by MOLA.
 Saturn's rings are a plane with NASA/JPL radial boundaries, modelled optical
 depths, gaps, and the planet's oblate shadow with a finite-Sun penumbra.
 The rings cast their shadow on Saturn's globe (the slant optical depth of
@@ -492,9 +500,9 @@ the body's own sunlight (a white Lambertian surface under its zenith Sun is
 its true apparent size, 68.6' from Mercury to 1.07' from Neptune, with the
 lens's glow), the same stars, bloom, film curve, grain and dither. The
 photographic grade (contrast, saturation, colour rendering) is left off:
-the planet maps are processed photographs already. Uranus and Neptune are
-almost featureless, and their maps' faint gradients are below what BC1
-blocks can carry: Uranus is read four mips down and Neptune two.
+the planet maps are processed photographs already. Saturn, Uranus and Neptune
+are almost featureless, and their faint gradients are below what BC1
+blocks can carry, so their maps are uncompressed.
 
 ### Moons, dwarf planets, asteroids and the Sun
 

@@ -1,126 +1,64 @@
-# earth-control: Quickshell control panel for earth-native
+# earth-control
 
-A Quickshell 0.3.2 (Qt 6) config that shows the earth-native control overlay
-(SPEC section 5). It talks to the renderer socket and draws info, status,
-timeline, search palette and key help cards on one monitor.
+The control panel of earth-native, for [Quickshell](https://quickshell.org) on a Wayland compositor with layer-shell.
 
-## Requirements
+![The panel](../../docs/previews/panel.jpg)
 
-- Quickshell 0.3.2 (`/usr/bin/qs`) on a Wayland compositor with the
-  layer-shell protocol (Hyprland tested as the target).
-- earth-native running, with its socket at `$XDG_RUNTIME_DIR/earth-native.sock`.
-  The panel reconnects every 2 s if the renderer is not up.
+It is written on the picture and has no windows or cards. What it says:
+
+- **Where** (left): the place below you, its time of day and the Sun's height, and how you are looking. Away
+  from the Earth: the world, its distance and its sunlight.
+- **When** (middle): the moment shown. Pick a date, go an hour back or ahead, let time run, or go back to now.
+- **Where else** (right): the worlds in their order from the Sun, each in the colour measured of it; the view; the
+  look; and the next eclipse worth watching.
+- **The ribbon** (bottom): two days of light at this place, from the Sun's height there: night, dawn, day, dusk. Drag it to
+  move through time, scroll for an hour, click a mark to watch that eclipse.
+
+**Search** finds places, worlds, eclipses and dates. **Keys** lists every key and gesture.
 
 ## Install
 
-```sh
-mkdir -p ~/.config/quickshell
-cp -r tools/earth-control ~/.config/quickshell/earth-control
-```
-
-Run it from any directory:
+`install.sh --panel` puts it in `~/.config/quickshell/earth-control`. By hand:
 
 ```sh
+mkdir -p ~/.config/quickshell && cp -r tools/earth-control ~/.config/quickshell/earth-control
 qs -c earth-control
 ```
 
-Quickshell also picks the config up by name from `~/.config/quickshell/`, so
-`qs -c earth-control` is the only launch command needed.
-
-## Hyprland binds
-
-Add to `~/.config/hypr/hyprland.conf`:
+Start it with the session, and bind two keys (Hyprland):
 
 ```
+exec-once = qs -c earth-control
 bind = SUPER ALT, I, exec, qs -c earth-control ipc call earth peek
 bind = SUPER ALT, K, exec, qs -c earth-control ipc call earth palette
 ```
 
-- Super+Alt+I shows the panel on the controlled monitor for 6 s (peek).
-- Super+Alt+K opens the search palette. The panel takes keyboard focus only
-  while the palette is open. Esc closes it.
+Sway: `exec qs -c earth-control` and `bindsym Mod4+Mod1+i exec qs -c earth-control ipc call earth peek`.
 
-Other IPC calls (`ipc call earth toggle`, `ipc call earth help`) are available
-for scripts. `toggle` sends `control` with `on` flipped; `help` opens the key
-help card (an addition beyond SPEC).
+`peek` shows the panel for six seconds, `palette` opens the search. The other calls are `toggle` (take the monitor or give it back),
+`date`, `help` and `clouds`. Without a bind, the panel comes up with `earth-native control`.
 
-## Start with the session
+## How it behaves
 
-Option A, exec-once in Hyprland:
-
-```
-exec-once = qs -c earth-control
-```
-
-Option B, systemd user unit at `~/.config/systemd/user/earth-control.service`:
-
-```ini
-[Unit]
-Description=earth-control Quickshell panel
-PartOf=graphical-session.target
-After=graphical-session.target
-
-[Service]
-ExecStart=/usr/bin/qs -c earth-control
-Restart=on-failure
-RestartSec=2
-
-[Install]
-WantedBy=graphical-session.target
-```
-
-Enable it:
-
-```sh
-systemctl --user daemon-reload
-systemctl --user enable --now earth-control.service
-```
-
-## Behaviour (SPEC section 5)
-
-- One overlay surface, on the monitor named by `state.control` while control
-  is on. Default monitor when control is off: the first connected screen.
-  Override with the environment variable `EARTH_CONTROL_MONITOR`.
-- Layer bottom (above the wallpaper, under every window), overlay only while
-  search, key help or a peek is up. Transparent, no exclusive zone.
-- The surface exists only while control is on, during a 6 s peek, or while
-  the palette or help is open. When hidden, there is no surface at all.
-- The input mask covers only the visible cards, so clicks elsewhere reach the
-  wallpaper.
-- Keyboard focus only while the palette or help is open. `/` or Ctrl+K also
-  opens search, but only when the panel already holds focus, so use the
-  Super+Alt+K bind from outside it.
+- It is there while a monitor is controlled, during a peek, and while search, the calendar or the keys are open.
+  Otherwise there is no surface at all.
+- It lies just above the wallpaper, under every window; only what a key summons comes on top.
+- Only what can be pressed takes the mouse; everywhere else it reaches the wallpaper.
+- It takes the keyboard only while search, the calendar or the keys are open.
+- Everything is sized from the monitor's height. It shows on the controlled monitor, else on the first one;
+  `EARTH_CONTROL_MONITOR` names another.
+- It talks to the renderer's socket ([docs/CONTROL.md](../../docs/CONTROL.md)) and connects again by itself.
 
 ## Files
 
-- `shell.qml`: entry point, IPC handler `earth`, visibility logic.
-- `EarthClient.qml`: socket client. Subscribes at 10 Hz, matches replies by id,
-  times out pending requests after 15 s.
-- `Theme.qml`: colours, fonts and `scale`, the one number every size comes from.
-- `Card.qml`: the pane of dark glass every piece sits on.
-- `Stat.qml`, `Chip.qml`: a reading (small-capital name over its value and
-  unit, an optional state dot) and a rounded tag (the time mode).
-- `Pill.qml`, `Group.qml`: a small button, and a frame for buttons that
-  belong together (`flat` Pills inside).
-- `OverlayPanel.qml`: the PanelWindow (layer-shell surface and input mask).
-- `InfoCard.qml`, `StatusCard.qml`, `Timeline.qml`, `SearchPalette.qml`,
-  `DatePicker.qml`, `KeyHelp.qml`: UI pieces.
-- `Theme.qml` (styling tokens, singleton) and `Fmt.js` (formatting helpers).
-- `qmldir`: module declaration for the EarthControl components; `Theme` is a singleton. `Fmt.js` is imported directly by the cards that use it.
+| | |
+| --- | --- |
+| `shell.qml` | start, IPC calls, when to show |
+| `EarthClient.qml` | the renderer's socket |
+| `OverlayPanel.qml` | the surface and where things stand on it |
+| `Caption.qml`, `Clock.qml`, `Worlds.qml`, `DayRibbon.qml` | where, when, where else, the light |
+| `SearchPalette.qml`, `DatePicker.qml`, `KeyHelp.qml` on `Sheet.qml` | what is summoned |
+| `Word.qml`, `Theme.qml`, `Fmt.js` | a button, the colours and sizes, texts and numbers |
+| `fonts/` | B612, the typeface drawn for Airbus cockpits (OFL 1.1) |
 
-## Limits and open items
-
-- The panel needs a Wayland session with layer-shell. Under
-  `QT_QPA_PLATFORM=offscreen` the PanelWindow backend is not loaded, so
-  `qs -p` with offscreen fails at `OverlayPanel` ("No PanelWindow backend
-  loaded"). The rest of the config loads cleanly. Verify on the real session,
-  not offscreen.
-- `camera iss 0 0 60` (the ISS preset in the palette) uses guessed arguments.
-  Check them against the renderer's `ipc.rs` before relying on the preset.
-- `camera live` is undocumented; it is not used by the palette.
-- Search and events reply shapes beyond SPEC are read defensively; unknown
-  fields are ignored.
-- `help()` IPC is an addition beyond SPEC section 5.
-- Lint with `/usr/bin/qmllint` (qmllint 1.0): unresolved Quickshell imports
-  are expected. Do not use `function name(): void` return annotations, which
-  crash qmllint 1.0 (exit 255, no output).
+Quickshell 0.3.2 or newer. `qmllint` does not know Quickshell's imports and says so; that is expected.

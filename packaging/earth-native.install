@@ -1,0 +1,11 @@
+post_install() {
+  cat <<'EOF'
+Each user, once:
+  earth-native data get                    the textures (6 GB; `data get base light`: 0.7 GB)
+  systemctl --user enable --now earth-native.service
+For the live clouds, aurora, ice and snow as well:
+  python -m venv ~/.local/share/earth-native/venv
+  ~/.local/share/earth-native/venv/bin/pip install -r /usr/share/earth-native/pipeline/requirements.txt
+  systemctl --user enable --now earth-native-weather.service
+EOF
+}

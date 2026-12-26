@@ -259,12 +259,18 @@ fn lock_at(path: &Path) -> io::Result<Option<InstanceLock>> {
 /// path still names it (a newer daemon may have replaced it).
 pub struct BoundSocket {
     path: PathBuf,
-    identity: (u64, u64),
+    identity: (u64, u64, i64, i64),
+}
+
+/// The socket file: device, inode and creation time (ext4 gives a freed
+/// inode number to the very next file, so the number alone is not enough).
+fn socket_identity(path: &Path) -> io::Result<(u64, u64, i64, i64)> {
+    fs::symlink_metadata(path).map(|m| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
 }
 
 impl BoundSocket {
     pub fn remove(&self) {
-        let ours = fs::symlink_metadata(&self.path).is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == self.identity);
+        let ours = socket_identity(&self.path).is_ok_and(|identity| identity == self.identity);
         if ours {
             let _ = fs::remove_file(&self.path);
         }
@@ -293,8 +299,7 @@ fn bind_listener_at(path: PathBuf) -> io::Result<(UnixListener, BoundSocket)> {
         Err(error) => return Err(error),
     };
     listener.set_nonblocking(true)?;
-    let metadata = fs::symlink_metadata(&path)?;
-    let identity = (metadata.dev(), metadata.ino());
+    let identity = socket_identity(&path)?;
     Ok((listener, BoundSocket { path, identity }))
 }
 

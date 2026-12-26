@@ -1,21 +1,20 @@
 import QtQuick
+import "Fmt.js" as Fmt
 
-// Key help card, toggled by ? (IPC: earth help / earth toggle is separate).
-Card {
+// The keys and gestures (Keys on the panel, or IPC: earth help).
+Sheet {
     id: root
 
     required property var ui
+    property var st: ({})
 
-    implicitWidth: Theme.s(420)
-    gap: Theme.s(7)
+    heading: "Keys and gestures"
+    implicitWidth: Theme.s(560)
     visible: ui.helpOpen
     focus: visible
 
-    onVisibleChanged: {
-        if (visible)
-            forceActiveFocus();
-    }
-
+    Component.onCompleted: if (visible) forceActiveFocus()
+    onVisibleChanged: if (visible) forceActiveFocus()
     Keys.onEscapePressed: root.ui.helpOpen = false
     Keys.onPressed: event => {
         if (event.text === "?") {
@@ -24,72 +23,57 @@ Card {
         }
     }
 
-    Text {
-        text: "Keys and gestures"
-        color: Theme.ink
-        font.family: Theme.sans
-        font.pixelSize: Theme.fontLarge
-        font.weight: Font.DemiBold
-    }
-    Rectangle {
-        width: parent.width
-        height: 1
-        color: Theme.hairline
-    }
     Repeater {
         model: [
-            ["?", "Show or hide this help"],
-            ["/", "Search, while the panel has focus"],
-            ["Ctrl K", "The same"],
-            ["Super Alt K", "Open search from anywhere"],
-            ["Super Alt I", "Show the panel for 6 seconds"],
-            ["Esc", "Close search, help or the calendar"],
-            ["Enter", "Run the selected item"],
-            ["\u2191  \u2193", "Move the selection"],
-            ["Go to date", "Pick on a calendar, or type a date in search"],
-            ["Drag timeline", "Scrub time"],
-            ["Wheel on timeline", "Step one hour"],
-            ["Click a bead", "Watch that event"],
-            ["Live / Max", "Switch between realtime clouds and 80K max realism"]
+            ["On the picture", [["Drag, arrows", "Look around, or turn the globe"], ["Scroll, Q E", "Zoom"],
+                ["W A S D", "Fly over the Earth; with Shift four times as fast"], ["C", "Close view or whole globe"],
+                ["R", "Look straight ahead again"], ["Ctrl \u2190 \u2192", "The next world"], ["Esc", "Give the desktop back"]]],
+            ["On the ribbon of light", [["Drag", "Move through time"], ["Scroll", "One hour"], ["Click a mark", "Watch that event"]]],
+            ["Anywhere", [["Super Alt K", "Search"], ["Super Alt I", "Show this panel for six seconds"]]]
         ]
-        delegate: Item {
-            id: line
+        delegate: Column {
+            id: part
             required property var modelData
             width: root.width - 2 * root.pad
-            height: Theme.s(24)
+            spacing: Theme.s(3)
 
-            // The key, as a key cap.
-            Rectangle {
-                anchors.left: parent.left
-                anchors.verticalCenter: parent.verticalCenter
-                width: cap.implicitWidth + Theme.s(14)
-                height: Theme.s(21)
-                radius: Theme.s(6)
-                color: Theme.inset
-                border.width: 1
-                border.color: Theme.hairline
-
-                Text {
-                    id: cap
-                    anchors.centerIn: parent
-                    text: line.modelData[0]
-                    color: Theme.ink
-                    font.family: Theme.sans
-                    font.pixelSize: Theme.fontSmall
-                    font.weight: Font.Medium
+            Text {
+                text: part.modelData[0]
+                color: Theme.faint
+                font.family: Theme.face
+                font.pixelSize: Theme.small
+                bottomPadding: Theme.s(2)
+            }
+            Repeater {
+                model: part.modelData[1]
+                delegate: Row {
+                    id: line
+                    required property var modelData
+                    Text {
+                        width: Theme.s(130)
+                        text: line.modelData[0]
+                        color: Theme.sun
+                        font.family: Theme.face
+                        font.pixelSize: Theme.body
+                    }
+                    Text {
+                        width: root.width - 2 * root.pad - Theme.s(130)
+                        text: line.modelData[1]
+                        color: Theme.ink
+                        font.family: Theme.face
+                        font.pixelSize: Theme.body
+                        wrapMode: Text.WordWrap
+                    }
                 }
             }
-            Text {
-                anchors.left: parent.left
-                anchors.leftMargin: Theme.s(142)
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                text: line.modelData[1]
-                color: Theme.dim
-                font.family: Theme.sans
-                font.pixelSize: Theme.fontSmall
-                elide: Text.ElideRight
-            }
         }
+    }
+    Text {
+        readonly property var perf: root.st.perf || ({})
+        visible: Fmt.isNum(perf.fps)
+        text: "Drawing " + Fmt.num(perf.fps, 0) + " pictures a second; the last full one took the GPU " + Fmt.num(perf.gpu_ms, 1) + " ms."
+        color: Theme.faint
+        font.family: Theme.face
+        font.pixelSize: Theme.small
     }
 }

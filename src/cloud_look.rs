@@ -7,6 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::packed_file::exists_with_sidecar;
+
 pub const CLOUD_LOOK_ENV: &str = "EARTH_NATIVE_CLOUD_LOOK";
 pub const CLOUD_LOOK_FILE_ENV: &str = "EARTH_NATIVE_CLOUD_LOOK_FILE";
 const STATE_FILE: &str = "cloud-look";
@@ -104,12 +106,6 @@ pub fn save_look_at(target: &Path, look: CloudLook) -> io::Result<()> {
     fs::rename(&temp, target)
 }
 
-fn has_sidecar(path: &Path) -> bool {
-    let mut sidecar = path.as_os_str().to_os_string();
-    sidecar.push(".json");
-    path.is_file() && Path::new(&sidecar).is_file()
-}
-
 /// Locate the baked IncredibleEarth80K cloud and auxiliary mask textures.
 /// Checks `data_dir/unreal` first, then the standard user data directory so
 /// isolated runs with a custom `EARTH_NATIVE_DATA_DIR` can still resolve them
@@ -120,7 +116,7 @@ pub fn locate_unreal_assets(data_dir: &Path, fallback_dir: Option<&Path>) -> Opt
         let dir = root.join(UNREAL_DIR);
         let clouds_bc4 = dir.join(CLOUDS_FILE);
         let aux_bgra = dir.join(AUX_FILE);
-        if has_sidecar(&clouds_bc4) && has_sidecar(&aux_bgra) {
+        if exists_with_sidecar(&clouds_bc4) && exists_with_sidecar(&aux_bgra) {
             return Some(UnrealAssets { clouds_bc4, aux_bgra });
         }
     }

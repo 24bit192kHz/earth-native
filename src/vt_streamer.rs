@@ -8,7 +8,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::File,
-    os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
     thread,
@@ -17,6 +16,7 @@ use std::{
 
 use memmap2::{Mmap, MmapOptions};
 
+use crate::packed_file::read_exact_at;
 use crate::earthvt::{
     EarthVt, EarthVtError, LayerDescriptor, PixelFormat, ResidencyTracker,
     TextureChannel, TileIndexEntry, TileKey, TileRequest, TileRequestQueue, LAYER_FLAG_CLAMP_Y, LAYER_FLAG_SRGB,
@@ -105,14 +105,25 @@ impl MappedEarthVt {
         Ok(EarthVt::parse(&self.mmap)?)
     }
 
-    /// Appends one tile's payload to `into`, read from the file (the page
-    /// cache holds it for the kernel; nothing stays mapped here).
-    fn read_tile(&self, entry: TileIndexEntry, into: &mut Vec<u8>) -> Result<(), StreamError> {
-        let length = usize::try_from(entry.payload_bytes)
-            .map_err(|_| StreamError::Worker("tile payload does not fit memory".to_owned()))?;
+    /// Appends one tile's GPU payload (`format`) to `into`, read from the file
+    /// (the page cache holds it for the kernel; nothing stays mapped here)
+    /// and decompressed when the container stores it compressed.
+    fn read_tile(&self, entry: TileIndexEntry, format: PixelFormat, into: &mut Vec<u8>) -> Result<(), StreamError> {
+        let too_big = |_| StreamError::Worker("tile payload does not fit memory".to_owned());
+        let stored = usize::try_from(entry.payload_bytes).map_err(too_big)?;
+        let plain = usize::try_from(format.encoded_tile_bytes()).map_err(too_big)?;
         let start = into.len();
-        into.resize(start + length, 0);
-        self.file.read_exact_at(&mut into[start..], entry.payload_offset)?;
+        into.resize(start + plain, 0);
+        let target = &mut into[start..];
+        if entry.is_compressed() {
+            let mut packed = vec![0; stored];
+            read_exact_at(&self.file, &mut packed, entry.payload_offset)?;
+            if zstd::bulk::decompress_to_buffer(&packed, target)? != plain {
+                return Err(StreamError::Worker(format!("tile {:?} is shorter than its format", entry.key)));
+            }
+        } else {
+            read_exact_at(&self.file, target, entry.payload_offset)?;
+        }
         Ok(())
     }
 }
@@ -433,7 +444,7 @@ fn build_upload_job(container: &EarthVt<'_>, source: &MappedEarthVt, key: TileKe
         .tile(key)
         .ok_or_else(|| StreamError::Worker(format!("missing tile {key:?}")))?;
     let mut payload = Vec::new();
-    source.read_tile(tile.entry, &mut payload)?;
+    source.read_tile(tile.entry, layer.format, &mut payload)?;
     Ok(UploadJob {
         key,
         parent: container.parent_key(key),
@@ -459,7 +470,7 @@ fn build_static_job(container: &EarthVt<'_>, source: &MappedEarthVt, key: TileKe
             .tile(TileKey::new(layer.id, key.mip, key.x, key.y))
             .ok_or_else(|| StreamError::Worker(format!("missing tile {key:?} of {channel:?}")))?;
         content_hash = content_hash.rotate_left(5) ^ tile.entry.content_hash;
-        source.read_tile(tile.entry, &mut payload)?;
+        source.read_tile(tile.entry, layer.format, &mut payload)?;
     }
     Ok(UploadJob {
         key,

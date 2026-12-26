@@ -7,10 +7,6 @@ function isNum(v) {
     return typeof v === "number" && isFinite(v);
 }
 
-function has(v) {
-    return v !== undefined && v !== null;
-}
-
 function pad2(n) {
     return (n < 10 ? "0" : "") + n;
 }
@@ -19,17 +15,6 @@ function num(v, digits) {
     if (!isNum(v))
         return "--";
     return v.toFixed(digits === undefined ? 0 : digits);
-}
-
-function pct(fraction) {
-    return isNum(fraction) ? Math.round(fraction * 100) + "%" : "--";
-}
-
-function coord(lat, lon) {
-    if (!isNum(lat) || !isNum(lon))
-        return "--";
-    return Math.abs(lat).toFixed(2) + (lat >= 0 ? "N" : "S") + " "
-        + Math.abs(lon).toFixed(2) + (lon >= 0 ? "E" : "W");
 }
 
 function utcStamp(unix) {
@@ -48,126 +33,6 @@ function localHM(unix, offsetH) {
     return pad2(d.getUTCHours()) + ":" + pad2(d.getUTCMinutes());
 }
 
-function utcOffset(h) {
-    if (!isNum(h))
-        return "";
-    return "UTC" + (h >= 0 ? "+" : "-") + Math.abs(h);
-}
-
-function sunText(elev) {
-    if (!isNum(elev))
-        return "--";
-    return num(elev, 0) + "° " + (elev >= 0 ? "day" : "night");
-}
-
-function age(sec) {
-    if (!isNum(sec))
-        return "--";
-    sec = Math.max(0, Math.round(sec));
-    if (sec < 60)
-        return sec + "s";
-    if (sec < 3600)
-        return Math.round(sec / 60) + "m";
-    if (sec < 86400)
-        return Math.round(sec / 3600) + "h";
-    return Math.round(sec / 86400) + "d";
-}
-
-function ageSince(nowUnix, thenUnix) {
-    if (!isNum(nowUnix) || !isNum(thenUnix))
-        return "--";
-    // A forecast valid a little ahead (the aurora's) reads "in 20m", not "0s".
-    if (thenUnix - nowUnix >= 60)
-        return "in " + age(thenUnix - nowUnix);
-    return age(nowUnix - thenUnix);
-}
-
-// Renderer time mode and rate as live | paused | xN (negative rates: -xN).
-function rateText(mode, rate) {
-    if (mode === "live")
-        return "live";
-    if (mode === "paused" || !isNum(rate) || rate === 0)
-        return "paused";
-    var a = Math.abs(rate);
-    var body = Math.abs(a - Math.round(a)) < 0.001 ? String(Math.round(a)) : a.toFixed(1);
-    return (rate < 0 ? "-x" : "x") + body;
-}
-
-// Step labels such as +1h, -1d, +30m.
-function signedStep(sec) {
-    if (!isNum(sec))
-        return "--";
-    var sign = sec < 0 ? "-" : "+";
-    var a = Math.abs(sec);
-    if (a % 86400 === 0)
-        return sign + (a / 86400) + "d";
-    if (a % 3600 === 0)
-        return sign + (a / 3600) + "h";
-    return sign + Math.round(a / 60) + "m";
-}
-
-// Short time mode for a badge: Live, Paused, 60x, -60x.
-function modeLabel(mode, rate) {
-    var t = rateText(mode, rate);
-    if (t === "live")
-        return "Live";
-    if (t === "paused")
-        return "Paused";
-    return t.replace("x", "") + "\u00d7";
-}
-
-// "23.32° S  96.67° E".
-function coordPretty(lat, lon) {
-    if (!isNum(lat) || !isNum(lon))
-        return "--";
-    return Math.abs(lat).toFixed(2) + "° " + (lat >= 0 ? "N" : "S") + "   "
-        + Math.abs(lon).toFixed(2) + "° " + (lon >= 0 ? "E" : "W");
-}
-
-// "Tue 10 Nov 2026" from a UTC time.
-function utcDateLong(unix) {
-    if (!isNum(unix))
-        return "--";
-    var d = new Date(unix * 1000);
-    return ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d.getUTCDay()] + " " + d.getUTCDate() + " "
-        + ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getUTCMonth()]
-        + " " + d.getUTCFullYear();
-}
-
-// Time of day of the UTC clock as HH:MM.
-function utcHM(unix) {
-    return localHM(unix, 0);
-}
-
-// "Nov 9" from a UTC time.
-function utcDay(unix) {
-    if (!isNum(unix))
-        return "--";
-    var d = new Date(unix * 1000);
-    return ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getUTCMonth()] + " " + d.getUTCDate();
-}
-
-// "in 3d 4h", "in 2h 10m", or "--".
-function until(nowUnix, thenUnix) {
-    if (!isNum(nowUnix) || !isNum(thenUnix))
-        return "--";
-    var sec = Math.round(thenUnix - nowUnix);
-    if (sec <= 0)
-        return "now";
-    var d = Math.floor(sec / 86400);
-    var h = Math.floor(sec % 86400 / 3600);
-    var m = Math.floor(sec % 3600 / 60);
-    return d > 0 ? "in " + d + "d " + h + "h" : (h > 0 ? "in " + h + "h " + m + "m" : "in " + m + "m");
-}
-
-// How fresh a data source is: "good", "warn", "bad" or "none".
-function freshness(nowUnix, thenUnix, goodSec, warnSec) {
-    if (!isNum(nowUnix) || !isNum(thenUnix))
-        return "none";
-    var a = nowUnix - thenUnix;
-    return a <= goodSec ? "good" : (a <= warnSec ? "warn" : "bad");
-}
-
 function capitalise(s) {
     return s ? s.charAt(0).toUpperCase() + s.slice(1) : "--";
 }
@@ -181,6 +46,8 @@ function dateLabel(unix) {
         + ", " + pad2(d.getUTCHours()) + ":" + pad2(d.getUTCMinutes()) + " UTC";
 }
 
+var DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+var MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 // A date inside free text: 2027-08-02, 2027/8/2 10:25, 2 aug 2027, august 2027.
@@ -235,4 +102,181 @@ function monthIndex(word) {
         if (names[i] === word || names[i].slice(0, 3) === word)
             return i;
     return -1;
+}
+
+// ----- what the captions say
+
+// 12400 as "12,400"; small numbers with the digits asked for.
+function grouped(v, digits) {
+    if (!isNum(v))
+        return "--";
+    var text = v.toFixed(Math.abs(v) >= 1000 ? 0 : (digits || 0));
+    return text.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+function placeTitle(here, body) {
+    if (here.place)
+        return here.place;
+    if (here.kind !== "sea" && here.near)
+        return "Near " + here.near;
+    return here.region || (body ? capitalise(body) : "Earth");
+}
+
+// "07:24 there, with the Sun 3° up. 76 % cloud, tops at 1.3 km." `still`:
+// the sky drawn is not the observed one, so nothing is said about cloud.
+function placeSentence(here, still) {
+    if (!isNum(here.lat))
+        return "";
+    var out = [];
+    if (here.region && placeTitle(here, "") !== here.region)
+        out.push(here.region + ".");
+    if (isNum(here.sun_elev)) {
+        var h = Math.round(Math.abs(here.sun_elev));
+        out.push((here.local_time ? here.local_time + " there, with" : "There") + " the Sun "
+            + (h === 0 ? "on the horizon." : h + "° " + (here.sun_elev > 0 ? "up." : "below the horizon.")));
+    }
+    var cloud = here.cloud || {};
+    if (!still && isNum(cloud.cover))
+        out.push(cloud.cover < 0.05 ? "Clear sky." : Math.round(cloud.cover * 100) + " % cloud"
+            + (isNum(cloud.top_km) ? ", tops at " + num(cloud.top_km, 1) + " km." : "."));
+    if (here.under_camera)
+        out.push("This is below the camera; the view's middle is sky.");
+    return out.join(" ");
+}
+
+function worldSentence(here) {
+    if (!isNum(here.sun_au))
+        return "";
+    var kinds = {"dwarfplanet": "Dwarf planet", "planet": "Planet", "moon": "Moon", "asteroid": "Asteroid"};
+    var out = (kinds[here.kind] || "World") + (isNum(here.radius_km) ? ", " + grouped(2 * here.radius_km) + " km across, " : ", ")
+        + num(here.sun_au, here.sun_au < 10 ? 2 : 1) + " AU from the Sun.";
+    if (isNum(here.sunlight) && isNum(here.light_hours)) {
+        var share = here.sunlight >= 0.995 ? grouped(here.sunlight, 1) + " times Earth's"
+            : (here.sunlight >= 0.1 ? Math.round(here.sunlight * 100) + " % of Earth's" : "1/" + grouped(1 / here.sunlight) + " of Earth's");
+        out += " Sunlight there is " + share + " and takes "
+            + (here.light_hours >= 1 ? num(here.light_hours, 1) + " hours" : num(here.light_hours * 60, 0) + " minutes") + " to arrive.";
+    }
+    if (isNum(here.sun_lat))
+        out += " The Sun stands overhead at " + Math.round(Math.abs(here.sun_lat)) + "° " + (here.sun_lat >= 0 ? "north." : "south.");
+    return out;
+}
+
+function compass(heading) {
+    return ["north", "north-east", "east", "south-east", "south", "south-west", "west", "north-west"][Math.round(heading / 45) % 8];
+}
+
+// "From the ISS, 418 km up, looking south-east through a 78° lens."
+function cameraSentence(st) {
+    var cam = st.camera;
+    if (!cam || !isNum(cam.alt_km))
+        return "";
+    var up = grouped(cam.alt_km) + " km up";
+    if (st.view !== "iss" && st.view !== "pov")
+        return st.view === "artemis" ? "From Orion, " + up + "." : "Seen from " + up + ".";
+    return (st.view === "iss" ? "From the ISS, " + up : "From " + up)
+        + (isNum(cam.heading) ? ", looking " + compass(((cam.heading % 360) + 360) % 360) : "")
+        + (isNum(cam.fov) ? " through a " + Math.round(cam.fov) + "° lens." : ".");
+}
+
+// Said only when the live clouds are not what they should be.
+function feedTrouble(st) {
+    var data = st.data || {};
+    if (data.cloud_look === "unreal")
+        return "";
+    if (data.clouds === "static")
+        return "No cloud data yet: a still map stands in.";
+    if (data.clouds === "typical")
+        return "Clouds of a typical day for this date.";
+    var hours = (st.unix - data.clouds_unix) / 3600;
+    return data.clouds === "live" && hours > 6 ? "The clouds were seen " + Math.round(hours) + " hours ago." : "";
+}
+
+// Seconds this desk's clock is ahead of UTC at that moment.
+function zoneSeconds(unix) {
+    return -new Date(unix * 1000).getTimezoneOffset() * 60;
+}
+
+function clockHM(unix) {
+    return localHM(unix, zoneSeconds(unix) / 3600);
+}
+
+function localDay(unix) {
+    var d = new Date(unix * 1000);
+    return DAYS[d.getDay()] + " " + d.getDate();
+}
+
+function span(seconds) {
+    var s = Math.abs(seconds);
+    var say = function (n, unit) { return n + " " + unit + (n === 1 ? "" : "s"); };
+    if (s < 5400)
+        return say(Math.max(1, Math.round(s / 60)), "minute");
+    if (s < 129600)
+        return say(Math.round(s / 3600), "hour");
+    if (s < 63072000)
+        return say(Math.round(s / 86400), "day");
+    return say(Math.round(s / 31557600), "year");
+}
+
+// "Saturday 26 December, live", "Monday 2 August 2027, in 219 days".
+function daySentence(unix, now, live, paused) {
+    if (!isNum(unix) || unix === 0)
+        return "";
+    var d = new Date(unix * 1000);
+    var day = DAYS[d.getDay()] + " " + d.getDate() + " " + MONTH_NAMES[d.getMonth()];
+    if (d.getFullYear() !== new Date(now * 1000).getFullYear())
+        day += " " + d.getFullYear();
+    if (live)
+        return day + ", live";
+    var off = unix - now;
+    return day + (Math.abs(off) < 30 ? "" : (off > 0 ? ", in " + span(off) : ", " + span(off) + " ago")) + (paused ? ", paused" : "");
+}
+
+function nextEvent(st) {
+    var e = st.next_event;
+    if (!e)
+        return "";
+    var title = e.title || String(e.kind).replace(/_/g, " ");
+    var d = new Date(e.unix * 1000);
+    var year = d.getFullYear() !== new Date(st.unix * 1000).getFullYear() ? " " + d.getFullYear() : "";
+    return title + " on " + d.getDate() + " " + MONTH_NAMES[d.getMonth()] + year + ", in " + span(e.unix - st.unix);
+}
+
+// "Saturday 26, 18:40 (15:40 UTC), the Sun 12° up": the moment under the pointer.
+function momentSentence(unix, here) {
+    var text = localDay(unix) + ", " + clockHM(unix) + " (" + localHM(unix, 0) + " UTC)";
+    if (!here)
+        return text;
+    var h = Math.round(sunHeight(unix, here.lat, here.lon));
+    return text + ", the Sun " + (h === 0 ? "on the horizon" : Math.abs(h) + "° " + (h > 0 ? "up" : "down"));
+}
+
+// ----- the Sun over a place
+
+// Its height in degrees (to about 0.02°: the Astronomical Almanac's
+// low-precision formula).
+function sunHeight(unix, lat, lon) {
+    var r = Math.PI / 180;
+    var n = unix / 86400 - 10957.5;
+    var g = (357.528 + 0.9856003 * n) * r;
+    var along = (280.460 + 0.9856474 * n + 1.915 * Math.sin(g) + 0.020 * Math.sin(2 * g)) * r;
+    var tilt = 23.439 * r;
+    var dec = Math.asin(Math.sin(tilt) * Math.sin(along));
+    var ra = Math.atan2(Math.cos(tilt) * Math.sin(along), Math.cos(along));
+    var hour = (18.697374558 + 24.06570982441908 * n) * 15 * r + lon * r - ra;
+    return Math.asin(Math.sin(lat * r) * Math.sin(dec) + Math.cos(lat * r) * Math.cos(dec) * Math.cos(hour)) / r;
+}
+
+// The colour of the light by the Sun's height: night, the three twilights,
+// the gold of a low Sun, day.
+var SKY = [[-18, 13, 19, 40], [-12, 27, 38, 78], [-6, 92, 74, 112], [-2.5, 206, 116, 84], [0.5, 226, 152, 88],
+    [6, 214, 186, 136], [15, 158, 178, 198], [50, 184, 202, 218]];
+
+function skyColour(height) {
+    var k = 1;
+    while (k < SKY.length - 1 && height > SKY[k][0])
+        k++;
+    var a = SKY[k - 1], b = SKY[k];
+    var t = Math.max(0, Math.min(1, (height - a[0]) / (b[0] - a[0])));
+    var c = function (i) { return Math.round(a[i] + (b[i] - a[i]) * t); };
+    return "rgb(" + c(1) + "," + c(2) + "," + c(3) + ")";
 }

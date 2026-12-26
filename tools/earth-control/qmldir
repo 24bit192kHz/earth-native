@@ -1,13 +1,11 @@
 module EarthControl
 singleton Theme 1.0 Theme.qml
-Card 1.0 Card.qml
-Pill 1.0 Pill.qml
-Stat 1.0 Stat.qml
-Chip 1.0 Chip.qml
-Group 1.0 Group.qml
-InfoCard 1.0 InfoCard.qml
-StatusCard 1.0 StatusCard.qml
-Timeline 1.0 Timeline.qml
+Word 1.0 Word.qml
+Caption 1.0 Caption.qml
+Clock 1.0 Clock.qml
+Worlds 1.0 Worlds.qml
+DayRibbon 1.0 DayRibbon.qml
+Sheet 1.0 Sheet.qml
 SearchPalette 1.0 SearchPalette.qml
 KeyHelp 1.0 KeyHelp.qml
 DatePicker 1.0 DatePicker.qml

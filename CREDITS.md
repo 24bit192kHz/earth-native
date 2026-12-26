@@ -1,9 +1,8 @@
 # Credits and data licenses
 
-The code is MIT licensed (see `LICENSE`). The texture pack shipped with
-releases is built by `pipeline/data_pipeline.py` from the sources below; the
-exact URLs and SHA-256 of every input are recorded in its `provenance.json`.
-NASA does not endorse this project.
+The code is MIT licensed (see `LICENSE`). The texture sets that `earth-native data` fetches are made by the scripts in
+`pipeline/` and `tools/` from the sources below, reprojected, joined and colour-corrected as [docs/DATA.md](docs/DATA.md)
+describes. Nobody named here endorses this project.
 
 | Data | Source | License / terms |
 | --- | --- | --- |
@@ -16,7 +15,18 @@ NASA does not endorse this project.
 | Moon | NASA Goddard SVS, CGI Moon Kit (LRO WAC/LOLA) | Public domain; credit NASA's Scientific Visualization Studio |
 | Stars | NASA Goddard SVS, Deep Star Maps 2020 (Hipparcos-2, Tycho-2, Gaia DR2) | Public domain; credit NASA/Goddard SVS; Gaia data ESA/Gaia/DPAC (CC BY-SA 3.0 IGO) |
 | Star catalogue | ESA, The Hipparcos Main Catalogue (1997), via CDS VizieR I/239 | Free use with acknowledgement; credit ESA Hipparcos |
-| Mercury, Venus, Mars, Jupiter, Saturn, Uranus, Neptune | Solar System Scope textures (based on NASA mission imagery) | CC BY 4.0, https://www.solarsystemscope.com/textures/ |
+| City lights on buildings | GHS-BUILT-S R2023A, Global Human Settlement Layer, European Commission JRC (https://doi.org/10.2905/9F06F36F-4B11-47EC-ABB0-4F8B7B1D72EA); used to place the measured light, not shown | CC BY 4.0, © European Union, 2023 |
+| Mean cloud cover | NASA MODIS cloud fraction, monthly | Public domain; credit NASA |
+| Saturn, Uranus, Neptune; the colours of Jupiter | Hubble Space Telescope, OPAL programme (text below) | Free use with acknowledgement |
+| Jupiter | Björn Jónsson, The Planetary Society, from NASA/JPL/SwRI/MSSS images (Cassini, Juno); changed here: planetocentric rows, colours from Hubble | CC BY 3.0, https://www.planetary.org/space-images/merged-cassini-and-juno |
+| Saturn's rings | NASA PDS VG_2801, Voyager 2 photopolarimeter occultation | Public domain |
+| Mars | USGS Astrogeology, Viking global mosaic; relief: NASA MOLA (Mars Global Surveyor), NASA PDS | Public domain |
+| Mercury | USGS Astrogeology, MESSENGER MDIS global mosaic (NASA/JHUAPL/Carnegie Institution) | Public domain |
+| Venus; the colour of Mars and Mercury | Solar System Scope textures (based on NASA mission imagery) | CC BY 4.0, https://www.solarsystemscope.com/textures/ |
+| Moons, Pluto, Charon, Ceres, Vesta | USGS Astrogeology global mosaics; NASA Photojournal PIA17214 (Mimas) and PIA07775 (Phoebe), NASA/JPL-Caltech/SSI; NASA 3D Resources (Deimos, the moons of Uranus); New Horizons colour from NASA PDS (NASA/JHUAPL/SwRI); Ceres and Vesta: NASA/JPL-Caltech/UCLA/MPS/DLR/IDA | Public domain; credit as named |
+| Colour of Europa, Ganymede, Callisto | Planetary maps created by Björn Jónsson (https://bjj.mmedia.is/) from NASA/JPL Galileo and Voyager images | Free use; credit Björn Jónsson |
+| Places | GeoNames, https://www.geonames.org; Natural Earth | CC BY 4.0; public domain |
+| Positions of moons and small bodies | JPL Horizons; rotation and shapes: NAIF `pck00011.tpc` | Public domain; credit NASA/JPL |
 | Weather | NOAA NCEP GFS 0.25° analysis (AWS Open Data) | Public domain (NOAA) |
 | Live clouds | NOAA NESDIS Global Mosaic of Geostationary Satellite Imagery (GMGSI, AWS Open Data) | Public domain (NOAA) |
 | Aerosol | NOAA NCEP GEFS-Aerosols analysis (AWS Open Data) | Public domain (NOAA) |
@@ -27,8 +37,14 @@ NASA does not endorse this project.
 | Aurora | NOAA SWPC OVATION Prime forecast | Public domain (NOAA) |
 | ISS orbit | CelesTrak general perturbations elements | Free for non-commercial use |
 
-Software included or linked:
+**Hubble's OPAL programme.** This work used data acquired from the NASA/ESA HST Space Telescope, associated with
+OPAL program (PI: Simon, GO13937), and archived by the Space Telescope Science Institute, which is operated by the
+Association of Universities for Research in Astronomy, Inc., under NASA contract NAS 5-26555. All maps are available
+at http://dx.doi.org/10.17909/T9G593.
+
+Software and type included or linked:
 
 - `third_party/libsgp4` — SGP4 propagator by Daniel Warner, Apache-2.0 (license in that directory).
 - Astronomy Engine by Don Cross (via `astronomy-engine-bindings`), MIT.
+- B612 typeface (`tools/earth-control/fonts`), © 2012 The B612 Project Authors, SIL Open Font License 1.1.
 - Rust crates listed in `Cargo.lock`, under their respective licenses.

@@ -1,114 +1,112 @@
 #!/usr/bin/env python3
-"""Render the README gallery from a running earth-native (native readbacks).
+"""Render the README gallery from a running earth-native (its own readbacks,
+never screenshots of the desktop).
 
-usage: tools/render-previews [OUTPUT_DIR]   (default docs/previews)
-Each shot pins UTC and the camera through tools/earth-native-aim, then the
-live state is restored. Planet cameras are placed from the body's real Sun
-direction so every globe shows a natural phase. The aurora shot looks at
-tonight's oval (found by `camera aurora`) from 1500 km, where its ribbons
-read; for a storm, run `data_pipeline.py aurora-preview --kp 7` first and
-`data_pipeline.py weather` after.
+usage: tools/render-previews [OUTPUT_DIR] [--only NAME,NAME...]   (default docs/previews)
+
+It drives whatever `earth-native` answers on $XDG_RUNTIME_DIR (EARTH_NATIVE_BIN
+names another program), so point it at a private one (tools/render-isolated)
+rather than at a wallpaper in use. The gallery was made in the max-realism look
+with the full texture set, the window views on a 1600x672 output (the wide one
+on 1920x804), the globes and worlds on 1280x1280. The live view and time
+come back at the end.
 """
-import json, math, os, shutil, subprocess, sys, tempfile, time
+import json, math, os, shutil, subprocess, sys, time
 
-HERE = os.path.dirname(os.path.realpath(__file__))
-AIM = os.path.join(HERE, "earth-native-aim")
 CLI = os.environ.get("EARTH_NATIVE_BIN") or shutil.which("earth-native") or "earth-native"
-OUT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "..", "docs", "previews"))
-WORK = tempfile.mkdtemp(prefix="earth-native-previews-")
-os.makedirs(OUT, exist_ok=True)
+SETTLE = float(os.environ.get("EARTH_NATIVE_PREVIEW_SETTLE", "4"))  # a software renderer needs ~10
+WORLDS_UNIX = 1798305000
+
+# name: (UTC, camera, width). "globe LAT LON DISTANCE": over that point.
+VIEWS = {
+    "iss-europe-night": (1710975600, "pov 40 5 420 40 auto 78", 1920),
+    "iss-day": (1710936000, "pov 24 36 420 330 auto 78", 1000),
+    "iss-aurora": (1710918000, "pov 54 -105 420 20 auto 78", 1000),
+    "iss-sunrise": (1710948312, "pov 20 60 420 262 auto 78", 1000),
+    "iss-gulf": (1710882000, "pov 22 48 420 45 auto 78", 1000),
+    "earth-day": (1710936000, "globe 5 15 4", 900),
+    "earth-twilight": (1710936000, "globe 15 75 4", 900),
+    "earth-eclipse": (1712600280, "globe 25 -100 4", 900),
+    "earth-glint": (1710936000, "globe 0 -25 3", 900),
+}
+# Each as `body NAME` arrives there.
+WORLDS = ["moon", "mercury", "venus", "mars", "jupiter", "saturn", "uranus", "neptune", "io", "europa", "enceladus", "pluto"]
+# In Saturn's shadow at WORLDS_UNIX.
+LATER = {"enceladus": 3 * 3600}
 
 
 def cli(*args):
     return subprocess.run([CLI, *map(str, args)], check=True, capture_output=True, text=True).stdout
 
 
-def aim(tag, unix, lat, lon, dist, target=None, crop="1600x1440"):
-    args = [AIM, tag, str(unix), str(lat), str(lon), str(dist)]
-    if target:
-        args += [str(target[0]), str(target[1])]
-    args += ["--crop", crop]
-    env = dict(os.environ, EARTH_NATIVE_AIM_DIR=WORK)
-    subprocess.run(args, check=True, env=env, capture_output=True)
-    return os.path.join(WORK, f"{tag}.jpg")
-
-
-def pov(tag, unix, lat, lon, alt_km, heading, pitch="auto"):
-    env = dict(os.environ, EARTH_NATIVE_AIM_DIR=WORK)
-    subprocess.run([AIM, tag, str(unix), "--pov", str(lat), str(lon), str(alt_km), str(heading), str(pitch), "78"],
-                   check=True, env=env, capture_output=True)
-    return os.path.join(WORK, f"{tag}.jpg")
-
-
-def aurora(tag):
-    """Live UTC: tonight's strongest aurora, seen from 1500 km, 13 degrees
-    equatorward of it and facing the pole."""
-    cli("time", "live")
-    found = dict(field.split("=", 1) for field in cli("camera", "aurora").split() if "=" in field)
-    lat, lon = float(found["aurora_lat"]), float(found["aurora_lon"])
-    south = lat < 0
-    return pov(tag, int(time.time()), lat + (13 if south else -13), lon, 1500, 180 if south else 0, 35)
-
-
-def publish(source, name, width):
-    subprocess.run(["magick", source, "-resize", f"{width}x", "-strip", "-quality", "88",
-                    "-sampling-factor", "4:2:0", os.path.join(OUT, name)], check=True)
-
-
-def sun_direction(unix):
-    """World (pre-mirror) Sun direction for the selected body at `unix`."""
-    cli("time", "unix", unix)
-    cli("camera", 180, 0, 8)
-    frame = json.loads(cli("capture_frame"))
-    for capture in frame["captures"]:
-        for path in (capture["image"], capture["image"].rsplit(".", 1)[0] + ".json"):
-            if os.path.exists(path):
+def capture():
+    """The widest output's picture; the others are thrown away."""
+    captures = json.loads(cli("capture_frame"))["captures"]
+    chosen = max(captures, key=lambda c: c["width"])
+    for each in captures:
+        for path in (each["image"], each["image"].rsplit(".", 1)[0] + ".json"):
+            if path != chosen["image"] and os.path.exists(path):
                 os.remove(path)
-    return frame["captures"][0]["frame"]["uniforms"]["sun_direction"]
+    return chosen
 
 
-def lat_lon(vector):
-    x, y, z = vector
-    r = math.sqrt(x * x + y * y + z * z)
-    return math.degrees(math.asin(z / r)), -math.degrees(math.atan2(y, x))
+def over():
+    """Where the camera stands: the angles of its direction from the globe."""
+    chosen = capture()
+    os.remove(chosen["image"])
+    x, y, z = chosen["frame"]["uniforms"]["camera_position"]
+    return math.degrees(math.atan2(y, x)), math.degrees(math.asin(z / math.hypot(x, y, z)))
 
 
-def rotate_z(vector, degrees):
-    a = math.radians(degrees)
-    x, y, z = vector
-    return [x * math.cos(a) - y * math.sin(a), x * math.sin(a) + y * math.cos(a), z]
+def aim(camera):
+    words = camera.split()
+    if words[0] == "globe":
+        # The orbit's yaw and pitch are the scene's: read from two poses how
+        # they turn, then solve for the point.
+        lat, lon, distance = map(float, words[1:])
+        cli("camera", 180, 0, distance)
+        first = over()
+        cli("camera", 190, 10, distance)
+        second = over()
+        turn = (-lon - first[0] + 180) % 360 - 180
+        words = [180 + 10 * turn / (second[0] - first[0]), 10 * (lat - first[1]) / (second[1] - first[1]), distance]
+    cli("camera", *words)
 
 
-try:
-    cli("body", "earth")
-    publish(aim("earth-day", 1710936000, 5, 15, 8, crop="2400x1440"), "earth-day.jpg", 1920)
-    now = int(time.time())
-    # The view from the ISS window (pinned UTC, 78 degree lens).
-    publish(pov("iss-day", 1710936000, 24, 36, 420, 330), "iss-day.jpg", 1000)
-    publish(pov("iss-himalaya", 1710925200, 24, 84, 420, 330), "iss-himalaya.jpg", 1000)
-    publish(pov("iss-clouds", 1710920000, 36, -4, 420, 100), "iss-clouds.jpg", 1000)
-    publish(pov("iss-sunrise", 1710948312, 20, 60, 420, 262), "iss-sunrise.jpg", 1000)
-    publish(pov("iss-night", 1710975600, 40, 5, 420, 40), "iss-night.jpg", 1000)
-    publish(aurora("iss-aurora"), "iss-aurora.jpg", 1000)
-    # Equinox, camera 90 degrees from the Sun: the terminator runs down the disk.
-    publish(aim("earth-twilight", 1710936000, 15, 75, 8, crop="1600x1440"), "earth-twilight.jpg", 1000)
-    # Totality over Durango: close enough that the penumbra reads across Mexico and Texas.
-    publish(aim("earth-eclipse", 1712600280, 25, -100, 4, (24, -100), crop="1600x1440"), "earth-eclipse.jpg", 1000)
-    publish(aim("earth-glint", 1710936000, 0, -25, 3, (0, -12), crop="1600x1440"), "earth-glint.jpg", 1000)
-    planets = [("moon", now, 40, 8), ("mercury", now, 45, 8), ("venus", now, 40, 8),
-               ("mars", now, 35, 8), ("jupiter", now, 30, 8), ("saturn", 1508025600, 30, 12),
-               ("uranus", now, 30, 8), ("neptune", now, 30, 8)]
-    for name, unix, phase_degrees, distance in planets:
-        cli("body", name)
-        sun = sun_direction(unix)
-        lat, lon = lat_lon(rotate_z(sun, phase_degrees))
-        crop = "2400x1440" if name == "saturn" else "1600x1440"
-        publish(aim(name, unix, lat, lon, distance, crop=crop), f"{name}.jpg", 1000)
-finally:
-    for command in (("body", "earth"), ("camera", "live"), ("time", "live")):
-        try:
-            cli(*command)
-        except subprocess.CalledProcessError:
-            pass
-    shutil.rmtree(WORK, ignore_errors=True)
-print(f"previews written to {OUT}")
+def publish(name, folder, width):
+    time.sleep(SETTLE)
+    chosen = capture()
+    subprocess.run(["magick", chosen["image"], "-resize", f"{width}x>", "-strip", "-quality", "88",
+                    "-sampling-factor", "4:2:0", os.path.join(folder, f"{name}.jpg")], check=True)
+    os.remove(chosen["image"])
+    print(name, flush=True)
+
+
+def main():
+    args = sys.argv[1:]
+    only = None
+    if "--only" in args:
+        at = args.index("--only")
+        only = set(args[at + 1].split(","))
+        del args[at:at + 2]
+    folder = os.path.abspath(args[0] if args else os.path.join(os.path.dirname(os.path.realpath(__file__)), "../docs/previews"))
+    os.makedirs(folder, exist_ok=True)
+    try:
+        cli("body", "earth", "instant")
+        for name, (unix, camera, width) in VIEWS.items():
+            if only is None or name in only:
+                cli("time", "unix", unix)
+                aim(camera)
+                publish(name, folder, width)
+        for name in WORLDS:
+            if only is None or name in only:
+                cli("time", "unix", WORLDS_UNIX + LATER.get(name, 0))
+                cli("body", name, "instant")
+                publish(name, folder, 800)
+    finally:
+        for command in (("body", "earth", "instant"), ("camera", "live"), ("time", "live")):
+            subprocess.run([CLI, *command], capture_output=True)
+
+
+if __name__ == "__main__":
+    main()

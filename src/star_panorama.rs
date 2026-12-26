@@ -44,13 +44,14 @@
 use std::{
     env,
     ffi::OsString,
-    fs::{self, File},
+    fs,
     path::{Path, PathBuf},
 };
 
-use memmap2::{Mmap, MmapOptions};
 use serde::Deserialize;
 use thiserror::Error;
+
+use crate::packed_file::{Contents, PackedFile};
 
 pub const STAR_PANORAMA_ENV: &str = "EARTH_NATIVE_STAR_PANORAMA";
 pub const STAR_PANORAMA_METADATA_ENV: &str = "EARTH_NATIVE_STAR_PANORAMA_METADATA";
@@ -80,7 +81,7 @@ pub struct StarPanoramaMip {
 pub struct StarPanorama {
     payload_path: PathBuf,
     metadata_path: PathBuf,
-    file: File,
+    file: PackedFile,
     width: u32,
     height: u32,
     payload_bytes: u64,
@@ -131,37 +132,17 @@ impl StarPanorama {
     /// The returned mapping must not outlive the upload copy. It is not retained
     /// by the renderer after the device-local image has been populated.
     pub fn map_payload(&self) -> Result<MappedStarPanorama, StarPanoramaError> {
-        let metadata =
-            self.file
-                .metadata()
-                .map_err(|source| StarPanoramaError::PayloadMetadata {
-                    path: self.payload_path.clone(),
-                    source,
-                })?;
-        validate_file_length(&self.payload_path, metadata.len(), self.payload_bytes)?;
-        let length = usize::try_from(self.payload_bytes)
-            .map_err(|_| StarPanoramaError::PayloadTooLarge(self.payload_bytes))?;
-        let bytes =
-            unsafe { MmapOptions::new().len(length).map(&self.file) }.map_err(|source| {
-                StarPanoramaError::MapPayload {
-                    path: self.payload_path.clone(),
-                    source,
-                }
-            })?;
-        if bytes.len() != length {
-            return Err(StarPanoramaError::ByteCount {
-                path: self.payload_path.clone(),
-                expected: self.payload_bytes,
-                actual: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-            });
-        }
+        let bytes = self.file.contents(self.payload_bytes).map_err(|source| StarPanoramaError::MapPayload {
+            path: self.payload_path.clone(),
+            source,
+        })?;
         Ok(MappedStarPanorama { bytes })
     }
 }
 
 /// A short-lived, read-only mapping used for the direct Vulkan staging copy.
 pub struct MappedStarPanorama {
-    bytes: Mmap,
+    bytes: Contents,
 }
 
 impl MappedStarPanorama {
@@ -227,7 +208,7 @@ fn load_from_paths(
             }
         })?;
     let layout = validate_metadata(metadata, metadata_path)?;
-    let file = match File::open(payload_path) {
+    let file = match PackedFile::open(payload_path) {
         Ok(file) => file,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
             return Err(StarPanoramaError::MissingAsset {
@@ -241,18 +222,7 @@ fn load_from_paths(
             })
         }
     };
-    let payload_metadata =
-        file.metadata()
-            .map_err(|source| StarPanoramaError::PayloadMetadata {
-                path: payload_path.to_owned(),
-                source,
-            })?;
-    if !payload_metadata.is_file() {
-        return Err(StarPanoramaError::NotAFile {
-            path: payload_path.to_owned(),
-        });
-    }
-    validate_file_length(payload_path, payload_metadata.len(), layout.payload_bytes)?;
+    validate_file_length(payload_path, file.len(), layout.payload_bytes)?;
     Ok(StarPanorama {
         payload_path: payload_path.to_owned(),
         metadata_path: metadata_path.to_owned(),
@@ -562,14 +532,6 @@ pub enum StarPanoramaError {
         #[source]
         source: std::io::Error,
     },
-    #[error("could not inspect raw star panorama {path}: {source}")]
-    PayloadMetadata {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("raw star panorama path is not a regular file: {path}")]
-    NotAFile { path: PathBuf },
     #[error("raw star panorama {path} has {actual} bytes; expected {expected}")]
     ByteCount {
         path: PathBuf,

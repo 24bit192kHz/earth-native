@@ -215,16 +215,23 @@ fn epoch_jd(field: &str) -> Option<f64> {
 
 fn classic(index: u16) -> BodyInfo {
     // The historical nine: NASA/JPL radii (equatorial, polar), geometric
-    // albedos and the disc colours calibrated against true-colour images.
+    // albedos (Mallama et al. 2017) and disc colours in linear sRGB with
+    // sunlight as white, from measured spectra: Mercury, Venus, Jupiter and
+    // Saturn from Mallama's UBVRI albedos (Venus midway to its B-V of 0.82)
+    // and, for the giants, Hubble's OPAL bands (pipeline/planet_kit.py);
+    // Mars between those and McCord &
+    // Westphal (1971); Uranus and Neptune after Irwin et al. (2024), both a
+    // pale greenish blue (Voyager's deep-blue Neptune was a contrast
+    // stretch).
     let (name, display, naif, radii, albedo, colour, photometry) = match index {
         0 => ("earth", "Earth", 399, [6_378.137, 6_378.137, 6_356.752], 0.434, [0.42, 0.53, 0.82], Photometry::Minnaert(0.9)),
-        1 => ("jupiter", "Jupiter", 599, [71_492.0, 71_492.0, 66_854.0], 0.538, [0.92, 0.82, 0.68], Photometry::Minnaert(0.9)),
-        2 => ("mercury", "Mercury", 199, [2_439.7; 3], 0.142, [0.70, 0.64, 0.58], Photometry::LunarLambert),
-        3 => ("mars", "Mars", 499, [3_396.19, 3_396.19, 3_376.2], 0.170, [0.98, 0.56, 0.34], Photometry::Minnaert(0.75)),
-        4 => ("saturn", "Saturn", 699, [60_268.0, 60_268.0, 54_364.0], 0.499, [0.94, 0.83, 0.60], Photometry::Minnaert(0.9)),
-        5 => ("venus", "Venus", 299, [6_051.8; 3], 0.689, [0.98, 0.93, 0.78], Photometry::Minnaert(0.8)),
-        6 => ("uranus", "Uranus", 799, [25_559.0, 25_559.0, 24_973.0], 0.488, [0.62, 0.86, 0.92], Photometry::Minnaert(0.85)),
-        7 => ("neptune", "Neptune", 899, [24_764.0, 24_764.0, 24_341.0], 0.442, [0.45, 0.62, 0.98], Photometry::Minnaert(0.85)),
+        1 => ("jupiter", "Jupiter", 599, [71_492.0, 71_492.0, 66_854.0], 0.538, [1.03, 1.0, 0.83], Photometry::Minnaert(0.9)),
+        2 => ("mercury", "Mercury", 199, [2_439.7; 3], 0.142, [1.15, 1.0, 0.76], Photometry::LunarLambert),
+        3 => ("mars", "Mars", 499, [3_396.19, 3_396.19, 3_376.2], 0.170, [1.63, 1.0, 0.52], Photometry::Minnaert(0.75)),
+        4 => ("saturn", "Saturn", 699, [60_268.0, 60_268.0, 54_364.0], 0.499, [1.17, 1.0, 0.69], Photometry::Minnaert(0.9)),
+        5 => ("venus", "Venus", 299, [6_051.8; 3], 0.689, [1.05, 1.0, 0.89], Photometry::Minnaert(0.8)),
+        6 => ("uranus", "Uranus", 799, [25_559.0, 25_559.0, 24_973.0], 0.488, [0.41, 0.63, 0.65], Photometry::Minnaert(0.85)),
+        7 => ("neptune", "Neptune", 899, [24_764.0, 24_764.0, 24_341.0], 0.442, [0.31, 0.51, 0.67], Photometry::Minnaert(0.85)),
         _ => ("moon", "Moon", 301, [1_737.4; 3], 0.12, [0.68, 0.63, 0.57], Photometry::LunarLambert),
     };
     let luminance = 0.2126 * colour[0] + 0.7152 * colour[1] + 0.0722 * colour[2];
@@ -478,7 +485,37 @@ impl Body {
         }
     }
 
-    /// The thin haze of an atmosphere drawn around the globe (earth.frag
+    /// Minnaert's k for red, green and blue: the giant planets darken more
+    /// toward the limb in red than in blue or the other way round (the k
+    /// Hubble's OPAL team fitted band by band, at 610, 550 and 465 nm; for
+    /// Uranus and Neptune half their spread, which was fitted over the inner
+    /// disc and at the limb would turn it grey). Zero for the bodies whose
+    /// law is not Minnaert's.
+    pub fn limb(self) -> [f32; 3] {
+        match (self, self.info().photometry) {
+            (Self::Jupiter, _) => [0.99, 0.97, 0.95],
+            (Self::Saturn, _) => [0.78, 0.70, 0.66],
+            (Self::Uranus, _) => [0.72, 0.80, 0.84],
+            (Self::Neptune, _) => [0.71, 0.80, 0.86],
+            (_, Photometry::Minnaert(k)) => [k; 3],
+            _ => [0.0; 3],
+        }
+    }
+
+    /// The mean surface reflectance in red, green and blue that the body
+    /// pass scales a map to: `true_albedo` in the body's colour, with the
+    /// limb law's (2k + 1) / 2 taken per channel, so that the whole disc has
+    /// the measured albedo and colour.
+    pub fn reflectance(self) -> [f32; 3] {
+        let colour = self.colour();
+        if self.limb()[0] <= 0.0 {
+            return colour.map(|c| c * self.true_albedo());
+        }
+        let k = self.limb();
+        std::array::from_fn(|i| colour[i] * self.info().albedo * (2.0 * k[i] + 1.0) / 2.0)
+    }
+
+    /// The haze of an atmosphere drawn around the globe (earth.frag
     /// `haze`): [normal optical depth at 550 nm, scale height and top
     /// over the equatorial radius, Henyey-Greenstein g]; zero for none.
     /// Pluto (Gladstone et al. 2016; Cheng et al. 2017): vertical
@@ -487,12 +524,24 @@ impl Body {
     /// P ~5 at 15 deg scattering (phase 165) and I/F ~0.003 at phase 20,
     /// P ~0.075: no single Henyey-Greenstein lobe has both; g 0.6 (P 7.1
     /// and 0.16) is about as far off at each end.
+    /// Mars: the thin blue-white ice haze above its dust that every limb
+    /// photograph shows (the dust itself is in the map), about 0.04 deep
+    /// with the atmosphere's 11 km scale height.
+    /// Titan (optical depth above 1: earth.frag `thick_haze`): the orange
+    /// haze that hides the surface, ~5 deep at 550 nm (Tomasko et al. 2008,
+    /// Huygens DISR), scale height 45-65 km up to ~500 km, so its visible
+    /// edge stands ~200 km above the ground.
     pub fn haze(self) -> [f32; 4] {
-        if self == Self::Pluto {
+        let over_radius = |depth: f32, scale_km: f32, top_km: f32, g: f32| {
             let radius = self.info().radii_km[0] as f32;
-            return [0.013, 50.0 / radius, 350.0 / radius, 0.6];
+            [depth, scale_km / radius, top_km / radius, g]
+        };
+        match self {
+            Self::Pluto => over_radius(0.013, 50.0, 350.0, 0.6),
+            Self::Mars => over_radius(0.04, 11.0, 70.0, 0.55),
+            _ if self.name() == "titan" => over_radius(5.0, 45.0, 560.0, 0.6),
+            _ => [0.0; 4],
         }
-        [0.0; 4]
     }
 
     pub fn kind(self) -> Kind {

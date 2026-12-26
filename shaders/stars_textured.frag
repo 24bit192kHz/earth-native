@@ -390,16 +390,13 @@ void main() {
             vec3 albedo = bodies.companion.colour.rgb * true_albedo;
             if (mod(floor(flags / 4.0), 2.0) > 0.5) {
                 vec3 map = textureGrad(companion_texture, uv, uv_dx, uv_dy).rgb;
-                float map_mean = dot(map_whole_mean(companion_texture), vec3(0.2126, 0.7152, 0.0722));
-                albedo = map * (true_albedo / max(map_mean, 0.02));
-                if (mod(floor(flags / 2.0), 2.0) > 0.5) {
-                    // Ice giants: their true colour, half the map's banding.
-                    float shade = dot(albedo, vec3(0.2126, 0.7152, 0.0722)) / max(true_albedo, 1.0e-3);
-                    vec3 tint = bodies.companion.colour.rgb / dot(bodies.companion.colour.rgb, vec3(0.2126, 0.7152, 0.0722));
-                    albedo = tint * true_albedo * mix(1.0, shade, 0.5);
-                }
+                vec3 whole = map_whole_mean(companion_texture);
+                albedo = mod(floor(flags / 2.0), 2.0) > 0.5
+                    // A planet: scaled to its measured colour, as earth.frag.
+                    ? map * albedo / max(whole, vec3(0.004))
+                    : map * (true_albedo / max(dot(whole, vec3(0.2126, 0.7152, 0.0722)), 0.02));
             }
-            companion_light = albedo * body_photometry(bodies.companion.axis_z.w, mu0, mu, phase_degrees) * day
+            companion_light = albedo * limb_photometry(bodies.companion.limb.rgb, mu0, mu, phase_degrees) * day
                 * bodies.companion.sun.w;
         }
         if (mod(flags, 2.0) > 0.5) {
@@ -407,7 +404,7 @@ void main() {
             // from the moons that orbit in it).
             vec3 sun_local = vec3(dot(ax, bodies.companion.sun.xyz), dot(ay, bodies.companion.sun.xyz), dot(az, bodies.companion.sun.xyz));
             vec4 ring = ring_layer(ring_texture, origin, local_ray, normalize(sun_local), companion.w,
-                companion_coverage > 0.0 ? companion_t : -1.0, solar_au, polar);
+                companion_coverage > 0.0 ? companion_t : -1.0, solar_au, polar, pixel_angle);
             if (ring.a > 0.0) {
                 float ring_t = -origin.z / local_ray.z;
                 companion_light = mix(companion_light, ring.rgb / max(ring.a, 1.0e-3), ring.a);

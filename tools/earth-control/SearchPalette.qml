@@ -3,7 +3,7 @@ import "Fmt.js" as Fmt
 
 // Centre search palette: places (search), events (events) and a static command list.
 // Keyboard focus is held by the overlay only while this is open.
-Card {
+Sheet {
     id: root
 
     required property var client
@@ -11,7 +11,6 @@ Card {
     property var st: ({})
 
     implicitWidth: Theme.s(520)
-    gap: Theme.s(6)
     visible: ui.paletteOpen
 
     property var places: []
@@ -22,48 +21,52 @@ Card {
     property int seq: 0
 
     readonly property var commands: [
-        {"cat": "Views", "key": "iss", "label": "ISS view", "text": "camera live"},
-        {"cat": "Views", "key": "globe", "label": "Globe view", "text": "camera globe"},
+        {"cat": "Views", "key": "iss", "label": "From the ISS", "text": "camera live"},
+        {"cat": "Views", "key": "globe", "label": "Whole Earth", "text": "camera globe"},
         {"cat": "Views", "key": "moon", "label": "Moon, Artemis II far side", "text": "camera moon"},
         {"cat": "Views", "key": "artemis", "label": "Aboard Orion at Earthset", "text": "camera artemis"},
         {"cat": "Views", "key": "earthset", "label": "Earthset, 400 mm", "text": "camera artemis earth 0 0 5.2"},
-        {"cat": "Worlds", "key": "earth", "label": "Earth", "text": "body earth"},
-        {"cat": "Worlds", "key": "moon body", "label": "The Moon", "text": "body moon"},
-        {"cat": "Worlds", "key": "sun", "label": "The Sun", "text": "body sun"},
-        {"cat": "Worlds", "key": "mercury", "label": "Mercury", "text": "body mercury"},
-        {"cat": "Worlds", "key": "venus", "label": "Venus", "text": "body venus"},
-        {"cat": "Worlds", "key": "mars", "label": "Mars", "text": "body mars"},
-        {"cat": "Worlds", "key": "jupiter", "label": "Jupiter", "text": "body jupiter"},
-        {"cat": "Worlds", "key": "saturn", "label": "Saturn", "text": "body saturn"},
-        {"cat": "Worlds", "key": "uranus", "label": "Uranus", "text": "body uranus"},
-        {"cat": "Worlds", "key": "neptune", "label": "Neptune", "text": "body neptune"},
-        {"cat": "Worlds", "key": "pluto", "label": "Pluto", "text": "body pluto"},
+        {"cat": "Fly to", "key": "earth", "label": "Earth", "text": "body earth"},
+        {"cat": "Fly to", "key": "moon body", "label": "The Moon", "text": "body moon"},
+        {"cat": "Fly to", "key": "sun", "label": "The Sun", "text": "body sun"},
+        {"cat": "Fly to", "key": "mercury", "label": "Mercury", "text": "body mercury"},
+        {"cat": "Fly to", "key": "venus", "label": "Venus", "text": "body venus"},
+        {"cat": "Fly to", "key": "mars", "label": "Mars", "text": "body mars"},
+        {"cat": "Fly to", "key": "jupiter", "label": "Jupiter", "text": "body jupiter"},
+        {"cat": "Fly to", "key": "saturn", "label": "Saturn", "text": "body saturn"},
+        {"cat": "Fly to", "key": "uranus", "label": "Uranus", "text": "body uranus"},
+        {"cat": "Fly to", "key": "neptune", "label": "Neptune", "text": "body neptune"},
+        {"cat": "Fly to", "key": "pluto", "label": "Pluto", "text": "body pluto"},
         {"cat": "Camera", "key": "zoom in", "label": "Zoom in", "text": "camera zoom in"},
         {"cat": "Camera", "key": "zoom out", "label": "Zoom out", "text": "camera zoom out"},
         {"cat": "Camera", "key": "reset", "label": "Reset camera", "text": "camera reset"},
         {"cat": "Time", "key": "date calendar pick", "label": "Pick a date and time", "picker": true},
-        {"cat": "Time", "key": "now", "label": "Live time", "cmd": "time", "args": {"mode": "live"}},
+        {"cat": "Time", "key": "now", "label": "Back to now", "cmd": "time", "args": {"mode": "live"}},
         {"cat": "Time", "key": "pause", "label": "Pause", "cmd": "time", "args": {"mode": "pause"}},
-        {"cat": "Time", "key": "1x", "label": "Speed 1x", "cmd": "time", "args": {"rate": 1}},
-        {"cat": "Time", "key": "60x", "label": "Speed 60x", "cmd": "time", "args": {"rate": 60}},
-        {"cat": "Time", "key": "600x", "label": "Speed 600x", "cmd": "time", "args": {"rate": 600}},
-        {"cat": "Time", "key": "3600x", "label": "Speed 3600x", "cmd": "time", "args": {"rate": 3600}},
-        {"cat": "Time", "key": "+1h", "label": "Step forward 1 hour", "cmd": "time", "args": {"step": 3600}},
-        {"cat": "Time", "key": "-1h", "label": "Step back 1 hour", "cmd": "time", "args": {"step": -3600}},
-        {"cat": "Time", "key": "+1d", "label": "Step forward 1 day", "cmd": "time", "args": {"step": 86400}},
-        {"cat": "Time", "key": "-1d", "label": "Step back 1 day", "cmd": "time", "args": {"step": -86400}},
+        {"cat": "Time", "key": "1x", "label": "Normal speed", "cmd": "time", "args": {"rate": 1}},
+        {"cat": "Time", "key": "60x", "label": "60 times faster", "cmd": "time", "args": {"rate": 60}},
+        {"cat": "Time", "key": "600x", "label": "600 times faster", "cmd": "time", "args": {"rate": 600}},
+        {"cat": "Time", "key": "3600x", "label": "An hour every second", "cmd": "time", "args": {"rate": 3600}},
+        {"cat": "Time", "key": "+1h", "label": "One hour ahead", "cmd": "time", "args": {"step": 3600}},
+        {"cat": "Time", "key": "-1h", "label": "One hour back", "cmd": "time", "args": {"step": -3600}},
+        {"cat": "Time", "key": "+1d", "label": "One day ahead", "cmd": "time", "args": {"step": 86400}},
+        {"cat": "Time", "key": "-1d", "label": "One day back", "cmd": "time", "args": {"step": -86400}},
         {"cat": "Bookmarks", "key": "save 1", "label": "Save to slot 1", "cmd": "bookmark", "args": {"op": "save", "name": "Bookmark 1", "slot": 1}},
         {"cat": "Bookmarks", "key": "load 1", "label": "Open slot 1", "cmd": "bookmark", "args": {"op": "load", "slot": 1}},
         {"cat": "Bookmarks", "key": "save 2", "label": "Save to slot 2", "cmd": "bookmark", "args": {"op": "save", "name": "Bookmark 2", "slot": 2}},
         {"cat": "Bookmarks", "key": "load 2", "label": "Open slot 2", "cmd": "bookmark", "args": {"op": "load", "slot": 2}}
     ]
 
-    onVisibleChanged: {
-        if (visible) {
-            input.text = "";
-            fetchEvents();
-            focusTimer.restart();
-        }
+    // Opened by key while the panel was hidden, the sheet is made visible: no
+    // change of visibility tells it so.
+    Component.onCompleted: if (visible) opened()
+    onVisibleChanged: if (visible) opened()
+
+    function opened() {
+        input.text = "";
+        rebuild();
+        fetchEvents();
+        focusTimer.restart();
     }
 
     Timer {
@@ -257,34 +260,29 @@ Card {
         root.ui.paletteOpen = false;
     }
 
-    Rectangle {
+    Item {
         width: parent.width
-        height: Theme.s(40)
-        radius: Theme.s(10)
-        color: Theme.inset
-        border.color: input.activeFocus ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.7) : Theme.hairline
-        border.width: 1
+        height: Theme.s(34)
 
         Text {
             anchors.left: input.left
-            anchors.verticalCenter: parent.verticalCenter
+            anchors.verticalCenter: input.verticalCenter
             visible: input.text === ""
-            text: "Search places, worlds, eclipses, or a date like 2027-08-02"
+            text: "A place, a world, an eclipse, or a date"
             color: Theme.faint
-            font.family: Theme.sans
-            font.pixelSize: Theme.fontBody
+            font.family: Theme.face
+            font.pixelSize: Theme.s(16)
         }
         TextInput {
             id: input
             anchors.left: parent.left
             anchors.right: parent.right
-            anchors.margins: Theme.s(13)
-            anchors.verticalCenter: parent.verticalCenter
+            anchors.top: parent.top
             color: Theme.ink
-            selectionColor: Theme.accent
-            selectedTextColor: Theme.onFill
-            font.family: Theme.sans
-            font.pixelSize: Theme.fontBody
+            selectionColor: Theme.sun
+            selectedTextColor: Theme.shade
+            font.family: Theme.face
+            font.pixelSize: Theme.s(16)
             clip: true
             onTextChanged: {
                 searchTimer.restart();
@@ -296,11 +294,18 @@ Card {
             Keys.onReturnPressed: root.activate()
             Keys.onEnterPressed: root.activate()
         }
+        Rectangle {
+            anchors.bottom: parent.bottom
+            width: parent.width
+            height: Math.max(1, Theme.s(1.5))
+            color: Theme.sun
+        }
     }
 
     ListView {
         id: list
-        width: parent.width
+        x: -Theme.s(10)
+        width: parent.width + Theme.s(20)
         height: Math.min(contentHeight, Theme.s(400))
         clip: true
         model: root.rows
@@ -313,46 +318,35 @@ Card {
             readonly property bool isHeader: !!modelData.header
             readonly property bool selected: index === list.currentIndex && !isHeader
             width: list.width
-            height: isHeader ? Theme.s(26) : Theme.s(30)
-            radius: Theme.s(7)
-            color: selected ? Theme.hover : "transparent"
+            height: isHeader ? Theme.s(index === 0 ? 24 : 34) : Theme.s(27)
+            radius: Theme.s(4)
+            color: selected ? Theme.sun : "transparent"
 
-            Rectangle {
-                visible: parent.selected
-                x: 0
-                y: Theme.s(6)
-                width: Theme.s(3)
-                height: parent.height - Theme.s(12)
-                radius: width / 2
-                color: Theme.accent
-            }
             Text {
                 anchors.left: parent.left
-                anchors.leftMargin: parent.isHeader ? Theme.s(4) : Theme.s(12)
-                anchors.verticalCenter: parent.verticalCenter
-                anchors.verticalCenterOffset: parent.isHeader ? Theme.s(4) : 0
-                width: parent.width - Theme.s(170)
-                text: parent.isHeader ? parent.modelData.label.toUpperCase() : parent.modelData.label
+                anchors.leftMargin: Theme.s(10)
+                anchors.bottom: parent.bottom
+                anchors.bottomMargin: Theme.s(6)
+                width: parent.width - Theme.s(190)
+                text: parent.modelData.label
                 elide: Text.ElideRight
-                color: parent.isHeader ? Theme.faint : Theme.ink
-                font.family: Theme.sans
-                font.pixelSize: parent.isHeader ? Theme.fontTiny : Theme.fontBody
-                font.weight: parent.isHeader ? Font.Medium : Font.Normal
-                font.letterSpacing: parent.isHeader ? Theme.s(0.7) : 0
+                color: parent.isHeader ? Theme.faint : (parent.selected ? Theme.shade : Theme.ink)
+                font.family: Theme.face
+                font.pixelSize: parent.isHeader ? Theme.small : Theme.body
             }
             Text {
                 visible: !parent.isHeader
                 anchors.right: parent.right
-                anchors.rightMargin: Theme.s(8)
-                anchors.verticalCenter: parent.verticalCenter
-                width: Theme.s(160)
+                anchors.rightMargin: Theme.s(10)
+                anchors.bottom: parent.bottom
+                anchors.bottomMargin: Theme.s(6)
+                width: Theme.s(170)
                 horizontalAlignment: Text.AlignRight
                 text: parent.modelData.detail || ""
                 elide: Text.ElideRight
-                color: Theme.faint
-                font.family: Theme.sans
-                font.pixelSize: Theme.fontSmall
-                font.features: Theme.tabular
+                color: parent.selected ? Theme.shade : Theme.faint
+                font.family: Theme.face
+                font.pixelSize: Theme.small
             }
             MouseArea {
                 anchors.fill: parent
@@ -372,23 +366,10 @@ Card {
     Text {
         visible: root.rows.length === 0
         width: parent.width
-        text: "No matches"
+        text: "Nothing by that name. Try a city, a moon, or a year with \u201ceclipse\u201d."
         color: Theme.dim
-        font.family: Theme.sans
-        font.pixelSize: Theme.fontBody
-        horizontalAlignment: Text.AlignHCenter
-    }
-
-    Rectangle {
-        width: parent.width
-        height: 1
-        color: Theme.hairline
-    }
-    Text {
-        width: parent.width
-        text: "↑ ↓  select     ↵  run     esc  close"
-        color: Theme.faint
-        font.family: Theme.sans
-        font.pixelSize: Theme.fontSmall
+        font.family: Theme.face
+        font.pixelSize: Theme.body
+        wrapMode: Text.WordWrap
     }
 }

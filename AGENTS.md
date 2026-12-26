@@ -16,13 +16,12 @@ Run `tools/check` before you call a change done. It runs everything CI runs:
 3. `cargo clippy --release --locked --all-targets`
 4. `cargo build --manifest-path tools/earth-bake/Cargo.toml --locked`
 5. `shellcheck` on the shell scripts (skipped with a message if shellcheck is missing)
-6. The pipeline unit tests, `python -m unittest` over the eight `test_*.py` modules in `pipeline/`
+6. The pipeline unit tests, `python -m unittest` over the `test_*.py` modules in `pipeline/`
 
 `tools/check --quick` skips the two release builds (steps 2 and 4). The tests
 do not need them. The script ends with `check: all passed` on success.
 
-Prerequisites: `cargo`, `glslc` (package `shaderc`), the Wayland development
-files (`libwayland-dev` on Debian/Ubuntu, `wayland` on Arch), `pkg-config`, and
+Prerequisites: `cargo`, `glslc` (package `shaderc` or `glslc`), and
 for the pipeline tests a Python with `numpy`, `pillow`, `eccodes`, `h5py` and
 `OpenEXR`. Set `EARTH_NATIVE_CHECK_PYTHON` to pick that Python.
 
@@ -57,3 +56,11 @@ Run one with `cargo test --release <name> -- --ignored --nocapture`.
 - `pipeline/`: Python weather service and asset builders
 - `tools/`: scripts without file extensions
 - `fuzz/`: cargo-fuzz targets (nightly toolchain)
+
+# Releasing
+
+1. `tools/package-data DATA_DIR`: only when textures change. Makes the sets and rewrites
+   `assets/data-manifest.json`, which is compiled into the program. Upload `dist/data/assets/*` to a new
+   `data-N` release with `--latest=false`: older programs keep reading theirs.
+2. `tools/package-release` (needs `cargo-zigbuild` and `zig`): the portable programs for x86_64 and aarch64 and
+   the installer. Upload `dist/release/*` as `vX.Y.Z`; `install.sh` follows the latest release.

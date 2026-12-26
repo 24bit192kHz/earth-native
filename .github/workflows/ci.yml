@@ -1,19 +1,30 @@
 name: ci
+# One job, and only when code changed; a newer push stops the older run.
 on:
   push:
     branches: [main]
+    paths-ignore: ["**.md", "docs/**", "LICENSE", "packaging/PKGBUILD"]
   pull_request:
+    paths-ignore: ["**.md", "docs/**", "LICENSE", "packaging/PKGBUILD"]
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
+env:
+  # Checks need no link-time optimization: a third of the time without it.
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
 jobs:
   build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Toolchain and shader compiler
         run: |
           sudo apt-get update
-          sudo apt-get install -y glslc libwayland-dev pkg-config shellcheck
+          sudo apt-get install -y --no-install-recommends glslc shellcheck
           rustup toolchain install stable --profile minimal --component clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -41,4 +52,4 @@ jobs:
         run: python -m pip install --quiet -r pipeline/requirements.txt
       - name: Pipeline unit tests
         working-directory: pipeline
-        run: python -m unittest -v test_data_pipeline test_body_maps test_ephemeris_kit test_moon_kit test_saturn_rings test_fetch_bounds test_vegetation_climatology test_surface_state test_unreal_pack
+        run: python -m unittest -v test_data_pipeline test_body_maps test_ephemeris_kit test_moon_kit test_saturn_rings test_fetch_bounds test_vegetation_climatology test_surface_state test_unreal_pack test_planet_kit test_tileable_clouds

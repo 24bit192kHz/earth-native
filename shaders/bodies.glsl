@@ -14,12 +14,13 @@ struct BodyPoint {
 // The drawn body, for the ids without a built-in branch (9 and up).
 struct DrawnBody {
     vec4 shape;          // b/a, c/a, true albedo, Minnaert k (<= 0: Lunar-Lambert; -A dark for the icy law)
-    vec4 look;           // map resident, icy law's A bright (0: none), emissive (the Sun), -
+    vec4 look;           // map resident, icy law's A bright (0: none), emissive (the Sun), relief resident
     vec4 colour;         // mean colour (linear, luminance 1); icy law's phase coefficient per degree
     vec4 occluders[4];   // eclipsers: centre (scene units from the body's centre), radius
     vec4 shine;          // direction to its planet; the planet's irradiance (planetshine)
     vec4 shine_colour;   // the planet's colour; its angular radius
     vec4 haze;           // normal optical depth (550 nm), scale height / R, top / R, HG g (x 0: none)
+    vec4 limb;           // Minnaert k for red, green, blue
 };
 // The planet seen from its moon (or Charon from Pluto), traced by the star pass.
 struct Companion {
@@ -28,7 +29,8 @@ struct Companion {
     vec4 axis_y;         //                     y.w true albedo
     vec4 axis_z;         //                     z.w Minnaert k (<= 0: Lunar-Lambert)
     vec4 sun;            // direction to the Sun; sunlight there (1/au^2)
-    vec4 colour;         // colour; w flags: 1 rings, 2 replace colour, 4 map resident
+    vec4 colour;         // colour; w flags: 1 rings, 2 balance the map's colour to it, 4 map resident
+    vec4 limb;           // Minnaert k for red, green, blue
 };
 layout(set = 3, binding = 0, std140) uniform BodyPoints {
     uvec4 count;
@@ -49,10 +51,12 @@ layout(set = 3, binding = 0, std140) uniform BodyPoints {
 vec3 map_whole_mean(sampler2D map) {
     vec3 middle = vec3(0.0);
     vec3 poles = vec3(0.0);
+    // The level 8 texels wide (an uncompressed map's chain goes on to 1 x 1).
+    float lod = max(log2(float(textureSize(map, 0).x)) - 3.0, 0.0);
     for (int i = 0; i < 4; i++) {
         float u = (float(i) + 0.5) / 4.0;
-        middle += textureLod(map, vec2(u, 0.5), 12.0).rgb;
-        poles += textureLod(map, vec2(u, 0.125), 12.0).rgb + textureLod(map, vec2(u, 0.875), 12.0).rgb;
+        middle += textureLod(map, vec2(u, 0.5), lod).rgb;
+        poles += textureLod(map, vec2(u, 0.125), lod).rgb + textureLod(map, vec2(u, 0.875), lod).rgb;
     }
     // Area of the +-45 degree band and of the two caps.
     return (middle * 0.7071 + poles * 0.1464) / 4.0;
@@ -67,6 +71,16 @@ float body_photometry(float k, float mu0, float mu, float phase_degrees) {
         return l * 2.0 * mu0 / (mu0 + mu) + (1.0 - l) * mu0;
     }
     return pow(mu0, k) * pow(mu, k - 1.0);
+}
+
+// Minnaert's law with a strength for each colour (k zero: Lunar-Lambert).
+vec3 limb_photometry(vec3 k, float mu0, float mu, float phase_degrees) {
+    if (k.g <= 0.0) return vec3(body_photometry(0.0, mu0, mu, phase_degrees));
+    // The fits stop well short of the rim: past it only the brightness goes
+    // on falling, by green's law. Each channel's own power there turned the
+    // ice giants' edges brown.
+    vec3 tint = pow(vec3(max(mu0, 0.4) * max(mu, 0.4)), k - k.g);
+    return pow(max(mu0, 0.0), k.g) * pow(max(mu, 0.05), k.g - 1.0) * tint;
 }
 
 // Pluto's lunar-Lambert law as New Horizons measured it (Hofgartner et al.
@@ -96,12 +110,18 @@ float eclipse_visibility(vec3 to_occluder, float radius, vec3 sun, float sun_rad
     return mix(darkest, 1.0, smoothstep(abs(occluder_radius - sun_radius), occluder_radius + sun_radius, separation));
 }
 
+// The mip of the ring's radial strip that averages over `share` of it.
+float ring_lod(sampler2D ring, float share) {
+    return max(log2(max(share * float(textureSize(ring, 0).x), 1.0)), 0.0);
+}
+
 // Saturn's rings as a thin plane in a body frame (z = 0), radii in units of
 // Saturn's equatorial radius `scale` (scene units): rgba with the layer's own
 // light (premultiplied by alpha) and opacity, for a ray from `origin` along
 // `direction` (both in Saturn's body frame), its globe hit at `globe_t`
-// (< 0: none). Same physics as earth.frag's `saturn_ring_colour`.
-vec4 ring_layer(sampler2D ring, vec3 origin, vec3 direction, vec3 sun, float scale, float globe_t, float solar_au, float polar_ratio) {
+// (< 0: none), averaged over the pixel's reach along the rings; the same
+// physics whether Saturn is the drawn body or its moon's companion.
+vec4 ring_layer(sampler2D ring, vec3 origin, vec3 direction, vec3 sun, float scale, float globe_t, float solar_au, float polar_ratio, float pixel_angle) {
     const float inner = 74490.0 / 60268.0;
     const float outer = 140600.0 / 60268.0;
     if (abs(direction.z) < 1.0e-7) return vec4(0.0);
@@ -109,13 +129,30 @@ vec4 ring_layer(sampler2D ring, vec3 origin, vec3 direction, vec3 sun, float sca
     if (hit <= 0.0 || (globe_t > 0.0 && hit > globe_t)) return vec4(0.0);
     vec3 point = (origin + direction * hit) / scale;
     float radius = length(point.xy);
-    if (radius < inner || radius > outer) return vec4(0.0);
-    vec4 sample_ = textureLod(ring, vec2((radius - inner) / (outer - inner), 0.5), 0.0);
+    // A pixel seen aslant reaches 1 / |direction.z| further along the plane,
+    // in radius by how much the ray runs outward there.
+    vec2 outward = point.xy / max(radius, 1.0e-6);
+    float across = abs(dot(outward, direction.xy)) / max(abs(direction.z), 1.0e-5);
+    float reach = pixel_angle * hit / scale * sqrt(1.0 + across * across);
+    float coverage = clamp((min(radius + 0.5 * reach, outer) - max(radius - 0.5 * reach, inner)) / max(reach, 1.0e-7), 0.0, 1.0);
+    if (coverage <= 0.0) return vec4(0.0);
+    vec4 sample_ = textureLod(ring, vec2((clamp(radius, inner, outer) - inner) / (outer - inner), 0.5),
+        ring_lod(ring, reach / (outer - inner)));
     vec3 scaled_point = point / vec3(1.0, 1.0, polar_ratio);
     vec3 scaled_sun = normalize(sun / vec3(1.0, 1.0, polar_ratio));
     float projection = dot(scaled_point, scaled_sun);
     float miss = length(scaled_point - scaled_sun * projection) - 1.0;
-    float visibility = projection < 0.0 ? smoothstep(-0.01, 0.01, miss) : 1.0;
+    // The globe's shadow, soft by the Sun's own width and the pixel's.
+    float penumbra = max(-projection * 0.00465 / max(solar_au, 0.1), 0.5 * reach);
+    float visibility = projection < 0.0 ? smoothstep(-penumbra, penumbra, miss) : 1.0;
+    // The texture (pipeline/saturn_rings.py): alpha the normal opacity from
+    // Voyager 2's PPS occultation, rgb the particles' albedo and colour.
+    // A layer of particles reflects like Lommel-Seeliger, mu0 / (mu0 + mu),
+    // on the Sun's side; seen from the other side only the light diffusing
+    // through it shows, mu0 / (mu - mu0) (e^-tau/mu - e^-tau/mu0): the thin
+    // C ring and Cassini Division glow and the dense B ring goes dark, as
+    // in Cassini's unlit-side views. Scaled so the B ring's I/F is ~0.55
+    // at low phase (Cassini ISS), with a sphere's phase law.
     float mu0 = max(abs(sun.z), 1.0e-3);
     float mu = max(abs(direction.z), 0.02);
     float tau = -log(max(1.0 - sample_.a, 0.005));
@@ -132,7 +169,7 @@ vec4 ring_layer(sampler2D ring, vec3 origin, vec3 direction, vec3 sun, float sca
     }
     vec3 reflectance = sample_.rgb * (1.83 * phase_law * max(layer, 0.0)) * visibility;
     float opacity = 1.0 - exp(-tau / mu);
-    return vec4(reflectance / max(solar_au * solar_au, 1.0e-6), opacity);
+    return vec4(reflectance / max(solar_au * solar_au, 1.0e-6), opacity) * coverage;
 }
 
 // The listed bodies nearer than `hit_distance` (scene units) along the ray:

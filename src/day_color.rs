@@ -9,11 +9,11 @@
 use std::{
     env,
     ffi::OsString,
-    fs::{self, File},
+    fs,
     path::{Path, PathBuf},
 };
 
-use memmap2::{Mmap, MmapOptions};
+use crate::packed_file::{self, Contents, PackedFile};
 
 use crate::star_panorama::StarPanoramaMip;
 use serde::Deserialize;
@@ -222,7 +222,7 @@ impl PreviewColorSpace {
 /// A validated raw BGRA8 payload held open only until its Vulkan upload.
 pub struct PreviewTexture {
     payload_path: PathBuf,
-    file: File,
+    file: PackedFile,
     width: u32,
     height: u32,
     payload_bytes: u64,
@@ -301,7 +301,6 @@ impl PreviewTexture {
     /// Reads an exact byte slice from the payload via `read_exact_at` without
     /// memory-mapping the whole file (keeps host RSS flat during partial loads).
     pub fn read_slice(&self, offset: u64, len: usize) -> Result<Vec<u8>, DayColorError> {
-        use std::os::unix::fs::FileExt;
         let end = offset.saturating_add(len as u64);
         if end > self.payload_bytes {
             return Err(DayColorError::PayloadTooLarge(end));
@@ -317,7 +316,6 @@ impl PreviewTexture {
     /// Streams a 2x box-downsampled BGRA8 copy directly from disk two rows at
     /// a time (32 KiB scratch buffer) instead of mmap'ing the full payload.
     pub fn read_downsampled_bgra_2x(&self) -> Result<Vec<u8>, DayColorError> {
-        use std::os::unix::fs::FileExt;
         let (w, h) = (self.width as usize, self.height as usize);
         let (ow, oh) = (w / 2, h / 2);
         let row_bytes = w * 4;
@@ -347,23 +345,10 @@ impl PreviewTexture {
     }
 
     pub fn map_payload(&self) -> Result<MappedPreviewTexture, DayColorError> {
-        let metadata = self
-            .file
-            .metadata()
-            .map_err(|source| DayColorError::PayloadMetadata {
-                path: self.payload_path.clone(),
-                source,
-            })?;
-        validate_file_length(&self.payload_path, metadata.len(), self.payload_bytes)?;
-        let length = usize::try_from(self.payload_bytes)
-            .map_err(|_| DayColorError::PayloadTooLarge(self.payload_bytes))?;
-        let bytes =
-            unsafe { MmapOptions::new().len(length).map(&self.file) }.map_err(|source| {
-                DayColorError::MapPayload {
-                    path: self.payload_path.clone(),
-                    source,
-                }
-            })?;
+        let bytes = self.file.contents(self.payload_bytes).map_err(|source| DayColorError::MapPayload {
+            path: self.payload_path.clone(),
+            source,
+        })?;
         Ok(MappedPreviewTexture { bytes })
     }
 
@@ -438,7 +423,7 @@ fn repair_canonical_page_edges(bytes: &mut [u8], width: usize, height: usize) {
 }
 
 pub struct MappedPreviewTexture {
-    bytes: Mmap,
+    bytes: Contents,
 }
 
 impl MappedPreviewTexture {
@@ -667,11 +652,17 @@ fn load_optional_planet(
 /// `Body::index()`. Each is optional; a body without a map is drawn with
 /// its mean albedo and colour (body.rs).
 #[derive(Default)]
-pub struct PlanetPreviews(Vec<Option<PlanetPreview>>);
+pub struct PlanetPreviews(Vec<Option<PlanetPreview>>, Vec<Option<PreviewTexture>>);
 
 impl PlanetPreviews {
     pub fn get(&self, body: crate::body::Body) -> Option<&PlanetPreview> {
         self.0.get(body.index()).and_then(Option::as_ref)
+    }
+
+    /// Its relief: unit normals, east and north components, beside its map
+    /// as `<name>-relief.bc5` (pipeline/planet_kit.py).
+    pub fn relief(&self, body: crate::body::Body) -> Option<&PreviewTexture> {
+        self.1.get(body.index()).and_then(Option::as_ref)
     }
 
     pub fn any(&self) -> bool {
@@ -683,7 +674,7 @@ impl PlanetPreviews {
 /// reuses the sky Moon's `EARTH_NATIVE_MOON`).
 pub fn load_optional_planet_previews() -> Result<PlanetPreviews, DayColorError> {
     use crate::body::Body;
-    let mut previews = PlanetPreviews((0..Body::count()).map(|_| None).collect());
+    let mut previews = PlanetPreviews((0..Body::count()).map(|_| None).collect(), (0..Body::count()).map(|_| None).collect());
     for (body, variable) in [
         (Body::Jupiter, JUPITER_ENV),
         (Body::Mercury, MERCURY_ENV),
@@ -700,13 +691,21 @@ pub fn load_optional_planet_previews() -> Result<PlanetPreviews, DayColorError> 
     // (pipeline/body_maps.py), the name with every non-alphanumeric run as
     // a hyphen ("s-2003-j-23"). A broken map is reported and skipped.
     if let Some(dir) = env::var_os("EARTH_NATIVE_NASA_DATA").map(PathBuf::from) {
+        // The Moon's own relief belongs to its sky path (MOON_RELIEF_ENV).
+        for body in Body::all().filter(|body| !matches!(*body, Body::Earth | Body::Moon)) {
+            let path = dir.join(format!("{}-relief.bc5", map_stem(body.name())));
+            if !packed_file::exists_with_sidecar(&path) {
+                continue;
+            }
+            match load_preview_texture("EARTH_NATIVE_NASA_DATA (body relief)", path.into_os_string(), PreviewColorSpace::Linear) {
+                Ok(texture) => previews.1[body.index()] = Some(texture),
+                Err(error) => eprintln!("earth-native: {} relief skipped: {error}", body.display_name()),
+            }
+        }
         for body in Body::all().skip(Body::PLANETARY) {
             let stem = map_stem(body.name());
-            let found = ["bc1", "bgra"].iter().map(|extension| dir.join(format!("{stem}.{extension}"))).find(|path| {
-                let mut sidecar = path.clone().into_os_string();
-                sidecar.push(".json");
-                path.is_file() && Path::new(&sidecar).is_file()
-            });
+            let found = ["bc1", "bgra"].iter().map(|extension| dir.join(format!("{stem}.{extension}")))
+                .find(|path| packed_file::exists_with_sidecar(path));
             if let Some(path) = found {
                 match load_optional_planet("EARTH_NATIVE_NASA_DATA (body map)", Some(path.into_os_string())) {
                     Ok(preview) => previews.0[body.index()] = preview,
@@ -764,20 +763,11 @@ pub(crate) fn load_preview_texture(
             }
         })?;
     let mips = validate_metadata(&metadata, &metadata_path, color_space)?;
-    let file = File::open(&payload_path).map_err(|source| DayColorError::OpenPayload {
+    let file = PackedFile::open(&payload_path).map_err(|source| DayColorError::OpenPayload {
         path: payload_path.clone(),
         source,
     })?;
-    let file_metadata = file
-        .metadata()
-        .map_err(|source| DayColorError::PayloadMetadata {
-            path: payload_path.clone(),
-            source,
-        })?;
-    if !file_metadata.is_file() {
-        return Err(DayColorError::NotAFile { path: payload_path });
-    }
-    validate_file_length(&payload_path, file_metadata.len(), metadata.payload_bytes)?;
+    validate_file_length(&payload_path, file.len(), metadata.payload_bytes)?;
     Ok(PreviewTexture {
         payload_path,
         file,
@@ -970,13 +960,6 @@ pub enum DayColorError {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("could not read metadata for day-colour payload {path}: {source}")]
-    PayloadMetadata {
-        path: PathBuf,
-        source: std::io::Error,
-    },
-    #[error("day-colour payload {path} is not a regular file")]
-    NotAFile { path: PathBuf },
     #[error("day-colour payload {path} has {actual} bytes; expected {expected}")]
     ByteCount {
         path: PathBuf,

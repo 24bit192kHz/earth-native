@@ -3,44 +3,38 @@ pragma Singleton
 import QtQuick
 
 QtObject {
-    // Everything on the panel is sized from this one number.
-    readonly property real scale: 1.5
+    id: theme
+
+    // Everything is sized from the monitor's height: 1.5 on a 1440-line one,
+    // 1.125 on 1080 lines. OverlayPanel sets it.
+    property real screenHeight: 1440
+    readonly property real scale: Math.max(1, Math.min(2.6, screenHeight / 960))
     function s(v) {
         return Math.round(v * scale);
     }
 
-    // Glass over the picture: dark enough to read on a sunlit cloud deck,
-    // clear enough that the Earth still shows through it.
-    readonly property color glassTop: "#d6111826"
-    readonly property color glassBottom: "#cc0a0f19"
-    readonly property color cardBg: "#d20d131e"
-    readonly property color cardBorder: "#2affffff"
-    readonly property color hairline: "#1effffff"
-    readonly property color inset: "#14ffffff"
-    readonly property color hover: "#26ffffff"
-    readonly property color ink: "#f2f5fa"
-    readonly property color dim: "#b3bfd1"
-    readonly property color faint: "#8492a8"
-    readonly property color accent: "#7fc1ff"
-    readonly property color warn: "#f2b758"
-    readonly property color bad: "#ff776b"
-    readonly property color good: "#62dea0"
-    readonly property color day: "#f7c672"
-    readonly property color night: "#a1bcf0"
-    // Text on a filled control.
-    readonly property color onFill: "#0a0f19"
+    readonly property color ink: "#f4f1ea"
+    readonly property color dim: "#c3c8d2"
+    readonly property color faint: "#8f97a6"
+    // The one warm tone: sunlight. Marks what is chosen, and the moment shown.
+    readonly property color sun: "#ffd48a"
+    // Something is wrong or old.
+    readonly property color warn: "#ff9d6b"
+    // Under text that sits on the picture, and behind the sheets.
+    readonly property color shade: "#05080f"
+    readonly property color sheet: "#f00b101b"
+    readonly property color hover: "#1fffffff"
+    readonly property color line: "#33ffffff"
 
-    readonly property string sans: "Inter"
-    readonly property string mono: "JetBrainsMono Nerd Font"
-    // Digits of one width, so numbers do not jitter as they change.
-    readonly property var tabular: ({ "tnum": 1 })
+    // B612: drawn for Airbus cockpit displays, to be read at a glance over
+    // anything (and named after an asteroid). Shipped in fonts/, OFL 1.1.
+    readonly property FontLoader regular: FontLoader { source: Qt.resolvedUrl("fonts/B612-Regular.ttf") }
+    readonly property FontLoader bold: FontLoader { source: Qt.resolvedUrl("fonts/B612-Bold.ttf") }
+    readonly property string face: regular.name
 
-    readonly property int radius: s(12)
-    readonly property int pad: s(14)
-    readonly property int gutter: s(16)
-    readonly property int fontTiny: s(9)
-    readonly property int fontSmall: s(11)
-    readonly property int fontBody: s(13)
-    readonly property int fontLarge: s(19)
-    readonly property int fontHuge: s(24)
+    readonly property int margin: s(28)
+    readonly property int small: s(10.5)
+    readonly property int body: s(12.5)
+    readonly property int title: s(25)
+    readonly property int clock: s(25)
 }

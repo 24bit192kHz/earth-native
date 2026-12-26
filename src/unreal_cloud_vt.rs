@@ -5,15 +5,14 @@
 //! eliminating the 682 MiB mmap+staging RSS spike with bit-exact 32K mip-0 quality.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::thread::{self, JoinHandle};
 
 use crate::camera::SCENE_EARTH_RADIUS;
 use crate::earthvt::TileKey;
+use crate::packed_file::PackedFile;
 use crate::star_panorama::StarPanoramaMip;
 use crate::vt_feedback::OutputDescriptor;
 use crate::vulkan::FrameUniforms;
@@ -43,7 +42,7 @@ const UP_POLE_LAT_END: f32 = 0.965;
 /// Extracts a 264x264 (66x66 BC4 blocks, 4-texel wrapped gutter on all 4 sides)
 /// tile directly from a linear row-major BC4 mip level using `read_exact_at`.
 pub fn read_wrapped_bc4_tile(
-    file: &File,
+    file: &PackedFile,
     mip_offset: u64,
     mip_width: u32,
     mip_height: u32,
@@ -86,7 +85,7 @@ pub struct UnrealCloudStreamer {
 
 impl UnrealCloudStreamer {
     pub fn spawn(path: &Path, mips: [StarPanoramaMip; 2]) -> io::Result<Self> {
-        let file = File::open(path)?;
+        let file = PackedFile::open(path)?;
         let (req_tx, req_rx) = mpsc::sync_channel::<TileKey>(512);
         let (done_tx, done_rx) = mpsc::sync_channel::<(TileKey, Vec<u8>)>(UNREAL_UPLOAD_BATCH * 2);
         let worker = thread::Builder::new()
@@ -287,7 +286,7 @@ mod tests {
             }
         }
         std::fs::File::create(&path).expect("create").write_all(&raw).expect("write");
-        let file = File::open(&path).expect("open");
+        let file = PackedFile::open(&path).expect("open");
         let mut tile = [0u8; UNREAL_TILE_BYTES];
         read_wrapped_bc4_tile(&file, 0, 512, 512, 0, 0, &mut tile).expect("read tile 0,0");
         // Top-left gutter block (0, 0) wraps to (bw-1, bh-1) = (127, 127).

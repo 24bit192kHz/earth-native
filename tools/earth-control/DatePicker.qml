@@ -2,7 +2,7 @@ import QtQuick
 import "Fmt.js" as Fmt
 
 // Pick a date and time on a calendar, or click an eclipse to watch it.
-Card {
+Sheet {
     id: root
 
     required property var client
@@ -12,7 +12,7 @@ Card {
     implicitWidth: Theme.s(600)
     visible: ui.pickerOpen
     focus: visible
-    gap: Theme.s(10)
+    heading: "Go to a date"
 
     readonly property int minYear: 1900
     readonly property int maxYear: 2100
@@ -95,9 +95,12 @@ Card {
         return out;
     }
 
-    onVisibleChanged: {
-        if (!visible)
-            return;
+    // Opened by key while the panel was hidden, the sheet is made visible: no
+    // change of visibility tells it so.
+    Component.onCompleted: if (visible) opened()
+    onVisibleChanged: if (visible) opened()
+
+    function opened() {
         selUnix = Math.floor((st.unix || Date.now() / 1000) / 60) * 60;
         follow();
         var from = st.unix || Date.now() / 1000;
@@ -116,14 +119,6 @@ Card {
     Keys.onUpPressed: step(-7 * 86400)
     Keys.onDownPressed: step(7 * 86400)
 
-    Text {
-        text: "Go to a date and time"
-        color: Theme.ink
-        font.family: Theme.sans
-        font.pixelSize: Theme.fontLarge
-        font.weight: Font.DemiBold
-    }
-
     Row {
         width: parent.width
         spacing: Theme.s(16)
@@ -141,33 +136,33 @@ Card {
                     anchors.left: parent.left
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: Theme.s(4)
-                    Pill {
-                        label: "− 1 y"
+                    Word {
+                        label: "1 y back"
                         onClicked: root.moveMonth(-12)
                     }
-                    Pill {
+                    Word {
                         label: "‹"
                         onClicked: root.moveMonth(-1)
                     }
                 }
                 Text {
                     anchors.centerIn: parent
-                    text: Fmt.MONTHS[root.viewMonth] + " " + root.viewYear
+                    text: Fmt.MONTH_NAMES[root.viewMonth] + " " + root.viewYear
                     color: Theme.ink
-                    font.family: Theme.sans
-                    font.pixelSize: Theme.fontBody
-                    font.weight: Font.DemiBold
+                    font.family: Theme.face
+                    font.pixelSize: Theme.body
+                    font.bold: true
                 }
                 Row {
                     anchors.right: parent.right
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: Theme.s(4)
-                    Pill {
+                    Word {
                         label: "›"
                         onClicked: root.moveMonth(1)
                     }
-                    Pill {
-                        label: "+ 1 y"
+                    Word {
+                        label: "1 y ahead"
                         onClicked: root.moveMonth(12)
                     }
                 }
@@ -183,12 +178,10 @@ Card {
                         required property string modelData
                         width: Theme.s(44)
                         horizontalAlignment: Text.AlignHCenter
-                        text: modelData.toUpperCase()
+                        text: modelData
                         color: Theme.faint
-                        font.family: Theme.sans
-                        font.pixelSize: Theme.fontTiny
-                        font.weight: Font.Medium
-                        font.letterSpacing: Theme.s(0.7)
+                        font.family: Theme.face
+                        font.pixelSize: Theme.small
                     }
                 }
                 Repeater {
@@ -202,8 +195,8 @@ Card {
                             && root.today.getUTCMonth() === root.viewMonth && root.today.getUTCDate() === modelData
                         width: Theme.s(44)
                         height: Theme.s(28)
-                        radius: Theme.s(7)
-                        color: chosen ? Theme.accent : (dayArea.containsMouse && modelData > 0 ? Theme.hover : "transparent")
+                        radius: Theme.s(4)
+                        color: chosen ? Theme.sun : (dayArea.containsMouse && modelData > 0 ? Theme.hover : "transparent")
                         border.color: isToday && !chosen ? Theme.faint : "transparent"
                         border.width: 1
 
@@ -211,11 +204,10 @@ Card {
                             anchors.centerIn: parent
                             visible: cell.modelData > 0
                             text: cell.modelData
-                            color: cell.chosen ? Theme.onFill : Theme.ink
-                            font.family: Theme.sans
-                            font.pixelSize: Theme.fontBody
-                            font.weight: cell.chosen ? Font.DemiBold : Font.Normal
-                            font.features: Theme.tabular
+                            color: cell.chosen ? Theme.shade : Theme.ink
+                            font.family: Theme.face
+                            font.pixelSize: Theme.body
+                            font.bold: cell.chosen
                         }
                         Rectangle {
                             visible: cell.modelData > 0 && !!root.eclipseDays[cell.modelData]
@@ -225,7 +217,7 @@ Card {
                             width: Theme.s(5)
                             height: width
                             radius: width / 2
-                            color: cell.chosen ? Theme.onFill : Theme.warn
+                            color: cell.chosen ? Theme.shade : Theme.sun
                         }
                         MouseArea {
                             id: dayArea
@@ -249,7 +241,7 @@ Card {
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: Theme.s(4)
 
-                    Pill {
+                    Word {
                         anchors.verticalCenter: parent.verticalCenter
                         label: "−"
                         onClicked: root.step(-3600)
@@ -260,16 +252,15 @@ Card {
                         horizontalAlignment: Text.AlignHCenter
                         text: Fmt.pad2(root.sel.getUTCHours())
                         color: Theme.ink
-                        font.family: Theme.sans
-                        font.pixelSize: Theme.fontLarge
-                        font.weight: Font.DemiBold
-                        font.features: Theme.tabular
+                        font.family: Theme.face
+                        font.pixelSize: Theme.s(18)
+                        font.bold: true
                         MouseArea {
                             anchors.fill: parent
                             onWheel: wheel => root.step(wheel.angleDelta.y > 0 ? 3600 : -3600)
                         }
                     }
-                    Pill {
+                    Word {
                         anchors.verticalCenter: parent.verticalCenter
                         label: "+"
                         onClicked: root.step(3600)
@@ -278,10 +269,10 @@ Card {
                         anchors.verticalCenter: parent.verticalCenter
                         text: ":"
                         color: Theme.faint
-                        font.family: Theme.sans
-                        font.pixelSize: Theme.fontLarge
+                        font.family: Theme.face
+                        font.pixelSize: Theme.s(18)
                     }
-                    Pill {
+                    Word {
                         anchors.verticalCenter: parent.verticalCenter
                         label: "−"
                         onClicked: root.step(-300)
@@ -292,16 +283,15 @@ Card {
                         horizontalAlignment: Text.AlignHCenter
                         text: Fmt.pad2(root.sel.getUTCMinutes())
                         color: Theme.ink
-                        font.family: Theme.sans
-                        font.pixelSize: Theme.fontLarge
-                        font.weight: Font.DemiBold
-                        font.features: Theme.tabular
+                        font.family: Theme.face
+                        font.pixelSize: Theme.s(18)
+                        font.bold: true
                         MouseArea {
                             anchors.fill: parent
                             onWheel: wheel => root.step(wheel.angleDelta.y > 0 ? 60 : -60)
                         }
                     }
-                    Pill {
+                    Word {
                         anchors.verticalCenter: parent.verticalCenter
                         label: "+"
                         onClicked: root.step(300)
@@ -311,7 +301,7 @@ Card {
                     anchors.right: parent.right
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: Theme.s(4)
-                    Pill {
+                    Word {
                         label: "UTC"
                         active: !root.useLocal
                         onClicked: {
@@ -319,7 +309,7 @@ Card {
                             root.follow();
                         }
                     }
-                    Pill {
+                    Word {
                         label: "Local"
                         active: root.useLocal
                         onClicked: {
@@ -337,12 +327,10 @@ Card {
             spacing: Theme.s(4)
 
             Text {
-                text: "ECLIPSES · CLICK TO WATCH"
+                text: "Coming eclipses"
                 color: Theme.faint
-                font.family: Theme.sans
-                font.pixelSize: Theme.fontTiny
-                font.weight: Font.Medium
-                font.letterSpacing: Theme.s(0.7)
+                font.family: Theme.face
+                font.pixelSize: Theme.small
             }
             Repeater {
                 model: root.eclipses
@@ -351,7 +339,7 @@ Card {
                     required property var modelData
                     width: parent.width
                     height: Theme.s(38)
-                    radius: Theme.s(7)
+                    radius: Theme.s(4)
                     color: rowArea.containsMouse ? Theme.hover : "transparent"
 
                     Column {
@@ -364,16 +352,15 @@ Card {
                             text: eclipseRow.modelData.title || eclipseRow.modelData.kind
                             elide: Text.ElideRight
                             color: Theme.ink
-                            font.family: Theme.sans
-                            font.pixelSize: Theme.fontSmall
+                            font.family: Theme.face
+                            font.pixelSize: Theme.body
                         }
                         Text {
                             width: parent.width
                             text: Fmt.utcStamp(eclipseRow.modelData.unix)
                             color: Theme.faint
-                            font.family: Theme.sans
-                            font.pixelSize: Theme.s(10)
-                            font.features: Theme.tabular
+                            font.family: Theme.face
+                            font.pixelSize: Theme.small
                         }
                     }
                     MouseArea {
@@ -397,23 +384,22 @@ Card {
             anchors.verticalCenter: parent.verticalCenter
             text: Fmt.dateLabel(root.selUnix) + "   " + Fmt.localHM(root.selUnix, -new Date(root.selUnix * 1000).getTimezoneOffset() / 60) + " your time"
             color: Theme.dim
-            font.family: Theme.sans
-            font.pixelSize: Theme.fontSmall
-            font.features: Theme.tabular
+            font.family: Theme.face
+            font.pixelSize: Theme.body
         }
         Row {
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             spacing: Theme.s(5)
-            Pill {
-                label: "Back to live"
+            Word {
+                label: "Back to now"
                 onClicked: root.backToLive()
             }
-            Pill {
+            Word {
                 label: "Cancel"
                 onClicked: root.close()
             }
-            Pill {
+            Word {
                 label: "Go"
                 active: true
                 onClicked: root.go()

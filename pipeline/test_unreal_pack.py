@@ -110,8 +110,9 @@ class UnrealPackTests(unittest.TestCase):
             )
             bot = bgra[unreal_pack.AUX_HALF_HEIGHT :]
             # BGRA index 1 = G (land mask): west should be ~255, east ~0.
-            self.assertGreater(int(bot[:, 200, 1].mean()), 240)
-            self.assertLess(int(bot[:, 1800, 1].mean()), 15)
+            tenth = unreal_pack.AUX_WIDTH // 10
+            self.assertGreater(int(bot[:, tenth, 1].mean()), 240)
+            self.assertLess(int(bot[:, -tenth, 1].mean()), 15)
             # BGRA index 0 = B (city glow) should be non-zero over the lit region.
             self.assertGreater(int(bot[:, :, 0].max()), 80)
 

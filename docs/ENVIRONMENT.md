@@ -17,6 +17,8 @@ renderer fills these in from the data directory unless already set),
 |---|---|---|---|
 | `EARTH_NATIVE_BACKEND` | `src/main.rs` | setting | `wayland` or `x11` forces the display backend; otherwise Wayland when a Wayland display exists, then Xorg. |
 | `EARTH_NATIVE_DATA_DIR` | `src/data_dir.rs`, `src/wayland/control.rs`, `pipeline/data_pipeline.py` | setting | The data directory (textures, virtual textures, weather, places, climate) instead of `$XDG_DATA_HOME/earth-native`. |
+| `EARTH_NATIVE_DATA_URL` | `src/packs.rs` | setting | Where `earth-native data` fetches from instead of the release: another mirror, or a folder as `file:///path`. |
+| `EARTH_NATIVE_DATA_MANIFEST` | `src/packs.rs` | test hook | A list of texture sets to use instead of the one compiled in (`assets/data-manifest.json`). |
 | `EARTH_NATIVE_RENDER_SCALE` | `src/vulkan.rs` | setting | Internal scene resolution as a fraction of the output, 0.5 to 1.0 (default 1.0); the camera stage still runs at full resolution. |
 | `EARTH_NATIVE_RENDER_QUALITY` | `src/asset_bundle.rs` | setting | `compat` (default) or `production` (requires a validated asset bundle). |
 | `EARTH_NATIVE_FOCUS_OUTPUT` | `src/wayland.rs` | setting | Name of the monitor the camera centres on; empty selects the largest. |

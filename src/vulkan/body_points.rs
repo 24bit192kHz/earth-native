@@ -43,7 +43,7 @@ pub struct DrawnBody {
     /// x: 1 when a map is resident (else the mean albedo and colour; a
     /// grey map is tinted by `colour`, earth.frag); y: the fitted icy
     /// law's A on the brightest terrain (0: other laws); z: 1 to draw it
-    /// emissive (the Sun); w: unused.
+    /// emissive (the Sun); w: 1 when a relief map is resident.
     pub look: [f32; 4],
     /// rgb: the body's mean colour (linear, luminance 1); w: the fitted
     /// icy law's phase coefficient per degree.
@@ -63,6 +63,8 @@ pub struct DrawnBody {
     /// 550 nm, y scale height and z top over the radius, w the
     /// Henyey-Greenstein g; x 0: none.
     pub haze: [f32; 4],
+    /// rgb: Minnaert's k for red, green, blue (`Body::limb`); w: unused.
+    pub limb: [f32; 4],
 }
 
 /// A second textured globe the star pass traces: the planet seen from its
@@ -81,9 +83,11 @@ pub struct Companion {
     /// xyz: unit direction from it to the Sun (scene); w: sunlight there
     /// (1 / au^2).
     pub sun: [f32; 4],
-    /// rgb: its colour (ice giants: replaces the map's); w: flags, 1 =
-    /// Saturn's rings, 2 = replace the map colour, 4 = a map is resident.
+    /// rgb: its colour; w: flags, 1 = Saturn's rings, 2 = balance the map's
+    /// colour to it (the planets), 4 = a map is resident.
     pub colour: [f32; 4],
+    /// rgb: Minnaert's k for red, green, blue; w: unused.
+    pub limb: [f32; 4],
 }
 
 /// The uniform block's layout (std140: arrays of vec4 only).

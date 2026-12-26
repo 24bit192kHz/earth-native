@@ -17,8 +17,10 @@ layout(constant_id = 0) const int METER_MODE = 0;
 // (radial strip), bound in the same descriptor set as the star panorama. Only
 // the selected body's sampler is read, so Earth never samples them.
 // Binding 11 holds the resident body's albedo (only one body is ever shown);
-// 12..=14 are legacy fallback slots kept for an unchanged descriptor layout.
+// 13 its relief (Mars's, from MOLA; unit normals, east and north), 12 its
+// companion's map (the star pass); 14 is a legacy fallback slot.
 layout(set = 0, binding = 11) uniform sampler2D planet_texture;
+layout(set = 0, binding = 13) uniform sampler2D planet_relief;
 layout(set = 0, binding = 15) uniform sampler2D saturn_ring_texture;
 
 layout(push_constant) uniform FrameData {
@@ -107,37 +109,32 @@ vec3 body_axes(int body) {
     return vec3(1.0, 1.0, polar_ratio(body));
 }
 
-// Disk-resolved photometry, in albedo-times-cosine units like Lambert.
-// Airless regoliths (Moon, Mercury) barely limb-darken: Lunar-Lambert with
-// McEwen's (1996) phase function L(alpha). Bodies with atmospheres follow
-// Minnaert's law mu0^k mu^(k-1): Mars k~0.75 (dust haze), Venus' cloud deck
-// and the giant planets k~0.8-0.9, which gives their visible limb darkening.
-float photometry(int body, float mu0, float mu, float phase_degrees) {
-    mu0 = max(mu0, 0.0);
-    mu = max(mu, 0.05);
-    if (body == 2 || body == 8) {
-        float a = phase_degrees;
-        float l = clamp(1.0 - 0.019 * a + 2.42e-4 * a * a - 1.46e-6 * a * a * a, 0.0, 1.0);
-        return l * 2.0 * mu0 / (mu0 + mu) + (1.0 - l) * mu0;
-    }
-    float k = body == 3 ? 0.75 : (body == 5 ? 0.80 : (body == 6 || body == 7 ? 0.85 : 0.90));
-    return pow(mu0, k) * pow(mu, k - 1.0);
-}
-
 // The oblate globe as a unit sphere in stretched coordinates; the miss
 // distance form keeps it exact from far away (flights between planets).
-float planet_intersection(vec3 camera, vec3 ray, vec3 axes) {
+// `edge`: how far outside the limb the ray passes (negative inside). A ray
+// that misses gives its closest point, so a pixel the limb crosses still
+// has a surface to shade and map gradients stay smooth across the edge.
+float planet_intersection(vec3 camera, vec3 ray, vec3 axes, out float edge) {
     vec3 origin = world_to_body(camera) / axes;
     vec3 direction = world_to_body(ray) / axes;
     float stretch = length(direction);
     direction /= stretch;
     float b = dot(origin, direction);
     vec3 miss = origin - direction * b;
-    float discriminant = surface_radius * surface_radius - dot(miss, miss);
-    if (discriminant < 0.0) return -1.0;
-    float root = sqrt(discriminant);
+    edge = length(miss) - surface_radius;
+    float root = sqrt(max(surface_radius * surface_radius - dot(miss, miss), 0.0));
     float near_hit = (-b - root) / stretch;
     return near_hit > 0.0 ? near_hit : (-b + root) / stretch;
+}
+
+// The surface normal with the body's relief on it (slopes east and north of
+// the globe's own normal, true to scale), in the world frame.
+vec3 relief_normal(vec3 normal, vec2 uv, vec2 planet_dx, vec2 planet_dy) {
+    vec3 up = world_to_body(normal);
+    vec3 east = vec3(-up.y, up.x, 0.0) / max(length(up.xy), 1.0e-4);
+    vec3 north = cross(up, east);
+    vec2 slope = textureGrad(planet_relief, uv, planet_dx, planet_dy).rg * 2.0 - 1.0;
+    return normalize(body_to_world(east * slope.x + north * slope.y + up * sqrt(max(1.0 - dot(slope, slope), 0.04))));
 }
 
 vec3 planet_textured(vec3 normal, vec2 uv, vec2 planet_dx, vec2 planet_dy, vec3 sun, vec3 ray, int body) {
@@ -145,48 +142,26 @@ vec3 planet_textured(vec3 normal, vec2 uv, vec2 planet_dx, vec2 planet_dy, vec3 
     // at the call site: dFdx/dFdy inside the disc branch below would be
     // undefined at silhouette quads (non-uniform participation). textureGrad
     // needs no derivatives itself, so fetching here stays well-defined.
-    // The ice giants are almost featureless: their maps' gradients are
-    // below what BC1 blocks can carry and show as streaks and squares, so
-    // Uranus is read four mips down and Neptune two.
-    float soften = body == 6 ? 16.0 : (body == 7 ? 4.0 : 1.0);
-    planet_dx *= soften;
-    planet_dy *= soften;
-    vec3 albedo = textureGrad(planet_texture, uv, planet_dx, planet_dy).rgb;
-    // The maps are display-stretched photographs (Mercury's averages twice
-    // its true reflectance): scale each to the body's real albedo, from
-    // its geometric albedo p (NASA) and its photometric law, A = p (2k + 1)
-    // / 2 for Minnaert's k (Lambert: 1.5 p), A = p for the Lommel-Seeliger
-    // regolith of Mercury (as the Moon's map is scaled, stars_textured.frag).
-    float map_mean = dot(map_whole_mean(planet_texture), vec3(0.2126, 0.7152, 0.0722));
-    float true_albedo = body == 1 ? 0.538 * 1.4 : body == 2 ? 0.142 : body == 3 ? 0.170 * 1.25
-        : body == 4 ? 0.499 * 1.4 : body == 5 ? 0.689 * 1.3 : body == 6 ? 0.488 * 1.35
-        : body == 7 ? 0.442 * 1.35 : 0.12;
-    albedo *= true_albedo / max(map_mean, 0.02);
-    if (body == 6 || body == 7) {
-        // The ice giants' true colours (Irwin et al. 2024, from Hubble STIS
-        // and MUSE spectra): both pale greenish-blue, Neptune a little
-        // bluer; Voyager's deep-blue Neptune was a contrast stretch. Keep
-        // half the map's banding about that colour.
-        vec3 mean = textureLod(planet_texture, uv, 12.0).rgb * (true_albedo / max(map_mean, 0.02));
-        float shade = dot(albedo, vec3(0.2126, 0.7152, 0.0722)) / max(dot(mean, vec3(0.2126, 0.7152, 0.0722)), 1.0e-3);
-        vec3 true_colour = body == 6 ? vec3(0.41, 0.63, 0.65) : vec3(0.31, 0.51, 0.67);
-        true_colour *= true_albedo / dot(true_colour, vec3(0.2126, 0.7152, 0.0722));
-        albedo = true_colour * mix(1.0, shade, 0.5);
-    }
-    if (body == 5) {
-        // Venus' cloud deck in visible light shows a percent or two of
-        // contrast (its markings are ultraviolet ones); the cloud map is
-        // contrast-stretched. Keep a fifth of its structure about its mean.
-        vec3 mean = textureLod(planet_texture, uv, 12.0).rgb * (true_albedo / max(map_mean, 0.02));
-        albedo = mix(mean, albedo, 0.2);
-    }
+    // The maps are photographs, stretched and tinted for display: each is
+    // scaled, channel by channel, to the planet's measured mean reflectance
+    // (body.rs `reflectance`), so its picture has the true colour and level
+    // and the map only says how that varies over the globe.
+    vec3 measured = bodies.drawn.colour.rgb * bodies.drawn.shape.z;
+    vec3 balance = measured / max(map_whole_mean(planet_texture), vec3(0.004));
+    vec3 albedo = textureGrad(planet_texture, uv, planet_dx, planet_dy).rgb * balance;
+    if (bodies.drawn.look.x < 0.5) albedo = measured;
+    // Venus' cloud deck in visible light shows a percent or two of contrast
+    // (its markings are ultraviolet ones); the cloud map is
+    // contrast-stretched. Keep a fifth of its structure about its mean.
+    if (body == 5) albedo = mix(measured, albedo, 0.2);
 
     // Solar response with a finite angular solar disk at the terminator.
     float sunlight = dot(normal, sun);
     float terminator_width = frame.celestial_sun_view.w;
     float day = smoothstep(-terminator_width, terminator_width, sunlight);
+    if (bodies.drawn.look.w > 0.5) sunlight = dot(relief_normal(normal, uv, planet_dx, planet_dy), sun);
     float phase_degrees = degrees(acos(clamp(dot(sun, -ray), -1.0, 1.0)));
-    float lit = photometry(body, sunlight, dot(normal, -ray), phase_degrees) * day;
+    vec3 lit = limb_photometry(bodies.drawn.limb.rgb, sunlight, dot(normal, -ray), phase_degrees) * day;
     // Unit: a white Lambertian surface under a zenith Sun at 1 AU is 1, as
     // for the Earth: Jupiter gets 1/27 of it, Neptune 1/900. The camera's
     // exposure (metered) adapts, as Voyager's and Cassini's did.
@@ -265,6 +240,7 @@ vec3 generic_body(vec3 normal, vec2 uv, vec2 planet_dx, vec2 planet_dy, vec3 sun
     float sunlight = dot(normal, sun);
     float terminator_width = frame.celestial_sun_view.w;
     float day = smoothstep(-terminator_width, terminator_width, sunlight);
+    if (bodies.drawn.look.w > 0.5) sunlight = dot(relief_normal(normal, uv, planet_dx, planet_dy), sun);
     float phase_degrees = degrees(acos(clamp(dot(sun, -ray), -1.0, 1.0)));
     float lit;
     if (bodies.drawn.look.y > 0.0) {
@@ -287,83 +263,37 @@ vec3 generic_body(vec3 normal, vec2 uv, vec2 planet_dx, vec2 planet_dy, vec3 sun
     return radiance;
 }
 
-// The Saturn ring alpha/colour, sampled as a flat annulus in the planet's
-// equatorial plane (z = 0 in world space, pole at +Z). Returns RGBA; the
-// alpha is zero when the ray misses the ring or the ring is behind the planet.
-vec4 saturn_ring_colour(vec3 ray, vec3 camera, float planet_distance) {
-    ray = world_to_body(ray);
-    camera = world_to_body(camera);
-    const float ring_inner = surface_radius * (74490.0 / 60268.0);
-    const float ring_outer = surface_radius * (140600.0 / 60268.0);
-    // Saturn's main rings are only tens of metres thick. At orbital display
-    // scales, a plane is both more accurate and cheaper than the former slab.
-    // Sampling coordinate + gradients in uniform control flow: the range gates
-    // below diverge at the ring silhouette, where implicit LOD (and fresh
-    // derivatives) would be undefined. u is radial (no wraparound), so no fold.
-    float hit = abs(ray.z) < 1.0e-7 ? -1.0 : -camera.z / ray.z;
-    vec3 ring_point = camera + ray * hit;
-    float ring_radius = length(ring_point.xy);
-    vec2 ring_uv = vec2((ring_radius - ring_inner) / (ring_outer - ring_inner), 0.5);
-    vec2 ring_dx = dFdx(ring_uv);
-    vec2 ring_dy = dFdy(ring_uv);
-    if (abs(ray.z) < 1.0e-7) return vec4(0.0);
-    if (hit <= 0.0 || (planet_distance > 0.0 && hit > planet_distance)) return vec4(0.0);
-    vec3 point = ring_point;
-    float radius = ring_radius;
-    if (radius < ring_inner || radius > ring_outer) return vec4(0.0);
-    vec4 ring = textureGrad(saturn_ring_texture, ring_uv, ring_dx, ring_dy);
-    vec3 sun = normalize(world_to_body(frame.sun_direction.xyz));
-    vec3 scaled_point = point / vec3(1.0, 1.0, 54364.0 / 60268.0);
-    vec3 scaled_sun = normalize(sun / vec3(1.0, 1.0, 54364.0 / 60268.0));
-    float projection = dot(scaled_point, scaled_sun);
-    float miss = length(scaled_point - scaled_sun * projection) - surface_radius;
-    float penumbra = max(length(point) * frame.celestial_sun_view.w, 1.0e-5);
-    float visibility = projection < 0.0 ? smoothstep(-penumbra, penumbra, miss) : 1.0;
-    // The texture (pipeline/saturn_rings.py): alpha the normal opacity from
-    // Voyager 2's PPS occultation, rgb the particles' albedo and colour.
-    // A layer of particles reflects like Lommel-Seeliger, mu0 / (mu0 + mu),
-    // on the Sun's side; seen from the other side only the light diffusing
-    // through it shows, mu0 / (mu - mu0) (e^-tau/mu - e^-tau/mu0): the thin
-    // C ring and Cassini Division glow and the dense B ring goes dark, as
-    // in Cassini's unlit-side views. Scaled so the B ring's I/F is ~0.55
-    // at low phase (Cassini ISS), with a sphere's phase law.
-    float mu0 = max(abs(sun.z), 1.0e-3);
-    float mu = max(abs(ray.z), 0.02);
-    float tau = -log(max(1.0 - ring.a, 0.005));
-    float phase = acos(clamp(dot(sun, -ray), -1.0, 1.0));
-    float phase_law = 0.85 * (sin(phase) + (3.14159265 - phase) * cos(phase)) / 3.14159265 + 0.15;
-    bool lit_side = (sun.z > 0.0) == (camera.z > 0.0);
-    float layer;
-    if (lit_side) {
-        layer = mu0 / (mu0 + mu) * (1.0 - exp(-tau * (1.0 / mu0 + 1.0 / mu)));
-    } else if (abs(mu - mu0) > 1.0e-3) {
-        layer = mu0 / (mu - mu0) * (exp(-tau / mu) - exp(-tau / mu0));
-    } else {
-        layer = tau / mu * exp(-tau / mu);
-    }
-    vec3 reflectance = ring.rgb * (1.83 * phase_law * max(layer, 0.0)) * visibility;
-    float opacity = 1.0 - exp(-tau / mu);
-    float edge = smoothstep(ring_inner, ring_inner + 0.001, radius)
-        * (1.0 - smoothstep(ring_outer - 0.001, ring_outer, radius));
+// Saturn's rings around the drawn globe: premultiplied light and opacity
+// (bodies.glsl `ring_layer`), and the distance along the ray.
+vec4 saturn_rings(vec3 ray, vec3 camera, float pixel_angle, out float ring_distance) {
+    vec3 origin = world_to_body(camera);
+    vec3 direction = world_to_body(ray);
+    ring_distance = abs(direction.z) < 1.0e-7 ? -1.0 : -origin.z / direction.z;
     float solar_au = frame.celestial_distances.x * (6378.137 / 149597870.7);
-    // Composited as mix(behind, colour, opacity): colour * opacity is the
-    // layer's own light.
-    return vec4(reflectance / max(opacity, 1.0e-3) / max(solar_au * solar_au, 1.0e-6), opacity * edge);
+    return ring_layer(saturn_ring_texture, origin, direction, normalize(world_to_body(frame.sun_direction.xyz)),
+        surface_radius, -1.0, solar_au, 54364.0 / 60268.0, pixel_angle);
 }
 
-// Sunlight left at a point of Saturn's globe (body frame) after the rings:
-// the slant path through the ring plane toward the Sun.
-float ring_shadow(vec3 point) {
+// Where the sunlight that reaches a point of Saturn's globe (body frame)
+// crosses the ring plane: distance from the axis (scene units), and how far
+// before the point (<= 0: it does not cross).
+vec2 ring_crossing(vec3 point, vec3 sun) {
+    float t = -point.z / (abs(sun.z) < 1.0e-5 ? 1.0e-5 : sun.z);
+    return vec2(length(point.xy + sun.xy * t), t);
+}
+
+// Sunlight left there after the rings: the slant path through them, blurred
+// by the Sun's own width and over the pixel (`reach`, in ring radius).
+float ring_shadow(vec2 crossing, float reach, vec3 sun) {
     const float ring_inner = surface_radius * (74490.0 / 60268.0);
     const float ring_outer = surface_radius * (140600.0 / 60268.0);
-    vec3 sun = normalize(world_to_body(frame.sun_direction.xyz));
-    if (abs(sun.z) < 1.0e-5) return 1.0;
-    float t = -point.z / sun.z;
-    if (t <= 0.0) return 1.0;
-    float radius = length(point.xy + sun.xy * t);
-    if (radius < ring_inner || radius > ring_outer) return 1.0;
-    float alpha = textureLod(saturn_ring_texture, vec2((radius - ring_inner) / (ring_outer - ring_inner), 0.5), 0.0).a;
-    return pow(max(1.0 - alpha, 0.0), 1.0 / max(abs(sun.z), 0.02));
+    if (crossing.y <= 0.0 || abs(sun.z) < 1.0e-5) return 1.0;
+    float blur = max(max(reach, 2.0 * frame.celestial_sun_view.w * crossing.y / abs(sun.z)), 1.0e-6);
+    float coverage = clamp((min(crossing.x + 0.5 * blur, ring_outer) - max(crossing.x - 0.5 * blur, ring_inner)) / blur, 0.0, 1.0);
+    if (coverage <= 0.0) return 1.0;
+    float share = (clamp(crossing.x, ring_inner, ring_outer) - ring_inner) / (ring_outer - ring_inner);
+    float alpha = textureLod(saturn_ring_texture, vec2(share, 0.5), ring_lod(saturn_ring_texture, blur / (ring_outer - ring_inner))).a;
+    return mix(1.0, pow(max(1.0 - alpha, 0.0), 1.0 / max(abs(sun.z), 0.02)), coverage);
 }
 
 // A thin haze around the drawn body (bodies.drawn.haze; Pluto's): single
@@ -375,7 +305,8 @@ float ring_shadow(vec3 point) {
 // shadow; a ray to the surface crosses tau0 / (mu + sqrt(H / 2 pi R)), lit
 // where the ground below is or the haze above it still sees the Sun.
 // Blue: optical depth as wavelength^-2 at 610, 550, 465 nm (its ~10 nm
-// monomers). rgb light, a the transmittance along the ray.
+// monomers). rgb light, a the transmittance along the ray. In the body's
+// frame stretched to a sphere, so the layer follows a flattened globe.
 vec4 haze(vec3 camera, vec3 ray, vec3 sun, float surface_t, vec3 surface_normal) {
     vec4 h = bodies.drawn.haze;
     float radius = surface_radius;
@@ -402,7 +333,7 @@ vec4 haze(vec3 camera, vec3 ray, vec3 sun, float surface_t, vec3 surface_normal)
     } else {
         // The ray must pass its closest point ahead of the camera.
         if (-b <= 0.0) return vec4(0.0, 0.0, 0.0, 1.0);
-        float height = r_min - radius;
+        float height = max(r_min - radius, 0.0);
         float fade = 1.0 - smoothstep(0.7 * top, top, height);
         float local = h.x * exp(-height / scale) * fade;
         column = local * grazing;
@@ -433,6 +364,65 @@ vec4 haze(vec3 camera, vec3 ray, vec3 sun, float surface_t, vec3 surface_normal)
     vec3 radiance = depth * (phase / 4.0) * lit * exp(-0.5 * depth - spectral * sun_path)
         / max(solar_au * solar_au, 1.0e-6);
     return vec4(radiance, exp(-column));
+}
+
+// A haze too deep to see through (Titan's), as the whole visible body: its
+// ground never shows. Marched from the top of the haze down to where it has
+// become opaque, each step lit as the limb law lights a globe there: at the
+// disc's centre that is the haze just above the ground, at the edge some
+// 200 km higher, and past the edge it thins into a bluish outer layer.
+// Sunlight scattered only once goes mostly forward: the bright ring Cassini
+// saw around Titan with the Sun behind it.
+vec4 deep_haze(vec3 camera, vec3 ray, vec3 sun) {
+    vec4 h = bodies.drawn.haze;
+    float scale = surface_radius * h.y;
+    float top = surface_radius * (1.0 + h.z);
+    float b = dot(camera, ray);
+    vec3 closest = camera - ray * b;
+    float r_min = length(closest);
+    if (-b <= 0.0 || r_min >= top) return vec4(0.0, 0.0, 0.0, 1.0);
+    // Along the ray from its closest point: in at the top, out at the top or
+    // on the ground.
+    float begin = -sqrt(top * top - r_min * r_min);
+    float end = r_min < surface_radius ? -sqrt(surface_radius * surface_radius - r_min * r_min) : -begin;
+    const int steps = 28;
+    float stride = (end - begin) / float(steps);
+    float grazing = sqrt(6.28318530718 / h.y);
+    float dip = sqrt(2.0 * h.y);
+    float g = h.w;
+    float phase = (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * dot(ray, sun), 1.5)
+        - (1.0 - g * g) / pow(1.0 + g * g + 2.0 * g, 1.5);
+    vec3 globe = bodies.drawn.colour.rgb * bodies.drawn.shape.z;
+    vec3 thin = vec3(0.72, 0.95, 1.7) * dot(globe, vec3(0.2126, 0.7152, 0.0722));
+    vec3 light = vec3(0.0);
+    float through = 1.0;
+    for (int i = 0; i < steps && through > 0.003; ++i) {
+        vec3 p = closest + ray * (begin + (float(i) + 0.5) * stride);
+        float r = length(p);
+        float height = r - surface_radius;
+        float vertical = h.x * exp(-height / scale) * (1.0 - smoothstep(0.7, 1.0, height / (surface_radius * h.z)));
+        float kept = exp(-vertical / scale * stride);
+        vec3 up = p / r;
+        float mu0 = dot(up, sun);
+        // Scattered many times: no sharp terminator, the light fades out over
+        // the dip of the horizon seen from a scale height up (10 degrees).
+        float soft = 0.5 * (mu0 + sqrt(mu0 * mu0 + 0.5 * dip * dip)) * smoothstep(-1.6 * dip, 0.5 * dip, mu0);
+        vec3 many = mix(thin, globe, smoothstep(0.004, 0.06, vertical))
+            * limb_photometry(bodies.drawn.limb.rgb, soft, dot(up, -ray), 0.0);
+        // Scattered once: what the haze (and the ground) toward the Sun lets by.
+        float lowest = mu0 >= 0.0 ? r : r * sqrt(max(1.0 - mu0 * mu0, 0.0));
+        float sunward = mu0 >= 0.0 ? vertical / (mu0 + 1.0 / grazing)
+            : (lowest <= surface_radius ? 1.0e3 : h.x * exp(-(lowest - surface_radius) / scale) * grazing);
+        vec3 once = mix(vec3(0.85, 0.95, 1.1), bodies.drawn.colour.rgb, 0.6) * (0.25 * phase * exp(-0.5 * sunward));
+        light += (many + once) * (through * (1.0 - kept));
+        through *= kept;
+    }
+    if (r_min < surface_radius) {
+        light /= max(1.0 - through, 0.05);
+        through = 0.0;
+    }
+    float solar_au = frame.celestial_distances.x * (6378.137 / 149597870.7);
+    return vec4(light / max(solar_au * solar_au, 1.0e-6), through);
 }
 
 vec4 meter_or_image(vec3 premultiplied, float alpha) {
@@ -472,13 +462,16 @@ void main() {
     float pixel_angle = max(length(dFdx(ray)), length(dFdy(ray)));
     if (body >= 1) {
         vec3 axes = body_axes(body);
-        float body_distance = planet_intersection(camera, ray, axes);
+        float edge;
+        float body_distance = planet_intersection(camera, ray, axes, edge);
+        // How much of the pixel the globe covers: its limb is a sharp edge.
+        float edge_width = max(length(vec2(dFdx(edge), dFdy(edge))), 1.0e-9);
+        float globe_coverage = body_distance > 0.0 ? clamp(0.5 - edge / edge_width, 0.0, 1.0) : 0.0;
         vec3 colour = vec3(0.0);
         float alpha = 0.0;
         // Equirect UV + wrap-folded gradients in uniform control flow (this
-        // `body >= 1` branch is push-constant-uniform). body_distance is
-        // garbage off-disc, but derivatives only need uniform participation,
-        // not valid values; the hit branch below diverges at the limb.
+        // `body >= 1` branch is push-constant-uniform); the hit branch below
+        // diverges at the limb.
         vec3 raw_normal = normalize(world_to_body(camera + ray * body_distance));
         float raw_lon = atan(raw_normal.y, raw_normal.x);
         vec2 planet_uv = vec2(0.5 + raw_lon / 6.28318530718,
@@ -487,7 +480,14 @@ void main() {
         vec2 planet_dy = dFdy(planet_uv);
         planet_dx.x -= floor(planet_dx.x + 0.5);
         planet_dy.x -= floor(planet_dy.x + 0.5);
-        if (body_distance > 0.0) {
+        vec3 sun_in_body = normalize(world_to_body(sun));
+        vec2 crossing = vec2(0.0);
+        float crossing_reach = 0.0;
+        if (body == 4) {
+            crossing = ring_crossing(world_to_body(camera + ray * body_distance), sun_in_body);
+            crossing_reach = length(vec2(dFdx(crossing.x), dFdy(crossing.x)));
+        }
+        if (globe_coverage > 0.0) {
             vec3 body_point = world_to_body(camera + ray * body_distance);
             vec3 body_normal = normalize(body_to_world(body_point / (axes * axes)));
             vec3 surface = camera + ray * body_distance;
@@ -506,37 +506,51 @@ void main() {
                         * (bodies.drawn.shine.w * max(dot(body_normal, bodies.drawn.shine.xyz), 0.0));
                 }
             }
-            if (body == 4) colour *= ring_shadow(body_point);
+            if (body == 4) colour *= ring_shadow(crossing, crossing_reach, sun_in_body);
             // Moons crossing the disc (Io in front of Jupiter beside its
             // shadow), nearer than the globe.
             colour = bodies_in_front(colour, ray, pixel_angle, body_distance);
-            alpha = 1.0;
+            alpha = globe_coverage;
         }
         // Saturn's ring composites over the planet (and shows alone where the
         // disk is absent), with correct front/back occlusion against the globe.
         if (body == 4) {
-            vec4 ring = saturn_ring_colour(ray, camera, body_distance);
+            float ring_distance;
+            vec4 ring = saturn_rings(ray, camera, pixel_angle, ring_distance);
             if (ring.a > 0.0) {
-                if (alpha > 0.0) {
-                    colour = mix(colour, ring.rgb, ring.a);
-                } else {
-                    colour = ring.rgb;
-                    alpha = ring.a;
-                }
+                bool in_front = alpha <= 0.0 || ring_distance < body_distance;
+                vec3 light = in_front ? ring.rgb + colour * alpha * (1.0 - ring.a) : colour * alpha + ring.rgb * (1.0 - alpha);
+                alpha += ring.a * (1.0 - alpha);
+                colour = light / alpha;
             }
         }
-        // Pluto's haze, over the globe and beyond its limb: its light adds,
-        // and it dims the surface and stars behind it a little.
-        if (body >= 9 && bodies.drawn.haze.x > 0.0) {
-            vec3 hit_normal = alpha > 0.0 ? normalize(camera + ray * body_distance) : vec3(0.0, 0.0, 1.0);
-            vec4 layer = haze(camera, ray, sun, alpha > 0.0 ? body_distance : -1.0, hit_normal);
-            float behind = (1.0 - alpha) * layer.a;
-            vec3 premultiplied = colour * alpha * layer.a + layer.rgb;
+        // The haze of an atmosphere, over the globe and beyond its limb: its
+        // light adds, and it dims the surface and stars behind it a little.
+        if (bodies.drawn.haze.x > 0.0) {
+            vec3 round_camera = world_to_body(camera) / axes;
+            vec3 round_ray = normalize(world_to_body(ray) / axes);
+            vec4 beyond = vec4(0.0, 0.0, 0.0, 1.0);
+            vec4 over = vec4(0.0, 0.0, 0.0, 1.0);
+            if (bodies.drawn.haze.x > 1.0) {
+                // The eclipses of its planet reach the haze as the ground.
+                beyond = deep_haze(round_camera, round_ray, sun_in_body);
+                beyond.rgb *= occluder_visibility(camera + ray * body_distance, sun);
+                alpha = 0.0;
+            } else {
+                if (alpha < 1.0) beyond = haze(round_camera, round_ray, sun_in_body, -1.0, vec3(0.0, 0.0, 1.0));
+                if (alpha > 0.0) {
+                    vec3 hit_normal = normalize(world_to_body(camera + ray * body_distance) / axes);
+                    over = haze(round_camera, round_ray, sun_in_body, body_distance, hit_normal);
+                }
+            }
+            // The limb pixel: part globe under haze, part haze over the sky.
+            vec3 light = alpha * (colour * over.a + over.rgb) + (1.0 - alpha) * beyond.rgb;
+            float behind = (1.0 - alpha) * beyond.a;
             float covered = 1.0 - behind;
-            if (covered <= 0.0 && dot(layer.rgb, vec3(1.0)) <= 0.0) {
+            if (covered <= 0.0 && dot(light, vec3(1.0)) <= 0.0) {
                 discard;
             }
-            out_color = meter_or_image(premultiplied, max(covered, 1.0e-6));
+            out_color = meter_or_image(light, max(covered, 1.0e-6));
             out_transmittance = vec4(vec3(behind), 1.0);
             return;
         }

@@ -152,6 +152,54 @@ def test_chroma_compression_keeps_the_mean_and_shrinks_the_swing():
     assert out[:, :, 1].max() == 1.0
 
 
+def test_a_white_surface_is_white_and_a_methane_line_is_narrow():
+    # Every band 1: white. The 619 nm band alone darkens red by a little,
+    # not by the half a straight line to its neighbours would take.
+    bands = [467, 547, body_maps.METHANE_NM, 657]
+    matrix = body_maps.band_matrix(bands)
+    assert np.allclose(matrix @ np.ones(4), 1.0, atol=0.02)
+    absorbed = matrix @ np.array([1.0, 1.0, 0.0, 1.0])
+    assert 0.65 < absorbed[0] < 0.9 and absorbed[2] > 0.99
+
+
+def test_planetographic_rows_move_toward_the_equator():
+    # A belt at 40 degrees planetographic on Jupiter is at 36.3 centric.
+    height = 1800
+    rows = 90.0 - (np.arange(height) + 0.5) * 180.0 / height
+    source = np.exp(-0.5 * ((rows - 40.0) / 1.0) ** 2)[:, None].repeat(4, axis=1).astype(np.float32)
+    polar = body_maps.PLANETOGRAPHIC["jupiter"]
+    moved = body_maps.to_planetocentric(source, polar)
+    expected = np.degrees(np.arctan(np.tan(np.radians(40.0)) * polar ** 2))
+    assert abs(rows[int(np.argmax(moved[:, 0]))] - expected) < 0.15
+    assert abs(expected - 36.3) < 0.1
+
+
+def test_an_unimaged_side_continues_the_ground_beside_it():
+    # South imaged: bright on the west half, dark on the east.
+    width, height = 2048, 1024
+    linear = np.full((height, width), 0.3, dtype=np.float32)
+    linear[height // 2:, :width // 2] = 0.4
+    linear[height // 2:, width // 2:] = 0.2
+    imaged = np.zeros((height, width), dtype=bool)
+    imaged[height // 2:] = True
+    out = body_maps.ease_unimaged(linear, imaged)
+    west, east = out[:, 400:600].mean(axis=1), out[:, 1400:1600].mean(axis=1)
+    assert np.abs(np.diff(west)).max() < 0.01 and np.abs(np.diff(east)).max() < 0.01   # no line
+    edge = height // 2 - 8
+    assert west[edge] > 0.36 and east[edge] < 0.24
+    assert np.allclose(out[-300:, 400:600], 0.4)                                       # what was seen stays
+
+
+def test_a_spot_takes_its_measured_colour_and_nothing_else_changes():
+    linear = np.full((360, 720, 3), 0.4, dtype=np.float32)
+    linear[200:220, 600:620] *= 1.05
+    out = body_maps.match_spot(linear, [1.0, 0.8, 0.5], (-20.0, 125.5, 6.0, 10.0))
+    row, column = round((90 + 20) * 2), round((125.5 + 180) * 2)
+    core = out[row - 3:row + 3, column - 5:column + 5].mean(axis=(0, 1))
+    assert np.allclose(core / 0.4, [1.0, 0.8, 0.5], atol=0.06)
+    assert np.array_equal(out[:, :500], linear[:, :500]) and np.array_equal(out[:180], linear[:180])
+
+
 def load_tests(loader, tests, pattern):
     """Let `python -m unittest` run this module's pytest-style functions."""
     import inspect

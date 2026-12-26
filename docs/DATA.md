@@ -10,7 +10,31 @@ writes (`$EARTH_NATIVE_DATA_DIR`, else `$XDG_DATA_HOME/earth-native`, else
 `~/.local/share/earth-native`), also when the textures come from a system
 prefix; `$EARTH_NATIVE_WEATHER_MANIFEST` overrides it.
 
-## Contents (8K build, ≈ 250 MB on disk)
+## The ready-made sets
+
+`earth-native data` (`src/packs.rs`) fetches them from the release `data-1`:
+
+| Set | Size | What it holds |
+| --- | --- | --- |
+| `base` | 0.2 GB | needed by the others: the Earth at 5 km, the Moon, the stars, places, small worlds |
+| `earth` | 5.1 GB | the Earth at 0.3 km with its lights, relief and clouds, and the max-realism look |
+| `planets` | 0.7 GB | Mercury, Mars, Jupiter, Pluto and 15 moons and small worlds at full resolution |
+| `light` | 0.5 GB | instead of `earth` and `planets`: the Earth at 1.2 km, the other worlds at 4K |
+
+```sh
+earth-native data                   # what is here and what is not
+earth-native data get [SET...]      # fetch (alone: base, earth and planets); a stopped download goes on where it was
+earth-native data check [SET...]    # compare every byte with what was released
+```
+
+The list of files, with the SHA-256 of each, is compiled into the program (`assets/data-manifest.json`), so a program
+only takes the textures it was made for. The files are packed without loss and are read packed: virtual textures
+(`.earthvt`) hold each tile compressed by itself, flat maps (`.zst`) are zstd in pieces that can be read one by one.
+Unpacked they are 27 GB; the pictures drawn from the two are identical to the pixel. `tools/package-data` makes the sets.
+
+A map whose files are missing is left out: the renderer then draws from the next coarser one, down to plain colours.
+
+## Contents of a texture set
 
 | File | Format | Source |
 | --- | --- | --- |
@@ -21,8 +45,10 @@ prefix; `$EARTH_NATIVE_WEATHER_MANIFEST` overrides it.
 | `moon.bc1` | BC1 sRGB 4096×2048, or 8192×4096 from `pipeline/moon_kit.py` | NASA SVS CGI Moon Kit (LRO WAC colour) |
 | `moon-relief.bc5` | BC5 8192×4096: LOLA unit normals, east/north as 0.5 + 0.5 n (optional) | NASA SVS CGI Moon Kit, `ldem_64_uint.tif` (LOLA, 64 px/°), area-averaged |
 | `moon-height.bc4` | BC4 4096×2048: LOLA heights, (h + 9.5 km) / 21 km (optional; terminator shadows) | same |
-| `mercury.bc1`, `mars.bc1`, `jupiter.bc1` | BC1 sRGB 16384×8192 | `pipeline/body_maps.py`: MESSENGER MDIS 250 m, Viking 925 m, Björn Jónsson's Cassini + Juno map |
-| `venus.bc1`, `saturn.bc1`, `uranus.bc1`, `neptune.bc1` | BC1 sRGB, 4K/2K | Solar System Scope (CC BY 4.0) |
+| `mercury.bc1`, `mars.bc1`, `jupiter.bc1` | BC1 sRGB 16384×8192 | `pipeline/body_maps.py`: MESSENGER MDIS 250 m, Viking 925 m, Björn Jónsson's Cassini + Juno map with Hubble's colours |
+| `mars-relief.bc5` | BC5 unit normals | MOLA topography, 32 px/° (`pipeline/planet_kit.py`) |
+| `saturn.bgra`, `uranus.bgra`, `neptune.bgra` | BGRA sRGB, 2048 and 1024 wide | Hubble's OPAL maps of 2026 (`pipeline/planet_kit.py`, below) |
+| `venus.bc1` | BC1 sRGB, 4K | Solar System Scope (CC BY 4.0) |
 | `saturn-ring.bgra` | radial strip, 74 490-140 600 km | Voyager 2 PPS occultation optical depth (NASA PDS VG_2801, `pipeline/saturn_rings.py`), particle albedo by ring |
 | `stars.bc1` | BC1 sRGB 16384×8192, full mips | NASA SVS Deep Star Maps 2020 (16K HDR) |
 | `ephemeris.bin` | 13 MB: 466 moons and small bodies, 2024-07 to 2030-07 | JPL Horizons via `pipeline/ephemeris_kit.py` (see PHYSICS.md) |
@@ -45,19 +71,25 @@ its mip chain reaches the whole-map mean the renderer calibrates by): USGS
 Astrogeology global mosaics for Phobos (Viking, DLR control), Io
 (Galileo/Voyager colour merge), Ganymede, Callisto, Enceladus, Tethys, Dione,
 Rhea, Iapetus (Cassini), Triton (Voyager 2), Pluto and Charon (New Horizons),
-Ceres and Vesta (Dawn), Mars (Viking) and Mercury (MESSENGER);
-Björn Jónsson's maps of Europa (20000×10000, colour matched image by image,
-so without the USGS mosaic's rectangles; hosted by The Planetary Society) and
-Jupiter (Cassini with Juno's poles); NASA Photojournal Cassini maps of Mimas
+Ceres and Vesta (Dawn), Europa (Voyager and Galileo), Mars (Viking) and
+Mercury (MESSENGER); Björn Jónsson's map of
+Jupiter (Cassini with Juno's poles; hosted by The Planetary Society); NASA Photojournal Cassini maps of Mimas
 (PIA17214; the DLR basemap is the same size) and Phoebe (PIA07775, cropped
 from its figure by the axis ticks); NASA 3D Resources (USGS) maps of Deimos
 and of Miranda, Ariel, Umbriel, Titania and Oberon (1440 px wide, the best
-published), of which Voyager 2 saw only the southern hemispheres (the rest
-is shown at the imaged mean: unknown, and in 2026 the sunlit side).
+published), of which Voyager 2 saw only the southern hemispheres. The rest
+continues the brightness at the edge of what was seen, without any detail:
+nobody has photographed it, and since 2007 it is the side the Sun lights, so
+these moons look plain.
+
+Most of the USGS mosaics store reflectance as it is, not sRGB (`LINEAR_DN`):
+between the brightest and the darkest tenth of Enceladus lies a factor 1.7,
+where reading it as sRGB made it 3.0. Jupiter's map is linear too, and its rows
+are planetographic latitude, up to 3.8° from where the renderer wants them.
 
 Colour over a sharper brightness map, as a smooth ratio: New Horizons MVIC
 global colour mosaics (NASA PDS, `nh_derived`) for Pluto and Charon, Björn
-Jónsson's Galileo/Voyager colour for Ganymede and Callisto (the USGS colour
+Jónsson's Galileo/Voyager colour for Europa, Ganymede and Callisto (the USGS colour
 Ganymede has visible grey polar patches), Solar System Scope's for Mercury
 and Mars (the Viking mosaic's own colour has navy-blue dark regions; that
 map's bright/dark contrast is reduced to 0.3 in log ratio, close to the real
@@ -66,6 +98,16 @@ Pluto and Charon were imaged sharply on one hemisphere only: 235 m/px at
 best and about 30 km/px on the far side, which no spacecraft has seen better.
 The far side keeps exactly that data; only the edge where the sharp images
 stop is eased over ~100 km.
+
+**The giant planets as Hubble measured them** (`pipeline/planet_kit.py`). The
+OPAL programme publishes calibrated reflectance maps of the outer planets every
+year in narrow bands. Their colour is computed, not chosen: the spectrum of each
+pixel times sunlight, through the CIE 1931 observer to linear sRGB, with
+sunlight as white. Saturn, Uranus and Neptune are drawn from the maps of 2026.
+Jupiter keeps the detail of the Cassini and Juno map, while each latitude takes the
+colour and level of Hubble's map of 2025, and so does the Great Red Spot, which was
+much paler in 2000 than it is now. Latitudes in winter night, or behind Saturn's
+rings, take the mean of the map a year before, or of the nearest latitude seen.
 
 Each map is rolled to 0° east in the middle by its label's centre longitude,
 checked by surveyed features (USGS Gazetteer: Pele, Herschel, Occator, Wunda,
@@ -85,7 +127,7 @@ pinwheel.
 ## High-resolution Earth (500 m)
 
 When present, these replace the 8K Earth maps (`src/data_dir.rs` finds them
-in the data directory). They are baked offline by `tools/earth-bake`
+in the data directory). The set `earth` brings them ready-made. They are baked offline by `tools/earth-bake`
 (Rust, ISPC BC7/BC4/BC5 encoders):
 
 | File | Format | Source |
@@ -201,8 +243,8 @@ Sources: the Blue Marble NG "world" tiles
 (`world.2004MM.3x21600x21600.{A1..D2}.png`, NASA Visible Earth, one record
 per month), the Black Marble 2016 gray tiles
 (`BlackMarble_2016_{A1..D2}_geo_gray.tif`, Earth Observatory record 144897)
-and the GEBCO 2026 grid. None of this is in the release packs: a month is
-~1.5-2 GB of PNG in and ~3 GB out.
+and the GEBCO 2026 grid. The set `earth` holds the Sentinel-2 map, the measured lights, the relief and the clouds; the
+monthly Blue Marble maps are not in the release (a month is ~1.5-2 GB of PNG in and ~3 GB out).
 
 Put the virtual textures in `<data dir>/vt/` (or the texture set itself) and
 the `.bc4`/`.bc5` files, with their `.json` sidecars, in the active texture
@@ -210,7 +252,7 @@ set, next to the 8K maps they replace. The renderer loads the current
 month's virtual texture, else the nearest baked month; `earth-native status`
 reports its page cache as `vt_vram_mb`.
 
-## Rebuilding the pack
+## Rebuilding the 8K maps
 
 ```sh
 python3 -m venv .venv && . .venv/bin/activate
@@ -391,16 +433,20 @@ two offline assets under `<data dir>/unreal/`:
   tail at startup (`src/cloud_detail_tile.rs`) and drawn where a pixel is finer
   than the map's 0.6 km; smaller maps do without it.
 - `unreal/unreal-aux.bgra` (+ `.json`): vertically split linear BGRA atlas
-  (top half: 4 cloud-formation masks; bottom half: R desert weight, G land mask,
-  B diffused city glow, A city cores).
+  (top half: 4 cloud-formation masks; bottom half: R how much cloud a place may
+  have, from MODIS's cloud climatology, G land mask, B diffused city glow, A city cores).
 
-Build them directly from your already-installed free NASA / release texture
-pack in a couple of seconds:
+The sets `earth` and `light` bring both. They are made from the unpacked maps above, in a minute and a half:
 
 ```sh
-python3 ~/.local/share/earth-native/pipeline/unreal_pack.py --from-data ~/.local/share/earth-native
-earth-native clouds unreal
+python3 pipeline/unreal_pack.py --from-data <data dir>
 ```
+
+This look lays the cloud map over the globe four times, twice over, so the map must continue across
+its own edges. NASA's does not: it has no cloud within 15-20° of the poles, and at 180° two different
+days touch. `pipeline/tileable_clouds.py` makes it tile with NASA's own clouds at their own size: it keeps the
+rows from 56° N to 40° S, lays the map's middle over the poles, turned, and joins the pieces along the paths
+where they differ least and the sky is clearest.
 
 If you own a higher-resolution equirectangular cloud map (for example, an
 exported 32K `IncredibleEarth80K` cloud texture — third-party commercial assets

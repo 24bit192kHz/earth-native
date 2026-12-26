@@ -7,7 +7,9 @@ Writes the two textures read by `earth-native clouds unreal`:
     streaming at runtime).
   - `<out>/unreal-aux.bgra` (+ `.json`): 2048x2048 linear BGRA atlas whose top
     half holds 4 cloud-formation masks and whose bottom half holds
-    R=desert weight, G=land mask, B=diffused city glow, A=city cores.
+    R=how much cloud a place may have (from NASA MODIS's cloud climatology:
+    none over the great deserts), G=land mask, B=diffused city glow, A=city
+    cores.
 
 Two workflows are supported:
   1. Free NASA / release pack (works on any earth-native install):
@@ -21,7 +23,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import sys
 from pathlib import Path
 
@@ -30,11 +31,12 @@ from PIL import Image, ImageFilter
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bcn  # noqa: E402
+import tileable_clouds  # noqa: E402
 
 Image.MAX_IMAGE_PIXELS = None
 
-AUX_WIDTH = 2048
-AUX_HALF_HEIGHT = 1024
+AUX_WIDTH = 4096
+AUX_HALF_HEIGHT = 2048
 AUX_HEIGHT = AUX_HALF_HEIGHT * 2
 
 
@@ -118,18 +120,39 @@ def _load_city_masks(tex_dir: Path, width: int, height: int) -> tuple[np.ndarray
     return zeros, zeros
 
 
-def _smooth_formation_masks(width: int, height: int) -> np.ndarray:
-    """Deterministic multi-band cloud-formation weights matching M_Clouds layout."""
-    y = np.linspace(0.0, 2.0 * np.pi, height, endpoint=False, dtype=np.float32)[:, None]
-    x = np.linspace(0.0, 2.0 * np.pi, width, endpoint=False, dtype=np.float32)[None, :]
-    wave1 = 0.5 + 0.5 * np.sin(2.0 * x + 0.7 * np.sin(3.0 * y)) * np.cos(2.0 * y - 0.5)
-    wave2 = 0.5 + 0.5 * np.cos(3.0 * x - 0.8 * np.cos(2.0 * y)) * np.sin(3.0 * y + 0.9)
-    r = np.clip(0.55 + 0.35 * wave1, 0.0, 1.0)
-    g = np.clip(0.50 + 0.35 * wave2, 0.0, 1.0)
-    b = np.clip(0.28 + 0.25 * (wave1 * wave2), 0.0, 1.0)
-    a = np.clip(0.08 + 0.14 * (1.0 - wave1) * wave2, 0.0, 1.0)
-    rgba = np.stack([r, g, b, a], axis=-1)
-    return np.round(rgba * 255.0).astype(np.uint8)
+def _formation_masks(width: int, height: int) -> np.ndarray:
+    """How much of each of the three cloud layers forms where, as slow fractal
+    variation: wide cells with structure down to a few texels, seamless in
+    longitude and clamped at the poles, the same on every machine. The layers'
+    means and spreads: 0.60 +- 0.12, 0.74 +- 0.09, 0.30 +- 0.05, 0.12 +- 0.07."""
+    rng = np.random.default_rng(80)
+    # Periodic over twice the height, of which the upper half is used.
+    fy = np.fft.fftfreq(2 * height)[:, None] * 2 * height
+    fx = np.fft.rfftfreq(width)[None, :] * width
+    channels = []
+    # Clouds are drawn out east to west; the last layer's cells are wider.
+    for mean, spread, widest in ((0.60, 0.12, 18.0), (0.74, 0.09, 26.0), (0.30, 0.05, 12.0), (0.12, 0.07, 9.0)):
+        k = np.hypot(fx, 0.6 * fy)
+        amplitude = np.where(k > 0.0, (1.0 + (k / widest) ** 2) ** -0.95, 0.0)
+        phase = np.exp(2j * np.pi * rng.random(k.shape))
+        noise = np.fft.irfft2(amplitude * phase, s=(2 * height, width))[:height]
+        channels.append(np.clip(mean + spread * (noise - noise.mean()) / noise.std(), 0.0, 1.0))
+    return np.round(np.stack(channels, axis=-1) * 255.0).astype(np.uint8)
+
+
+def _cloudiness(data_dir: Path, width: int, height: int) -> np.ndarray:
+    """How much cloud a place may have, 0 over the great deserts: the year's
+    mean cloud fraction that NASA's MODIS measured (cloud_climatology.py),
+    none below 0.18, all from 0.50. Everywhere all without that file."""
+    path = data_dir / "climate" / "clouds-monthly.u8"
+    try:
+        meta = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+        months = np.fromfile(path, dtype=np.uint8).reshape(meta["months"], meta["height"], meta["width"])
+    except (OSError, ValueError, KeyError):
+        return np.full((height, width), 255, dtype=np.uint8)
+    share = np.clip((months.mean(axis=0) / 255.0 - 0.18) / 0.32, 0.0, 1.0)
+    weight = (255.0 * share * share * (3.0 - 2.0 * share)).astype(np.float32)
+    return np.asarray(Image.fromarray(weight).resize((width, height), Image.Resampling.BICUBIC)).clip(0, 255).round().astype(np.uint8)
 
 
 def _load_rgba_image(path: Path, width: int, height: int) -> np.ndarray:
@@ -174,24 +197,53 @@ def _bake_clouds_from_image(image_path: Path, out_dir: Path) -> Path:
     return dst
 
 
-def _copy_clouds_from_data(tex_dir: Path, out_dir: Path) -> Path:
+def _bc4_level(path: Path, level: dict) -> np.ndarray:
+    """One mip of a BC4 texture, decoded a few rows at a time."""
+    w, h = level["width"], level["height"]
+    raw = np.memmap(path, dtype=np.uint8, mode="r", offset=level["byte_offset"], shape=(w * h // 2,))
+    out = np.empty((h, w), dtype=np.uint8)
+    for y in range(0, h, 512):
+        rows = min(512, h - y)
+        out[y : y + rows] = bcn.decode_bc4(raw[y * w // 2 : (y + rows) * w // 2].tobytes(), w, rows)
+    return out
+
+
+def _tileable_clouds_from_data(tex_dir: Path, out_dir: Path) -> Path:
+    """The installed NASA cloud map, made to tile as this look needs
+    (tileable_clouds.py). At 32768x16384 a minute and a half and 2 GB of memory."""
     for name in ("clouds.bc4", "clouds-tail.bc4"):
-        src = tex_dir / name
-        src_json = Path(f"{src}.json")
+        src, src_json = tex_dir / name, tex_dir / f"{name}.json"
         if src.is_file() and src_json.is_file():
-            dst = out_dir / "unreal-clouds.bc4"
-            out_dir.mkdir(parents=True, exist_ok=True)
-            tmp = dst.with_suffix(".bc4.tmp")
-            shutil.copy2(src, tmp)
-            os.replace(tmp, dst)
-            meta = json.loads(src_json.read_text(encoding="utf-8"))
-            meta["color_space"] = "linear"
-            meta["layout"] = "equirectangular"
-            _atomic_write_json(Path(f"{dst}.json"), meta)
-            return dst
-    raise FileNotFoundError(
-        f"no clouds.bc4 or clouds-tail.bc4 found under {tex_dir}; pass --clouds <image> instead"
-    )
+            break
+    else:
+        raise FileNotFoundError(
+            f"no clouds.bc4 or clouds-tail.bc4 found under {tex_dir}; pass --clouds <image> instead"
+        )
+    meta = json.loads(src_json.read_text(encoding="utf-8"))
+    level = tileable_clouds.tileable(_bc4_level(src, meta["mips"][0]))
+    dst = out_dir / "unreal-clouds.bc4"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(".bc4.tmp")
+    with tmp.open("wb") as file:
+        for i, mip in enumerate(meta["mips"]):
+            if i:
+                h, w = level.shape
+                half = np.empty((h // 2, w // 2), dtype=np.uint8)
+                for y in range(0, h, 1024):
+                    part = level[y : y + 1024].astype(np.uint16)
+                    half[y // 2 : (y + part.shape[0]) // 2] = (
+                        part[0::2, 0::2] + part[0::2, 1::2] + part[1::2, 0::2] + part[1::2, 1::2] + 2
+                    ) >> 2
+                level = half
+            if level.shape != (mip["height"], mip["width"]) or file.tell() != mip["byte_offset"]:
+                raise ValueError(f"{src_json} lists its mips in another order")
+            for y in range(0, level.shape[0], 512):
+                file.write(bcn.encode_bc4(level[y : y + 512]))
+    os.replace(tmp, dst)
+    meta["color_space"] = "linear"
+    meta["layout"] = "equirectangular"
+    _atomic_write_json(Path(f"{dst}.json"), meta)
+    return dst
 
 
 def build_pack(
@@ -210,17 +262,17 @@ def build_pack(
         clouds_dst = _bake_clouds_from_image(clouds_image, out_dir)
     else:
         assert tex_dir is not None
-        clouds_dst = _copy_clouds_from_data(tex_dir, out_dir)
+        clouds_dst = _tileable_clouds_from_data(tex_dir, out_dir)
 
     if masks_image is not None:
         top_rgba = _load_rgba_image(masks_image, AUX_WIDTH, AUX_HALF_HEIGHT)
     else:
-        top_rgba = _smooth_formation_masks(AUX_WIDTH, AUX_HALF_HEIGHT)
+        top_rgba = _formation_masks(AUX_WIDTH, AUX_HALF_HEIGHT)
 
     if aux_image is not None:
         bot_rgba = _load_rgba_image(aux_image, AUX_WIDTH, AUX_HALF_HEIGHT)
     else:
-        desert = np.full((AUX_HALF_HEIGHT, AUX_WIDTH), 255, dtype=np.uint8)
+        desert = _cloudiness(from_data or Path(), AUX_WIDTH, AUX_HALF_HEIGHT)
         if tex_dir is not None:
             land = _load_land_mask(tex_dir, AUX_WIDTH, AUX_HALF_HEIGHT)
             city_glow, city_core = _load_city_masks(tex_dir, AUX_WIDTH, AUX_HALF_HEIGHT)

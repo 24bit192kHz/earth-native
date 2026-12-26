@@ -27,6 +27,8 @@ mod ground_today;
 mod earthvt;
 mod ipc;
 mod orbit;
+mod packed_file;
+mod packs;
 mod pck;
 mod photometry;
 mod places;
@@ -243,16 +245,46 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", ipc::request(request)?);
             Ok(())
         }
+        "data" => packs::run(args.collect()),
         "serve" => {
             let debug = parse_debug_flag(&mut args)?;
             serve(debug)
+        }
+        "help" | "--help" | "-h" => {
+            println!("{HELP}");
+            Ok(())
+        }
+        "version" | "--version" | "-V" => {
+            println!("earth-native {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
         }
         _ => usage(),
     }
 }
 
+const HELP: &str = "\
+earth-native: the live Earth, and every other world, as the desktop background
+
+  start | stop | restart       the wallpaper itself
+  status                       what is shown, frame rate, age of the data
+  control [MONITOR]            take a monitor: drag, scroll, W/A/S/D, C, Esc to leave
+  body NAME [instant]          fly to a planet, moon, dwarf planet or the Sun
+  camera live | globe | next   the ISS window, the whole globe, or the other one
+  camera aurora | moon | artemis | reset | zoom in | zoom out
+  camera iss HEADING PITCH|auto [FOV]
+  camera pov LAT LON ALT_KM HEADING PITCH|auto [FOV]
+  camera YAW PITCH DISTANCE
+  clouds [live | max | toggle] today's clouds, or the maximum-realism look
+  time live | show | unix SECONDS
+  data [get | check | remove] [SET...]   the texture sets: base, earth, planets
+  capture_frame                a picture of every monitor, as shown
+  --version, --help
+
+For scripts: start --debug, serve [--debug], weather reload,
+celestial show|freeze|live|sun YAW PITCH|moon YAW PITCH, validate-bundle FILE";
+
 fn usage() -> Result<(), Box<dyn std::error::Error>> {
-    Err("usage: earth-native {start [--debug]|stop|restart [--debug]|control [MONITOR]|body {earth|moon|mercury|venus|mars|jupiter|saturn|uranus|neptune} [instant]|status|capture_frame|clouds [live|unreal|max|toggle]|camera {live|globe|next|aurora|reset|zoom {in|out}|iss HEADING PITCH|auto FOV|pov LAT LON ALT_KM HEADING PITCH|auto [FOV]|moon [YAW PITCH MOON_RADII]|artemis [earth] [HEADING PITCH FOV]|YAW PITCH DISTANCE}|validate-bundle MANIFEST.json|celestial {show|freeze|sun YAW PITCH|moon YAW PITCH|live}|time {show|unix SECONDS|live}|serve [--debug]}".into())
+    Err("no such command; earth-native --help lists them".into())
 }
 
 fn parse_debug_flag(
@@ -299,7 +331,7 @@ fn serve(debug_screenshots: bool) -> Result<(), Box<dyn std::error::Error>> {
     match data_dir::configure_environment() {
         Some(textures) => eprintln!("earth-native: textures={}", textures.display()),
         None if env::var_os("EARTH_NATIVE_NASA_DATA").is_none() => eprintln!(
-            "earth-native: no texture pack found (see README: install the release data or run pipeline/data_pipeline.py build); using procedural fallback"
+            "earth-native: no textures yet: fetch them with `earth-native data get` (or `data get base` for the small set); using procedural fallback"
         ),
         None => {}
     }

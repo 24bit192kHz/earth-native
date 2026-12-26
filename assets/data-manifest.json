@@ -1,0 +1,1141 @@
+{
+ "url": "https://github.com/24bit192kHz/earth-native/releases/download/data-1",
+ "sets": [
+  {
+   "name": "base",
+   "about": "needed by the others: the Earth at 5 km, the Moon, the stars, places, small worlds",
+   "files": [
+    {
+     "path": "textures/day-east.bc3.zst",
+     "parts": [
+      {
+       "asset": "day-east.bc3.zst",
+       "bytes": 6484873,
+       "sha256": "d54d84e0d707f3e0112626c1ec278c81af1ec6dca9ab7696fc256a061734a407"
+      }
+     ]
+    },
+    {
+     "path": "textures/day-east.bc3.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":4096,\"row_stride_bytes\":16384,\"payload_bytes\":22369616,\"pixel_format\":\"bc3\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/day-east\",\"source_width\":4096,\"source_height\":4096,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":4096,\"height\":4096},{\"byte_offset\":16777216,\"width\":2048,\"height\":2048},{\"byte_offset\":20971520,\"width\":1024,\"height\":1024},{\"byte_offset\":22020096,\"width\":512,\"height\":512},{\"byte_offset\":22282240,\"width\":256,\"height\":256},{\"byte_offset\":22347776,\"width\":128,\"height\":128},{\"byte_offset\":22364160,\"width\":64,\"height\":64},{\"byte_offset\":22368256,\"width\":32,\"height\":32},{\"byte_offset\":22369280,\"width\":16,\"height\":16},{\"byte_offset\":22369536,\"width\":8,\"height\":8},{\"byte_offset\":22369600,\"width\":4,\"height\":4}]}"
+    },
+    {
+     "path": "textures/day-west.bc3.zst",
+     "parts": [
+      {
+       "asset": "day-west.bc3.zst",
+       "bytes": 5124785,
+       "sha256": "b7a01a7b4b8d8dfc19a450c04f424a5699eeba1a1fe83614b878b3863a006194"
+      }
+     ]
+    },
+    {
+     "path": "textures/day-west.bc3.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":4096,\"row_stride_bytes\":16384,\"payload_bytes\":22369616,\"pixel_format\":\"bc3\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/day-west\",\"source_width\":4096,\"source_height\":4096,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":4096,\"height\":4096},{\"byte_offset\":16777216,\"width\":2048,\"height\":2048},{\"byte_offset\":20971520,\"width\":1024,\"height\":1024},{\"byte_offset\":22020096,\"width\":512,\"height\":512},{\"byte_offset\":22282240,\"width\":256,\"height\":256},{\"byte_offset\":22347776,\"width\":128,\"height\":128},{\"byte_offset\":22364160,\"width\":64,\"height\":64},{\"byte_offset\":22368256,\"width\":32,\"height\":32},{\"byte_offset\":22369280,\"width\":16,\"height\":16},{\"byte_offset\":22369536,\"width\":8,\"height\":8},{\"byte_offset\":22369600,\"width\":4,\"height\":4}]}"
+    },
+    {
+     "path": "textures/height.bc4.zst",
+     "parts": [
+      {
+       "asset": "height.bc4.zst",
+       "bytes": 1534749,
+       "sha256": "0abce79919532c8200618e52611ffbedfd7111cfbef1993b0a7dd001b53080d3"
+      }
+     ]
+    },
+    {
+     "path": "textures/height.bc4.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":2048,\"row_stride_bytes\":8192,\"payload_bytes\":5592400,\"pixel_format\":\"bc4\",\"color_space\":\"linear\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/height\",\"source_width\":4096,\"source_height\":2048,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":4096,\"height\":2048},{\"byte_offset\":4194304,\"width\":2048,\"height\":1024},{\"byte_offset\":5242880,\"width\":1024,\"height\":512},{\"byte_offset\":5505024,\"width\":512,\"height\":256},{\"byte_offset\":5570560,\"width\":256,\"height\":128},{\"byte_offset\":5586944,\"width\":128,\"height\":64},{\"byte_offset\":5591040,\"width\":64,\"height\":32},{\"byte_offset\":5592064,\"width\":32,\"height\":16},{\"byte_offset\":5592320,\"width\":16,\"height\":8},{\"byte_offset\":5592384,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/normal-east.bgra.zst",
+     "parts": [
+      {
+       "asset": "normal-east.bgra.zst",
+       "bytes": 258351,
+       "sha256": "25f6732bcae09a1703f7fd51032a77994e26ca8a57b6f62e45d69147db220ba5"
+      }
+     ]
+    },
+    {
+     "path": "textures/normal-east.bgra.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":1024,\"height\":1024,\"row_stride_bytes\":4096,\"payload_bytes\":4194304,\"pixel_format\":\"bgra8\",\"color_space\":\"linear\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/normal-east\",\"source_width\":1024,\"source_height\":1024,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\"}"
+    },
+    {
+     "path": "textures/normal-west.bgra.zst",
+     "parts": [
+      {
+       "asset": "normal-west.bgra.zst",
+       "bytes": 174926,
+       "sha256": "05383097dc30d80bf7ee7899bfa3cad4bb9fe642e3a6b9e3ff8ee9b9ce0381c5"
+      }
+     ]
+    },
+    {
+     "path": "textures/normal-west.bgra.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":1024,\"height\":1024,\"row_stride_bytes\":4096,\"payload_bytes\":4194304,\"pixel_format\":\"bgra8\",\"color_space\":\"linear\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/normal-west\",\"source_width\":1024,\"source_height\":1024,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\"}"
+    },
+    {
+     "path": "textures/night-tail.bc4.zst",
+     "parts": [
+      {
+       "asset": "night-tail.bc4.zst",
+       "bytes": 237242,
+       "sha256": "0026f00b0b6f5551509377180160e584c5491feb59cba31c32b707ebbf852b96"
+      }
+     ]
+    },
+    {
+     "path": "textures/night-tail.bc4.json",
+     "text": "{\"asset\":\"earth_native_preview_texture\",\"color_space\":\"linear\",\"filter\":\"area\",\"height\":2048,\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":4096,\"height\":2048},{\"byte_offset\":4194304,\"width\":2048,\"height\":1024},{\"byte_offset\":5242880,\"width\":1024,\"height\":512},{\"byte_offset\":5505024,\"width\":512,\"height\":256},{\"byte_offset\":5570560,\"width\":256,\"height\":128},{\"byte_offset\":5586944,\"width\":128,\"height\":64},{\"byte_offset\":5591040,\"width\":64,\"height\":32},{\"byte_offset\":5592064,\"width\":32,\"height\":16},{\"byte_offset\":5592320,\"width\":16,\"height\":8},{\"byte_offset\":5592384,\"width\":8,\"height\":4}],\"origin\":\"top_left\",\"payload_bytes\":5592400,\"pixel_format\":\"bc4\",\"row_stride_bytes\":8192,\"schema_version\":1,\"source_blocks\":1,\"source_height\":32768,\"source_object_path\":\"VIIRS-like/NPP-VIIRS-like-V2-2025-log2-0.5nW-11stops+GIBS-NOAA20-north\",\"source_width\":65536,\"width\":4096}"
+    },
+    {
+     "path": "textures/clouds-tail.bc4.zst",
+     "parts": [
+      {
+       "asset": "clouds-tail.bc4.zst",
+       "bytes": 4229230,
+       "sha256": "9b502331216a1496771229ebdd47b329a237dfeee3b2879651dcb65c94924de7"
+      }
+     ]
+    },
+    {
+     "path": "textures/clouds-tail.bc4.json",
+     "text": "{\"asset\":\"earth_native_preview_texture\",\"color_space\":\"linear\",\"filter\":\"area\",\"height\":2048,\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"height\":2048,\"width\":4096},{\"byte_offset\":4194304,\"height\":1024,\"width\":2048},{\"byte_offset\":5242880,\"height\":512,\"width\":1024},{\"byte_offset\":5505024,\"height\":256,\"width\":512},{\"byte_offset\":5570560,\"height\":128,\"width\":256},{\"byte_offset\":5586944,\"height\":64,\"width\":128},{\"byte_offset\":5591040,\"height\":32,\"width\":64},{\"byte_offset\":5592064,\"height\":16,\"width\":32},{\"byte_offset\":5592320,\"height\":8,\"width\":16},{\"byte_offset\":5592384,\"height\":4,\"width\":8}],\"origin\":\"top_left\",\"payload_bytes\":5592400,\"pixel_format\":\"bc4\",\"rgb_filter\":\"linear-light-srgb-v1\",\"row_stride_bytes\":8192,\"schema_version\":1,\"source_blocks\":1,\"source_height\":21600,\"source_object_path\":\"NASA/clouds-43200\",\"source_width\":43200,\"width\":4096}"
+    },
+    {
+     "path": "textures/relief-tail.bc5.zst",
+     "parts": [
+      {
+       "asset": "relief-tail.bc5.zst",
+       "bytes": 1906109,
+       "sha256": "25a11eb87e90bafa4f0d83ab1ef999386bd3794cc9d93edf6d01e9def84a7264"
+      }
+     ]
+    },
+    {
+     "path": "textures/relief-tail.bc5.json",
+     "text": "{\"asset\":\"earth_native_preview_texture\",\"color_space\":\"linear\",\"filter\":\"area\",\"height\":2048,\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"height\":2048,\"width\":4096},{\"byte_offset\":8388608,\"height\":1024,\"width\":2048},{\"byte_offset\":10485760,\"height\":512,\"width\":1024},{\"byte_offset\":11010048,\"height\":256,\"width\":512},{\"byte_offset\":11141120,\"height\":128,\"width\":256},{\"byte_offset\":11173888,\"height\":64,\"width\":128},{\"byte_offset\":11182080,\"height\":32,\"width\":64},{\"byte_offset\":11184128,\"height\":16,\"width\":32},{\"byte_offset\":11184640,\"height\":8,\"width\":16},{\"byte_offset\":11184768,\"height\":4,\"width\":8}],\"origin\":\"top_left\",\"payload_bytes\":11184800,\"pixel_format\":\"bc5\",\"rgb_filter\":\"linear-light-srgb-v1\",\"row_stride_bytes\":16384,\"schema_version\":1,\"source_blocks\":1,\"source_height\":43200,\"source_object_path\":\"GEBCO_2026/relief-normals-x1\",\"source_width\":86400,\"width\":4096}"
+    },
+    {
+     "path": "textures/cloud-empty.bgra.zst",
+     "parts": [
+      {
+       "asset": "cloud-empty.bgra.zst",
+       "bytes": 42,
+       "sha256": "8ec9185c596fd7ba7dde622c6b5ba542c32cfd6633d3f769936e5d70fbbafc3c"
+      }
+     ]
+    },
+    {
+     "path": "textures/cloud-empty.bgra.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4,\"height\":4,\"row_stride_bytes\":16,\"payload_bytes\":64,\"pixel_format\":\"bgra8\",\"color_space\":\"linear\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/cloud-empty\",\"source_width\":4,\"source_height\":4,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\"}"
+    },
+    {
+     "path": "textures/desert.bgra.zst",
+     "parts": [
+      {
+       "asset": "desert.bgra.zst",
+       "bytes": 42,
+       "sha256": "67342c3f015af313e800703f3116c07bd1a7fd464fc76725ef055e51f7967548"
+      }
+     ]
+    },
+    {
+     "path": "textures/desert.bgra.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4,\"height\":4,\"row_stride_bytes\":16,\"payload_bytes\":64,\"pixel_format\":\"bgra8\",\"color_space\":\"linear\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/desert\",\"source_width\":4,\"source_height\":4,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\"}"
+    },
+    {
+     "path": "textures/tiling-noise.bgra.zst",
+     "parts": [
+      {
+       "asset": "tiling-noise.bgra.zst",
+       "bytes": 15478182,
+       "sha256": "ae221e7a0286825de488147a1516b697e06398291cf14b9e0c0a33399182c220"
+      }
+     ]
+    },
+    {
+     "path": "textures/tiling-noise.bgra.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":2048,\"height\":2048,\"row_stride_bytes\":8192,\"payload_bytes\":16777216,\"pixel_format\":\"bgra8\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"generated/cloud-noise/power-law-2048-2026-11-07\",\"source_width\":2048,\"source_height\":2048,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\"}"
+    },
+    {
+     "path": "textures/stars.bc1.zst",
+     "parts": [
+      {
+       "asset": "stars.bc1.zst",
+       "bytes": 42462445,
+       "sha256": "78405995066b4c110a941281a35c8cb27772b5d3f540fe1c7df732a1f4250f07"
+      }
+     ]
+    },
+    {
+     "path": "textures/stars.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"star_panorama\",\"width\":16384,\"height\":8192,\"row_stride_bytes\":32768,\"payload_bytes\":89478504,\"pixel_format\":\"bc1\",\"mip_count\":15,\"color_space\":\"srgb\",\"projection\":\"equirectangular\",\"origin\":\"top_left\",\"longitude_at_u0_degrees\":-180,\"latitude_at_v0_degrees\":90}"
+    },
+    {
+     "path": "textures/moon.bc1.zst",
+     "parts": [
+      {
+       "asset": "moon.bc1.zst",
+       "bytes": 12912070,
+       "sha256": "a0c2c28ea804f8baef3fffde2461ca13b0950c2246704c675ae9e741281009bc"
+      }
+     ]
+    },
+    {
+     "path": "textures/moon.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":8192,\"height\":4096,\"row_stride_bytes\":16384,\"payload_bytes\":22369616,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/moon\",\"source_width\":8192,\"source_height\":4096,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":8192,\"height\":4096},{\"byte_offset\":16777216,\"width\":4096,\"height\":2048},{\"byte_offset\":20971520,\"width\":2048,\"height\":1024},{\"byte_offset\":22020096,\"width\":1024,\"height\":512},{\"byte_offset\":22282240,\"width\":512,\"height\":256},{\"byte_offset\":22347776,\"width\":256,\"height\":128},{\"byte_offset\":22364160,\"width\":128,\"height\":64},{\"byte_offset\":22368256,\"width\":64,\"height\":32},{\"byte_offset\":22369280,\"width\":32,\"height\":16},{\"byte_offset\":22369536,\"width\":16,\"height\":8},{\"byte_offset\":22369600,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/moon-relief.bc5.zst",
+     "parts": [
+      {
+       "asset": "moon-relief.bc5.zst",
+       "bytes": 40957422,
+       "sha256": "ba3ed2d3579c2c9b8cbd97bbcc833bba9a7f09ca641208ba4628ac000dd7c33f"
+      }
+     ]
+    },
+    {
+     "path": "textures/moon-relief.bc5.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":8192,\"height\":4096,\"row_stride_bytes\":32768,\"payload_bytes\":44739232,\"pixel_format\":\"bc5\",\"color_space\":\"linear\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/moon-relief\",\"source_width\":8192,\"source_height\":4096,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":8192,\"height\":4096},{\"byte_offset\":33554432,\"width\":4096,\"height\":2048},{\"byte_offset\":41943040,\"width\":2048,\"height\":1024},{\"byte_offset\":44040192,\"width\":1024,\"height\":512},{\"byte_offset\":44564480,\"width\":512,\"height\":256},{\"byte_offset\":44695552,\"width\":256,\"height\":128},{\"byte_offset\":44728320,\"width\":128,\"height\":64},{\"byte_offset\":44736512,\"width\":64,\"height\":32},{\"byte_offset\":44738560,\"width\":32,\"height\":16},{\"byte_offset\":44739072,\"width\":16,\"height\":8},{\"byte_offset\":44739200,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/moon-height.bc4.zst",
+     "parts": [
+      {
+       "asset": "moon-height.bc4.zst",
+       "bytes": 4662847,
+       "sha256": "27b2176ebbfb4c0c017cb0155145e8dd5e104aa565ad8acc4891019e0f2bb91d"
+      }
+     ]
+    },
+    {
+     "path": "textures/moon-height.bc4.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":2048,\"row_stride_bytes\":8192,\"payload_bytes\":5592400,\"pixel_format\":\"bc4\",\"color_space\":\"linear\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/moon-height\",\"source_width\":4096,\"source_height\":2048,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":4096,\"height\":2048},{\"byte_offset\":4194304,\"width\":2048,\"height\":1024},{\"byte_offset\":5242880,\"width\":1024,\"height\":512},{\"byte_offset\":5505024,\"width\":512,\"height\":256},{\"byte_offset\":5570560,\"width\":256,\"height\":128},{\"byte_offset\":5586944,\"width\":128,\"height\":64},{\"byte_offset\":5591040,\"width\":64,\"height\":32},{\"byte_offset\":5592064,\"width\":32,\"height\":16},{\"byte_offset\":5592320,\"width\":16,\"height\":8},{\"byte_offset\":5592384,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/venus.bc1.zst",
+     "parts": [
+      {
+       "asset": "venus.bc1.zst",
+       "bytes": 2288979,
+       "sha256": "1dc585e9cad38502b7fdde2f4d9333b6e3fe55b0b7eb1ad59100a44ad8f3e1af"
+      }
+     ]
+    },
+    {
+     "path": "textures/venus.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":2048,\"row_stride_bytes\":8192,\"payload_bytes\":5592400,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/venus\",\"source_width\":4096,\"source_height\":2048,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":4096,\"height\":2048},{\"byte_offset\":4194304,\"width\":2048,\"height\":1024},{\"byte_offset\":5242880,\"width\":1024,\"height\":512},{\"byte_offset\":5505024,\"width\":512,\"height\":256},{\"byte_offset\":5570560,\"width\":256,\"height\":128},{\"byte_offset\":5586944,\"width\":128,\"height\":64},{\"byte_offset\":5591040,\"width\":64,\"height\":32},{\"byte_offset\":5592064,\"width\":32,\"height\":16},{\"byte_offset\":5592320,\"width\":16,\"height\":8},{\"byte_offset\":5592384,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/saturn.bgra.zst",
+     "parts": [
+      {
+       "asset": "saturn.bgra.zst",
+       "bytes": 633574,
+       "sha256": "f71819c0e9efcfdb402bd3c5e8937ccb7e9507e223a472dbcd1630abddc75630"
+      }
+     ]
+    },
+    {
+     "path": "textures/saturn.bgra.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":2048,\"height\":1024,\"row_stride_bytes\":8192,\"payload_bytes\":8388608,\"pixel_format\":\"bgra8\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/saturn\",\"source_width\":2048,\"source_height\":1024,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\"}"
+    },
+    {
+     "path": "textures/saturn-ring.bgra.zst",
+     "parts": [
+      {
+       "asset": "saturn-ring.bgra.zst",
+       "bytes": 4488,
+       "sha256": "f68b3adefb4094909bb176a4d5145d38af7930a97f010c9389cea6469cc5ba10"
+      }
+     ]
+    },
+    {
+     "path": "textures/saturn-ring.bgra.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":1,\"row_stride_bytes\":16384,\"payload_bytes\":16384,\"pixel_format\":\"bgra8\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/saturn-ring\",\"source_width\":4096,\"source_height\":1,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\"}"
+    },
+    {
+     "path": "textures/uranus.bgra.zst",
+     "parts": [
+      {
+       "asset": "uranus.bgra.zst",
+       "bytes": 144755,
+       "sha256": "6d1c44952568c8487debc9186d4f978381126bc065d6175d4866fc06d0e28a1a"
+      }
+     ]
+    },
+    {
+     "path": "textures/uranus.bgra.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":1024,\"height\":512,\"row_stride_bytes\":4096,\"payload_bytes\":2097152,\"pixel_format\":\"bgra8\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/uranus\",\"source_width\":1024,\"source_height\":512,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\"}"
+    },
+    {
+     "path": "textures/neptune.bgra.zst",
+     "parts": [
+      {
+       "asset": "neptune.bgra.zst",
+       "bytes": 147620,
+       "sha256": "3a913e0486abecdbde810e5bc7d3b8889378f50adbdf1580372d42e25f7a916e"
+      }
+     ]
+    },
+    {
+     "path": "textures/neptune.bgra.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":1024,\"height\":512,\"row_stride_bytes\":4096,\"payload_bytes\":2097152,\"pixel_format\":\"bgra8\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/neptune\",\"source_width\":1024,\"source_height\":512,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\"}"
+    },
+    {
+     "path": "textures/deimos.bc1.zst",
+     "parts": [
+      {
+       "asset": "deimos.bc1.zst",
+       "bytes": 612550,
+       "sha256": "805687c0498fa1490a4f5dc39e013b5f595cdd2a3ddf882b60cd1f1116ec6ced"
+      }
+     ]
+    },
+    {
+     "path": "textures/deimos.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":2048,\"height\":1024,\"row_stride_bytes\":4096,\"payload_bytes\":1398096,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/deimos\",\"source_width\":2048,\"source_height\":1024,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":2048,\"height\":1024},{\"byte_offset\":1048576,\"width\":1024,\"height\":512},{\"byte_offset\":1310720,\"width\":512,\"height\":256},{\"byte_offset\":1376256,\"width\":256,\"height\":128},{\"byte_offset\":1392640,\"width\":128,\"height\":64},{\"byte_offset\":1396736,\"width\":64,\"height\":32},{\"byte_offset\":1397760,\"width\":32,\"height\":16},{\"byte_offset\":1398016,\"width\":16,\"height\":8},{\"byte_offset\":1398080,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/phoebe.bc1.zst",
+     "parts": [
+      {
+       "asset": "phoebe.bc1.zst",
+       "bytes": 2009462,
+       "sha256": "0e389e1791c105d7009c99f7377b6577bed158507db28ca0a6e018d789812f2d"
+      }
+     ]
+    },
+    {
+     "path": "textures/phoebe.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":2048,\"row_stride_bytes\":8192,\"payload_bytes\":5592400,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/phoebe\",\"source_width\":4096,\"source_height\":2048,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":4096,\"height\":2048},{\"byte_offset\":4194304,\"width\":2048,\"height\":1024},{\"byte_offset\":5242880,\"width\":1024,\"height\":512},{\"byte_offset\":5505024,\"width\":512,\"height\":256},{\"byte_offset\":5570560,\"width\":256,\"height\":128},{\"byte_offset\":5586944,\"width\":128,\"height\":64},{\"byte_offset\":5591040,\"width\":64,\"height\":32},{\"byte_offset\":5592064,\"width\":32,\"height\":16},{\"byte_offset\":5592320,\"width\":16,\"height\":8},{\"byte_offset\":5592384,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/miranda.bc1.zst",
+     "parts": [
+      {
+       "asset": "miranda.bc1.zst",
+       "bytes": 695591,
+       "sha256": "9657f5420682ed50c14dd953e78b25630bfca1d67e08e44a2fab1467ab2227fd"
+      }
+     ]
+    },
+    {
+     "path": "textures/miranda.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":2048,\"height\":1024,\"row_stride_bytes\":4096,\"payload_bytes\":1398096,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/miranda\",\"source_width\":2048,\"source_height\":1024,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":2048,\"height\":1024},{\"byte_offset\":1048576,\"width\":1024,\"height\":512},{\"byte_offset\":1310720,\"width\":512,\"height\":256},{\"byte_offset\":1376256,\"width\":256,\"height\":128},{\"byte_offset\":1392640,\"width\":128,\"height\":64},{\"byte_offset\":1396736,\"width\":64,\"height\":32},{\"byte_offset\":1397760,\"width\":32,\"height\":16},{\"byte_offset\":1398016,\"width\":16,\"height\":8},{\"byte_offset\":1398080,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/ariel.bc1.zst",
+     "parts": [
+      {
+       "asset": "ariel.bc1.zst",
+       "bytes": 604463,
+       "sha256": "d2f748dd76f93e960e6fca95d3d36555423ad552303a6afb5959385844fbd913"
+      }
+     ]
+    },
+    {
+     "path": "textures/ariel.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":2048,\"height\":1024,\"row_stride_bytes\":4096,\"payload_bytes\":1398096,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/ariel\",\"source_width\":2048,\"source_height\":1024,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":2048,\"height\":1024},{\"byte_offset\":1048576,\"width\":1024,\"height\":512},{\"byte_offset\":1310720,\"width\":512,\"height\":256},{\"byte_offset\":1376256,\"width\":256,\"height\":128},{\"byte_offset\":1392640,\"width\":128,\"height\":64},{\"byte_offset\":1396736,\"width\":64,\"height\":32},{\"byte_offset\":1397760,\"width\":32,\"height\":16},{\"byte_offset\":1398016,\"width\":16,\"height\":8},{\"byte_offset\":1398080,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/umbriel.bc1.zst",
+     "parts": [
+      {
+       "asset": "umbriel.bc1.zst",
+       "bytes": 579636,
+       "sha256": "5317ef6cc5c0d7deef676231c22c8a22d6f0177f057a8c531fcbd2141ed26334"
+      }
+     ]
+    },
+    {
+     "path": "textures/umbriel.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":2048,\"height\":1024,\"row_stride_bytes\":4096,\"payload_bytes\":1398096,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/umbriel\",\"source_width\":2048,\"source_height\":1024,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":2048,\"height\":1024},{\"byte_offset\":1048576,\"width\":1024,\"height\":512},{\"byte_offset\":1310720,\"width\":512,\"height\":256},{\"byte_offset\":1376256,\"width\":256,\"height\":128},{\"byte_offset\":1392640,\"width\":128,\"height\":64},{\"byte_offset\":1396736,\"width\":64,\"height\":32},{\"byte_offset\":1397760,\"width\":32,\"height\":16},{\"byte_offset\":1398016,\"width\":16,\"height\":8},{\"byte_offset\":1398080,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/titania.bc1.zst",
+     "parts": [
+      {
+       "asset": "titania.bc1.zst",
+       "bytes": 701303,
+       "sha256": "be9c8c3385f9ba74ce2caf67502959805c4b305b13f125ad1a20e0a95588c723"
+      }
+     ]
+    },
+    {
+     "path": "textures/titania.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":2048,\"height\":1024,\"row_stride_bytes\":4096,\"payload_bytes\":1398096,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/titania\",\"source_width\":2048,\"source_height\":1024,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":2048,\"height\":1024},{\"byte_offset\":1048576,\"width\":1024,\"height\":512},{\"byte_offset\":1310720,\"width\":512,\"height\":256},{\"byte_offset\":1376256,\"width\":256,\"height\":128},{\"byte_offset\":1392640,\"width\":128,\"height\":64},{\"byte_offset\":1396736,\"width\":64,\"height\":32},{\"byte_offset\":1397760,\"width\":32,\"height\":16},{\"byte_offset\":1398016,\"width\":16,\"height\":8},{\"byte_offset\":1398080,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/oberon.bc1.zst",
+     "parts": [
+      {
+       "asset": "oberon.bc1.zst",
+       "bytes": 625148,
+       "sha256": "d0f809cdbe7478c56aac2cc208350c6a3ff0f10c6852a9d6a1320a6ba32cada4"
+      }
+     ]
+    },
+    {
+     "path": "textures/oberon.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":2048,\"height\":1024,\"row_stride_bytes\":4096,\"payload_bytes\":1398096,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/oberon\",\"source_width\":2048,\"source_height\":1024,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":2048,\"height\":1024},{\"byte_offset\":1048576,\"width\":1024,\"height\":512},{\"byte_offset\":1310720,\"width\":512,\"height\":256},{\"byte_offset\":1376256,\"width\":256,\"height\":128},{\"byte_offset\":1392640,\"width\":128,\"height\":64},{\"byte_offset\":1396736,\"width\":64,\"height\":32},{\"byte_offset\":1397760,\"width\":32,\"height\":16},{\"byte_offset\":1398016,\"width\":16,\"height\":8},{\"byte_offset\":1398080,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/ephemeris.bin",
+     "parts": [
+      {
+       "asset": "ephemeris.bin",
+       "bytes": 13461040,
+       "sha256": "4db89c92de482a8af650654d8f8cd3fc05669d149e8973a0129bcb1e4eee22f6"
+      }
+     ]
+    },
+    {
+     "path": "places/places.tsv",
+     "parts": [
+      {
+       "asset": "places-places.tsv",
+       "bytes": 8569050,
+       "sha256": "aad81e904764c83d07d1cc779cca6232d40e2be7dab15985e34a43bb571e3b4e"
+      }
+     ]
+    },
+    {
+     "path": "places/regions.tsv",
+     "parts": [
+      {
+       "asset": "places-regions.tsv",
+       "bytes": 19964,
+       "sha256": "59eead09bd8e99879d1268b8032f287a9d69fba89a3af3d05f045e92f1865e06"
+      }
+     ]
+    },
+    {
+     "path": "places/regions.u16",
+     "parts": [
+      {
+       "asset": "places-regions.u16",
+       "bytes": 16777216,
+       "sha256": "1750e1582193dc8ae72b31af73f6eddb1b7005b4e1500d8e9197b36095818d9f"
+      }
+     ]
+    },
+    {
+     "path": "climate/clouds-monthly.u8",
+     "parts": [
+      {
+       "asset": "climate-clouds-monthly.u8",
+       "bytes": 3110400,
+       "sha256": "63b84589984ca3f19b84c9ef085ad7508b34fd604818fe371575c22996c2a929"
+      }
+     ]
+    },
+    {
+     "path": "climate/ndvi-monthly.u8",
+     "parts": [
+      {
+       "asset": "climate-ndvi-monthly.u8",
+       "bytes": 12441600,
+       "sha256": "b926d0d8d5e59a13bff4db39ab00f4824c4b49a77da9c79a0cea858de0d59444"
+      }
+     ]
+    },
+    {
+     "path": "places/SOURCES.txt",
+     "text": "earth-native gazetteer, built 2026-11-07 by pipeline/gazetteer.py\n\nGeoNames (https://www.geonames.org/), CC BY 4.0, attribution required:\n  https://download.geonames.org/export/dump/cities15000.zip\n  https://download.geonames.org/export/dump/admin1CodesASCII.txt\n  https://download.geonames.org/export/dump/countryInfo.txt\n\nNatural Earth 1:10m (https://www.naturalearthdata.com/), public domain, via\ngithub.com/nvkelso/natural-earth-vector:\n  https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_10m_admin_0_countries.geojson\n  https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_10m_geography_marine_polys.geojson\n  https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_10m_geography_regions_polys.geojson\n  https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_10m_geography_regions_points.geojson\n  https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_10m_lakes.geojson\n\nLocal times come from the system tz database (IANA), not from these files.\n"
+    },
+    {
+     "path": "climate/clouds-monthly.json",
+     "text": "{\n \"width\": 720,\n \"height\": 360,\n \"months\": 12,\n \"layout\": \"equirectangular, row 0 = 90N, column 0 = 180W\",\n \"value\": \"cloud fraction * 255\",\n \"source\": \"NASA GIBS MODIS Terra cloud fraction (day; night where the day has none)\",\n \"years\": [\n  2021,\n  2023\n ],\n \"days_of_month\": [\n  1,\n  8,\n  15,\n  22\n ],\n \"frames\": 288,\n \"built\": \"2026-11-07\"\n}"
+    },
+    {
+     "path": "climate/ndvi-monthly.json",
+     "text": "{\n \"width\": 1440,\n \"height\": 720,\n \"months\": 12,\n \"layout\": \"equirectangular, row 0 = 90N, column 0 = 180W\",\n \"value\": \"0 = no data; else 1 + round(NDVI * 254)\",\n \"source\": \"NASA GIBS MODIS_Terra_L3_NDVI_Monthly\",\n \"years\": [\n  2021,\n  2023\n ],\n \"frames\": 36,\n \"built\": \"2026-11-10\"\n}"
+    }
+   ]
+  },
+  {
+   "name": "earth",
+   "about": "the Earth at 0.3 km with its lights, relief and clouds, and the max-realism look",
+   "files": [
+    {
+     "path": "vt/earth-day.earthvt",
+     "parts": [
+      {
+       "asset": "vt-earth-day.earthvt.0",
+       "bytes": 1900000000,
+       "sha256": "febbe0e8a6d18e519cbdd6d5623e13ed059e3cbb8532d5567e2169afeddf9b13"
+      },
+      {
+       "asset": "vt-earth-day.earthvt.1",
+       "bytes": 1527432233,
+       "sha256": "4407a63c18932a65223e8323cf5e2e80e4b303ff4cb0a57b3dd56532f367f978"
+      }
+     ]
+    },
+    {
+     "path": "textures/earth-static.earthvt",
+     "parts": [
+      {
+       "asset": "earth-static.earthvt",
+       "bytes": 1329823166,
+       "sha256": "47fb2a4d6c67d9ebcb4a493ad954cff4d670e8d4b663a612e071bc1c8aeef709"
+      }
+     ]
+    },
+    {
+     "path": "unreal/unreal-clouds.bc4.zst",
+     "parts": [
+      {
+       "asset": "unreal-unreal-clouds.bc4.zst",
+       "bytes": 263980575,
+       "sha256": "cb5fdb1664045525a1b0dd84c4386b7fc06f465e5e5e9d1fc52597feea381b67"
+      }
+     ]
+    },
+    {
+     "path": "unreal/unreal-clouds.bc4.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":32768,\"height\":16384,\"row_stride_bytes\":65536,\"payload_bytes\":357913936,\"pixel_format\":\"bc4\",\"color_space\":\"linear\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/clouds-43200\",\"source_width\":43200,\"source_height\":21600,\"source_blocks\":1,\"filter\":\"area\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":32768,\"height\":16384},{\"byte_offset\":268435456,\"width\":16384,\"height\":8192},{\"byte_offset\":335544320,\"width\":8192,\"height\":4096},{\"byte_offset\":352321536,\"width\":4096,\"height\":2048},{\"byte_offset\":356515840,\"width\":2048,\"height\":1024},{\"byte_offset\":357564416,\"width\":1024,\"height\":512},{\"byte_offset\":357826560,\"width\":512,\"height\":256},{\"byte_offset\":357892096,\"width\":256,\"height\":128},{\"byte_offset\":357908480,\"width\":128,\"height\":64},{\"byte_offset\":357912576,\"width\":64,\"height\":32},{\"byte_offset\":357913600,\"width\":32,\"height\":16},{\"byte_offset\":357913856,\"width\":16,\"height\":8},{\"byte_offset\":357913920,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "unreal/unreal-aux.bgra.zst",
+     "parts": [
+      {
+       "asset": "unreal-unreal-aux.bgra.zst",
+       "bytes": 31152367,
+       "sha256": "4319990d7d9d6a688afac6b5a1c8810af224eb4ee154cd95df7ec65e88665023"
+      }
+     ]
+    },
+    {
+     "path": "unreal/unreal-aux.bgra.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":4096,\"row_stride_bytes\":16384,\"payload_bytes\":67108864,\"pixel_format\":\"bgra8\",\"color_space\":\"linear\",\"origin\":\"top_left\",\"source_object_path\":\"earth-native/unreal_pack\",\"source_width\":4096,\"source_height\":4096,\"source_blocks\":1,\"filter\":\"area\",\"layout\":\"equirectangular\"}"
+    }
+   ]
+  },
+  {
+   "name": "planets",
+   "about": "Mercury, Mars, Jupiter, Pluto and 15 moons and small worlds at full resolution",
+   "files": [
+    {
+     "path": "textures/mercury.bc1.zst",
+     "parts": [
+      {
+       "asset": "mercury.bc1.zst",
+       "bytes": 59751158,
+       "sha256": "c2eea80f5128bfacbd77b008399e7754b3f66f5524debbf9400d7ab31a44d954"
+      }
+     ]
+    },
+    {
+     "path": "textures/mercury.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":16384,\"height\":8192,\"row_stride_bytes\":32768,\"payload_bytes\":89478480,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/mercury\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":16384,\"height\":8192},{\"byte_offset\":67108864,\"width\":8192,\"height\":4096},{\"byte_offset\":83886080,\"width\":4096,\"height\":2048},{\"byte_offset\":88080384,\"width\":2048,\"height\":1024},{\"byte_offset\":89128960,\"width\":1024,\"height\":512},{\"byte_offset\":89391104,\"width\":512,\"height\":256},{\"byte_offset\":89456640,\"width\":256,\"height\":128},{\"byte_offset\":89473024,\"width\":128,\"height\":64},{\"byte_offset\":89477120,\"width\":64,\"height\":32},{\"byte_offset\":89478144,\"width\":32,\"height\":16},{\"byte_offset\":89478400,\"width\":16,\"height\":8},{\"byte_offset\":89478464,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/mars.bc1.zst",
+     "parts": [
+      {
+       "asset": "mars.bc1.zst",
+       "bytes": 32101791,
+       "sha256": "d1358d29ee588d86ef857c1d684a37a4dface8ccdc9837ed1068089f542e9387"
+      }
+     ]
+    },
+    {
+     "path": "textures/mars.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":16384,\"height\":8192,\"row_stride_bytes\":32768,\"payload_bytes\":89478480,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/mars\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":16384,\"height\":8192},{\"byte_offset\":67108864,\"width\":8192,\"height\":4096},{\"byte_offset\":83886080,\"width\":4096,\"height\":2048},{\"byte_offset\":88080384,\"width\":2048,\"height\":1024},{\"byte_offset\":89128960,\"width\":1024,\"height\":512},{\"byte_offset\":89391104,\"width\":512,\"height\":256},{\"byte_offset\":89456640,\"width\":256,\"height\":128},{\"byte_offset\":89473024,\"width\":128,\"height\":64},{\"byte_offset\":89477120,\"width\":64,\"height\":32},{\"byte_offset\":89478144,\"width\":32,\"height\":16},{\"byte_offset\":89478400,\"width\":16,\"height\":8},{\"byte_offset\":89478464,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/mars-relief.bc5.zst",
+     "parts": [
+      {
+       "asset": "mars-relief.bc5.zst",
+       "bytes": 31190672,
+       "sha256": "ab3ef5b44c75a12bf4c34ea26d43776930a49369c3f611274ab1a1f1e63e3eb0"
+      }
+     ]
+    },
+    {
+     "path": "textures/mars-relief.bc5.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":8192,\"height\":4096,\"row_stride_bytes\":32768,\"payload_bytes\":44739232,\"pixel_format\":\"bc5\",\"color_space\":\"linear\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/mars-relief\",\"source_width\":8192,\"source_height\":4096,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":8192,\"height\":4096},{\"byte_offset\":33554432,\"width\":4096,\"height\":2048},{\"byte_offset\":41943040,\"width\":2048,\"height\":1024},{\"byte_offset\":44040192,\"width\":1024,\"height\":512},{\"byte_offset\":44564480,\"width\":512,\"height\":256},{\"byte_offset\":44695552,\"width\":256,\"height\":128},{\"byte_offset\":44728320,\"width\":128,\"height\":64},{\"byte_offset\":44736512,\"width\":64,\"height\":32},{\"byte_offset\":44738560,\"width\":32,\"height\":16},{\"byte_offset\":44739072,\"width\":16,\"height\":8},{\"byte_offset\":44739200,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/jupiter.bc1.zst",
+     "parts": [
+      {
+       "asset": "jupiter.bc1.zst",
+       "bytes": 37101987,
+       "sha256": "43a950c5f6583aba7d5b150840b8e331830df936b26c7b6143c1497820d29fd4"
+      }
+     ]
+    },
+    {
+     "path": "textures/jupiter.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":16384,\"height\":8192,\"row_stride_bytes\":32768,\"payload_bytes\":89478480,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/jupiter\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":16384,\"height\":8192},{\"byte_offset\":67108864,\"width\":8192,\"height\":4096},{\"byte_offset\":83886080,\"width\":4096,\"height\":2048},{\"byte_offset\":88080384,\"width\":2048,\"height\":1024},{\"byte_offset\":89128960,\"width\":1024,\"height\":512},{\"byte_offset\":89391104,\"width\":512,\"height\":256},{\"byte_offset\":89456640,\"width\":256,\"height\":128},{\"byte_offset\":89473024,\"width\":128,\"height\":64},{\"byte_offset\":89477120,\"width\":64,\"height\":32},{\"byte_offset\":89478144,\"width\":32,\"height\":16},{\"byte_offset\":89478400,\"width\":16,\"height\":8},{\"byte_offset\":89478464,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/phobos.bc1.zst",
+     "parts": [
+      {
+       "asset": "phobos.bc1.zst",
+       "bytes": 8011510,
+       "sha256": "f60557e1b611f21e28610416dba3b0a3fedb661e0b58816e00bf94f349d6f684"
+      }
+     ]
+    },
+    {
+     "path": "textures/phobos.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":8192,\"height\":4096,\"row_stride_bytes\":16384,\"payload_bytes\":22369616,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/phobos\",\"source_width\":8192,\"source_height\":4096,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":8192,\"height\":4096},{\"byte_offset\":16777216,\"width\":4096,\"height\":2048},{\"byte_offset\":20971520,\"width\":2048,\"height\":1024},{\"byte_offset\":22020096,\"width\":1024,\"height\":512},{\"byte_offset\":22282240,\"width\":512,\"height\":256},{\"byte_offset\":22347776,\"width\":256,\"height\":128},{\"byte_offset\":22364160,\"width\":128,\"height\":64},{\"byte_offset\":22368256,\"width\":64,\"height\":32},{\"byte_offset\":22369280,\"width\":32,\"height\":16},{\"byte_offset\":22369536,\"width\":16,\"height\":8},{\"byte_offset\":22369600,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/io.bc1.zst",
+     "parts": [
+      {
+       "asset": "io.bc1.zst",
+       "bytes": 23997483,
+       "sha256": "5e4959d7a13918cbaddb1ce948885663c91e66dedf1f1661fc7635b071f5288a"
+      }
+     ]
+    },
+    {
+     "path": "textures/io.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":16384,\"height\":8192,\"row_stride_bytes\":32768,\"payload_bytes\":89478480,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/io\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":16384,\"height\":8192},{\"byte_offset\":67108864,\"width\":8192,\"height\":4096},{\"byte_offset\":83886080,\"width\":4096,\"height\":2048},{\"byte_offset\":88080384,\"width\":2048,\"height\":1024},{\"byte_offset\":89128960,\"width\":1024,\"height\":512},{\"byte_offset\":89391104,\"width\":512,\"height\":256},{\"byte_offset\":89456640,\"width\":256,\"height\":128},{\"byte_offset\":89473024,\"width\":128,\"height\":64},{\"byte_offset\":89477120,\"width\":64,\"height\":32},{\"byte_offset\":89478144,\"width\":32,\"height\":16},{\"byte_offset\":89478400,\"width\":16,\"height\":8},{\"byte_offset\":89478464,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/europa.bc1.zst",
+     "parts": [
+      {
+       "asset": "europa.bc1.zst",
+       "bytes": 42035165,
+       "sha256": "c603275afb7d338cce2841682dc3dea012a93e3ef0ae58e34a9cf777b6b32105"
+      }
+     ]
+    },
+    {
+     "path": "textures/europa.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":16384,\"height\":8192,\"row_stride_bytes\":32768,\"payload_bytes\":89478480,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/europa\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":16384,\"height\":8192},{\"byte_offset\":67108864,\"width\":8192,\"height\":4096},{\"byte_offset\":83886080,\"width\":4096,\"height\":2048},{\"byte_offset\":88080384,\"width\":2048,\"height\":1024},{\"byte_offset\":89128960,\"width\":1024,\"height\":512},{\"byte_offset\":89391104,\"width\":512,\"height\":256},{\"byte_offset\":89456640,\"width\":256,\"height\":128},{\"byte_offset\":89473024,\"width\":128,\"height\":64},{\"byte_offset\":89477120,\"width\":64,\"height\":32},{\"byte_offset\":89478144,\"width\":32,\"height\":16},{\"byte_offset\":89478400,\"width\":16,\"height\":8},{\"byte_offset\":89478464,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/ganymede.bc1.zst",
+     "parts": [
+      {
+       "asset": "ganymede.bc1.zst",
+       "bytes": 46485230,
+       "sha256": "8e59747dd427401fe818f9f3b49d8a25db8229c044c890f15899f52e457b82a1"
+      }
+     ]
+    },
+    {
+     "path": "textures/ganymede.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":16384,\"height\":8192,\"row_stride_bytes\":32768,\"payload_bytes\":89478480,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/ganymede\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":16384,\"height\":8192},{\"byte_offset\":67108864,\"width\":8192,\"height\":4096},{\"byte_offset\":83886080,\"width\":4096,\"height\":2048},{\"byte_offset\":88080384,\"width\":2048,\"height\":1024},{\"byte_offset\":89128960,\"width\":1024,\"height\":512},{\"byte_offset\":89391104,\"width\":512,\"height\":256},{\"byte_offset\":89456640,\"width\":256,\"height\":128},{\"byte_offset\":89473024,\"width\":128,\"height\":64},{\"byte_offset\":89477120,\"width\":64,\"height\":32},{\"byte_offset\":89478144,\"width\":32,\"height\":16},{\"byte_offset\":89478400,\"width\":16,\"height\":8},{\"byte_offset\":89478464,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/callisto.bc1.zst",
+     "parts": [
+      {
+       "asset": "callisto.bc1.zst",
+       "bytes": 47064310,
+       "sha256": "056666f4a51420b219868486bd450339ec98281948020c29957ddf5fda491bec"
+      }
+     ]
+    },
+    {
+     "path": "textures/callisto.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":16384,\"height\":8192,\"row_stride_bytes\":32768,\"payload_bytes\":89478480,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/callisto\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":16384,\"height\":8192},{\"byte_offset\":67108864,\"width\":8192,\"height\":4096},{\"byte_offset\":83886080,\"width\":4096,\"height\":2048},{\"byte_offset\":88080384,\"width\":2048,\"height\":1024},{\"byte_offset\":89128960,\"width\":1024,\"height\":512},{\"byte_offset\":89391104,\"width\":512,\"height\":256},{\"byte_offset\":89456640,\"width\":256,\"height\":128},{\"byte_offset\":89473024,\"width\":128,\"height\":64},{\"byte_offset\":89477120,\"width\":64,\"height\":32},{\"byte_offset\":89478144,\"width\":32,\"height\":16},{\"byte_offset\":89478400,\"width\":16,\"height\":8},{\"byte_offset\":89478464,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/mimas.bc1.zst",
+     "parts": [
+      {
+       "asset": "mimas.bc1.zst",
+       "bytes": 11143272,
+       "sha256": "20fcae590be9568d7edb8f01dcb3a15a7046f8df450b6c9bcd98ba2704052307"
+      }
+     ]
+    },
+    {
+     "path": "textures/mimas.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":8192,\"height\":4096,\"row_stride_bytes\":16384,\"payload_bytes\":22369616,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/mimas\",\"source_width\":8192,\"source_height\":4096,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":8192,\"height\":4096},{\"byte_offset\":16777216,\"width\":4096,\"height\":2048},{\"byte_offset\":20971520,\"width\":2048,\"height\":1024},{\"byte_offset\":22020096,\"width\":1024,\"height\":512},{\"byte_offset\":22282240,\"width\":512,\"height\":256},{\"byte_offset\":22347776,\"width\":256,\"height\":128},{\"byte_offset\":22364160,\"width\":128,\"height\":64},{\"byte_offset\":22368256,\"width\":64,\"height\":32},{\"byte_offset\":22369280,\"width\":32,\"height\":16},{\"byte_offset\":22369536,\"width\":16,\"height\":8},{\"byte_offset\":22369600,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/enceladus.bc1.zst",
+     "parts": [
+      {
+       "asset": "enceladus.bc1.zst",
+       "bytes": 44757777,
+       "sha256": "dd117b71d51f3d27f6fcdb17d1bd878dba3234310400b4ca1e0609de61aa62b8"
+      }
+     ]
+    },
+    {
+     "path": "textures/enceladus.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":16384,\"height\":8192,\"row_stride_bytes\":32768,\"payload_bytes\":89478480,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/enceladus\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":16384,\"height\":8192},{\"byte_offset\":67108864,\"width\":8192,\"height\":4096},{\"byte_offset\":83886080,\"width\":4096,\"height\":2048},{\"byte_offset\":88080384,\"width\":2048,\"height\":1024},{\"byte_offset\":89128960,\"width\":1024,\"height\":512},{\"byte_offset\":89391104,\"width\":512,\"height\":256},{\"byte_offset\":89456640,\"width\":256,\"height\":128},{\"byte_offset\":89473024,\"width\":128,\"height\":64},{\"byte_offset\":89477120,\"width\":64,\"height\":32},{\"byte_offset\":89478144,\"width\":32,\"height\":16},{\"byte_offset\":89478400,\"width\":16,\"height\":8},{\"byte_offset\":89478464,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/tethys.bc1.zst",
+     "parts": [
+      {
+       "asset": "tethys.bc1.zst",
+       "bytes": 43226270,
+       "sha256": "d5e82d37f5fda47862543c0660fcea4df309f37f1fe5ab6bffa11b3a22157243"
+      }
+     ]
+    },
+    {
+     "path": "textures/tethys.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":16384,\"height\":8192,\"row_stride_bytes\":32768,\"payload_bytes\":89478480,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/tethys\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":16384,\"height\":8192},{\"byte_offset\":67108864,\"width\":8192,\"height\":4096},{\"byte_offset\":83886080,\"width\":4096,\"height\":2048},{\"byte_offset\":88080384,\"width\":2048,\"height\":1024},{\"byte_offset\":89128960,\"width\":1024,\"height\":512},{\"byte_offset\":89391104,\"width\":512,\"height\":256},{\"byte_offset\":89456640,\"width\":256,\"height\":128},{\"byte_offset\":89473024,\"width\":128,\"height\":64},{\"byte_offset\":89477120,\"width\":64,\"height\":32},{\"byte_offset\":89478144,\"width\":32,\"height\":16},{\"byte_offset\":89478400,\"width\":16,\"height\":8},{\"byte_offset\":89478464,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/dione.bc1.zst",
+     "parts": [
+      {
+       "asset": "dione.bc1.zst",
+       "bytes": 44804830,
+       "sha256": "11fa5b95d75a50e5d4346429782561d156e054b7de0b098b71d160f2f2464803"
+      }
+     ]
+    },
+    {
+     "path": "textures/dione.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":16384,\"height\":8192,\"row_stride_bytes\":32768,\"payload_bytes\":89478480,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/dione\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":16384,\"height\":8192},{\"byte_offset\":67108864,\"width\":8192,\"height\":4096},{\"byte_offset\":83886080,\"width\":4096,\"height\":2048},{\"byte_offset\":88080384,\"width\":2048,\"height\":1024},{\"byte_offset\":89128960,\"width\":1024,\"height\":512},{\"byte_offset\":89391104,\"width\":512,\"height\":256},{\"byte_offset\":89456640,\"width\":256,\"height\":128},{\"byte_offset\":89473024,\"width\":128,\"height\":64},{\"byte_offset\":89477120,\"width\":64,\"height\":32},{\"byte_offset\":89478144,\"width\":32,\"height\":16},{\"byte_offset\":89478400,\"width\":16,\"height\":8},{\"byte_offset\":89478464,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/rhea.bc1.zst",
+     "parts": [
+      {
+       "asset": "rhea.bc1.zst",
+       "bytes": 35441466,
+       "sha256": "61219935ed486f0e93e4d2dedbce45e90e147e2f7770cd2262ef4f49785348d1"
+      }
+     ]
+    },
+    {
+     "path": "textures/rhea.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":16384,\"height\":8192,\"row_stride_bytes\":32768,\"payload_bytes\":89478480,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/rhea\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":16384,\"height\":8192},{\"byte_offset\":67108864,\"width\":8192,\"height\":4096},{\"byte_offset\":83886080,\"width\":4096,\"height\":2048},{\"byte_offset\":88080384,\"width\":2048,\"height\":1024},{\"byte_offset\":89128960,\"width\":1024,\"height\":512},{\"byte_offset\":89391104,\"width\":512,\"height\":256},{\"byte_offset\":89456640,\"width\":256,\"height\":128},{\"byte_offset\":89473024,\"width\":128,\"height\":64},{\"byte_offset\":89477120,\"width\":64,\"height\":32},{\"byte_offset\":89478144,\"width\":32,\"height\":16},{\"byte_offset\":89478400,\"width\":16,\"height\":8},{\"byte_offset\":89478464,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/iapetus.bc1.zst",
+     "parts": [
+      {
+       "asset": "iapetus.bc1.zst",
+       "bytes": 11914493,
+       "sha256": "2884d2e9a8f73a9e478e71560d48f0359babef8cb6a1a6047de30ab62fd8fb14"
+      }
+     ]
+    },
+    {
+     "path": "textures/iapetus.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":8192,\"height\":4096,\"row_stride_bytes\":16384,\"payload_bytes\":22369616,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/iapetus\",\"source_width\":8192,\"source_height\":4096,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":8192,\"height\":4096},{\"byte_offset\":16777216,\"width\":4096,\"height\":2048},{\"byte_offset\":20971520,\"width\":2048,\"height\":1024},{\"byte_offset\":22020096,\"width\":1024,\"height\":512},{\"byte_offset\":22282240,\"width\":512,\"height\":256},{\"byte_offset\":22347776,\"width\":256,\"height\":128},{\"byte_offset\":22364160,\"width\":128,\"height\":64},{\"byte_offset\":22368256,\"width\":64,\"height\":32},{\"byte_offset\":22369280,\"width\":32,\"height\":16},{\"byte_offset\":22369536,\"width\":16,\"height\":8},{\"byte_offset\":22369600,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/triton.bc1.zst",
+     "parts": [
+      {
+       "asset": "triton.bc1.zst",
+       "bytes": 30820000,
+       "sha256": "d5895ee188ac1eaba1faf943696a7511b9f4dd7daeb43095033945c7cc31812b"
+      }
+     ]
+    },
+    {
+     "path": "textures/triton.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":16384,\"height\":8192,\"row_stride_bytes\":32768,\"payload_bytes\":89478480,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/triton\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":16384,\"height\":8192},{\"byte_offset\":67108864,\"width\":8192,\"height\":4096},{\"byte_offset\":83886080,\"width\":4096,\"height\":2048},{\"byte_offset\":88080384,\"width\":2048,\"height\":1024},{\"byte_offset\":89128960,\"width\":1024,\"height\":512},{\"byte_offset\":89391104,\"width\":512,\"height\":256},{\"byte_offset\":89456640,\"width\":256,\"height\":128},{\"byte_offset\":89473024,\"width\":128,\"height\":64},{\"byte_offset\":89477120,\"width\":64,\"height\":32},{\"byte_offset\":89478144,\"width\":32,\"height\":16},{\"byte_offset\":89478400,\"width\":16,\"height\":8},{\"byte_offset\":89478464,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/pluto.bc1.zst",
+     "parts": [
+      {
+       "asset": "pluto.bc1.zst",
+       "bytes": 20203871,
+       "sha256": "a8f8ebb236c19d3d8fb2d98ce13478302a8978f2d71dab07be67f9bf03a3491e"
+      }
+     ]
+    },
+    {
+     "path": "textures/pluto.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":16384,\"height\":8192,\"row_stride_bytes\":32768,\"payload_bytes\":89478480,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/pluto\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":16384,\"height\":8192},{\"byte_offset\":67108864,\"width\":8192,\"height\":4096},{\"byte_offset\":83886080,\"width\":4096,\"height\":2048},{\"byte_offset\":88080384,\"width\":2048,\"height\":1024},{\"byte_offset\":89128960,\"width\":1024,\"height\":512},{\"byte_offset\":89391104,\"width\":512,\"height\":256},{\"byte_offset\":89456640,\"width\":256,\"height\":128},{\"byte_offset\":89473024,\"width\":128,\"height\":64},{\"byte_offset\":89477120,\"width\":64,\"height\":32},{\"byte_offset\":89478144,\"width\":32,\"height\":16},{\"byte_offset\":89478400,\"width\":16,\"height\":8},{\"byte_offset\":89478464,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/charon.bc1.zst",
+     "parts": [
+      {
+       "asset": "charon.bc1.zst",
+       "bytes": 17380876,
+       "sha256": "bd614a3640be7ebf9bd7efcace355b4064a62b44108e0da8abbb8fbbd8f2a969"
+      }
+     ]
+    },
+    {
+     "path": "textures/charon.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":16384,\"height\":8192,\"row_stride_bytes\":32768,\"payload_bytes\":89478480,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/charon\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":16384,\"height\":8192},{\"byte_offset\":67108864,\"width\":8192,\"height\":4096},{\"byte_offset\":83886080,\"width\":4096,\"height\":2048},{\"byte_offset\":88080384,\"width\":2048,\"height\":1024},{\"byte_offset\":89128960,\"width\":1024,\"height\":512},{\"byte_offset\":89391104,\"width\":512,\"height\":256},{\"byte_offset\":89456640,\"width\":256,\"height\":128},{\"byte_offset\":89473024,\"width\":128,\"height\":64},{\"byte_offset\":89477120,\"width\":64,\"height\":32},{\"byte_offset\":89478144,\"width\":32,\"height\":16},{\"byte_offset\":89478400,\"width\":16,\"height\":8},{\"byte_offset\":89478464,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/ceres.bc1.zst",
+     "parts": [
+      {
+       "asset": "ceres.bc1.zst",
+       "bytes": 51969597,
+       "sha256": "a060d4c9046972ac53b7415190dbf88f85e2fb248c332d8fec575f2b6c31b933"
+      }
+     ]
+    },
+    {
+     "path": "textures/ceres.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":16384,\"height\":8192,\"row_stride_bytes\":32768,\"payload_bytes\":89478480,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/ceres\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":16384,\"height\":8192},{\"byte_offset\":67108864,\"width\":8192,\"height\":4096},{\"byte_offset\":83886080,\"width\":4096,\"height\":2048},{\"byte_offset\":88080384,\"width\":2048,\"height\":1024},{\"byte_offset\":89128960,\"width\":1024,\"height\":512},{\"byte_offset\":89391104,\"width\":512,\"height\":256},{\"byte_offset\":89456640,\"width\":256,\"height\":128},{\"byte_offset\":89473024,\"width\":128,\"height\":64},{\"byte_offset\":89477120,\"width\":64,\"height\":32},{\"byte_offset\":89478144,\"width\":32,\"height\":16},{\"byte_offset\":89478400,\"width\":16,\"height\":8},{\"byte_offset\":89478464,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/vesta.bc1.zst",
+     "parts": [
+      {
+       "asset": "vesta.bc1.zst",
+       "bytes": 44566348,
+       "sha256": "b118678bbba400f79aea61dbf2ad1a4f473f6ed30fcf0035c75f9127d8dd0f6d"
+      }
+     ]
+    },
+    {
+     "path": "textures/vesta.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":16384,\"height\":8192,\"row_stride_bytes\":32768,\"payload_bytes\":89478480,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/vesta\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":16384,\"height\":8192},{\"byte_offset\":67108864,\"width\":8192,\"height\":4096},{\"byte_offset\":83886080,\"width\":4096,\"height\":2048},{\"byte_offset\":88080384,\"width\":2048,\"height\":1024},{\"byte_offset\":89128960,\"width\":1024,\"height\":512},{\"byte_offset\":89391104,\"width\":512,\"height\":256},{\"byte_offset\":89456640,\"width\":256,\"height\":128},{\"byte_offset\":89473024,\"width\":128,\"height\":64},{\"byte_offset\":89477120,\"width\":64,\"height\":32},{\"byte_offset\":89478144,\"width\":32,\"height\":16},{\"byte_offset\":89478400,\"width\":16,\"height\":8},{\"byte_offset\":89478464,\"width\":8,\"height\":4}]}"
+    }
+   ]
+  },
+  {
+   "name": "light",
+   "about": "for little space, instead of `earth` and `planets`: the Earth at 1.2 km, the other worlds at 4K",
+   "instead_of": "earth",
+   "files": [
+    {
+     "path": "vt/earth-day.earthvt",
+     "parts": [
+      {
+       "asset": "light-vt-earth-day.earthvt",
+       "bytes": 244179103,
+       "sha256": "000912e9610f2a95b772dd4a2e00bd537edcb91a4e9777b34f6d3fff70c3d847"
+      }
+     ]
+    },
+    {
+     "path": "textures/earth-static.earthvt",
+     "parts": [
+      {
+       "asset": "light-earth-static.earthvt",
+       "bytes": 104010588,
+       "sha256": "82034f15b31f4ecfb4bfc578cfde0479d2c6d4e13c4cfb42cec0a8e79c3e893b"
+      }
+     ]
+    },
+    {
+     "path": "unreal/unreal-clouds.bc4.zst",
+     "parts": [
+      {
+       "asset": "light-unreal-unreal-clouds.bc4.zst",
+       "bytes": 70868820,
+       "sha256": "86041c3cc3901a9c8403d6f34ed87ec063b88ff18a8b3a439f0e6218f7ae489c"
+      }
+     ]
+    },
+    {
+     "path": "unreal/unreal-clouds.bc4.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":16384,\"height\":8192,\"row_stride_bytes\":32768,\"payload_bytes\":89478480,\"pixel_format\":\"bc4\",\"color_space\":\"linear\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/clouds-43200\",\"source_width\":43200,\"source_height\":21600,\"source_blocks\":1,\"filter\":\"area\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":16384,\"height\":8192},{\"byte_offset\":67108864,\"width\":8192,\"height\":4096},{\"byte_offset\":83886080,\"width\":4096,\"height\":2048},{\"byte_offset\":88080384,\"width\":2048,\"height\":1024},{\"byte_offset\":89128960,\"width\":1024,\"height\":512},{\"byte_offset\":89391104,\"width\":512,\"height\":256},{\"byte_offset\":89456640,\"width\":256,\"height\":128},{\"byte_offset\":89473024,\"width\":128,\"height\":64},{\"byte_offset\":89477120,\"width\":64,\"height\":32},{\"byte_offset\":89478144,\"width\":32,\"height\":16},{\"byte_offset\":89478400,\"width\":16,\"height\":8},{\"byte_offset\":89478464,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "unreal/unreal-aux.bgra.zst",
+     "parts": [
+      {
+       "asset": "unreal-unreal-aux.bgra.zst",
+       "bytes": 31152367,
+       "sha256": "4319990d7d9d6a688afac6b5a1c8810af224eb4ee154cd95df7ec65e88665023"
+      }
+     ]
+    },
+    {
+     "path": "unreal/unreal-aux.bgra.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":4096,\"row_stride_bytes\":16384,\"payload_bytes\":67108864,\"pixel_format\":\"bgra8\",\"color_space\":\"linear\",\"origin\":\"top_left\",\"source_object_path\":\"earth-native/unreal_pack\",\"source_width\":4096,\"source_height\":4096,\"source_blocks\":1,\"filter\":\"area\",\"layout\":\"equirectangular\"}"
+    },
+    {
+     "path": "textures/mercury.bc1.zst",
+     "parts": [
+      {
+       "asset": "light-mercury.bc1.zst",
+       "bytes": 3868405,
+       "sha256": "f37ad8b12d7f9de58b69e9d8b25a35f34822aa8e47a90180860091b8c55fec48"
+      }
+     ]
+    },
+    {
+     "path": "textures/mercury.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":2048,\"row_stride_bytes\":8192,\"payload_bytes\":5592400,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/mercury\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":4096,\"height\":2048},{\"byte_offset\":4194304,\"width\":2048,\"height\":1024},{\"byte_offset\":5242880,\"width\":1024,\"height\":512},{\"byte_offset\":5505024,\"width\":512,\"height\":256},{\"byte_offset\":5570560,\"width\":256,\"height\":128},{\"byte_offset\":5586944,\"width\":128,\"height\":64},{\"byte_offset\":5591040,\"width\":64,\"height\":32},{\"byte_offset\":5592064,\"width\":32,\"height\":16},{\"byte_offset\":5592320,\"width\":16,\"height\":8},{\"byte_offset\":5592384,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/mars.bc1.zst",
+     "parts": [
+      {
+       "asset": "light-mars.bc1.zst",
+       "bytes": 2778987,
+       "sha256": "29937a6d27ddaeedcc165d04dcdc0d34c2a76a0350b279294ba993871ca12612"
+      }
+     ]
+    },
+    {
+     "path": "textures/mars.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":2048,\"row_stride_bytes\":8192,\"payload_bytes\":5592400,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/mars\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":4096,\"height\":2048},{\"byte_offset\":4194304,\"width\":2048,\"height\":1024},{\"byte_offset\":5242880,\"width\":1024,\"height\":512},{\"byte_offset\":5505024,\"width\":512,\"height\":256},{\"byte_offset\":5570560,\"width\":256,\"height\":128},{\"byte_offset\":5586944,\"width\":128,\"height\":64},{\"byte_offset\":5591040,\"width\":64,\"height\":32},{\"byte_offset\":5592064,\"width\":32,\"height\":16},{\"byte_offset\":5592320,\"width\":16,\"height\":8},{\"byte_offset\":5592384,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/mars-relief.bc5.zst",
+     "parts": [
+      {
+       "asset": "light-mars-relief.bc5.zst",
+       "bytes": 8103866,
+       "sha256": "aa84be063730e118a531ca421583b33ce1afbd246fe73eb9d91051150c9ad8d9"
+      }
+     ]
+    },
+    {
+     "path": "textures/mars-relief.bc5.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":2048,\"row_stride_bytes\":16384,\"payload_bytes\":11184800,\"pixel_format\":\"bc5\",\"color_space\":\"linear\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/mars-relief\",\"source_width\":8192,\"source_height\":4096,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":4096,\"height\":2048},{\"byte_offset\":8388608,\"width\":2048,\"height\":1024},{\"byte_offset\":10485760,\"width\":1024,\"height\":512},{\"byte_offset\":11010048,\"width\":512,\"height\":256},{\"byte_offset\":11141120,\"width\":256,\"height\":128},{\"byte_offset\":11173888,\"width\":128,\"height\":64},{\"byte_offset\":11182080,\"width\":64,\"height\":32},{\"byte_offset\":11184128,\"width\":32,\"height\":16},{\"byte_offset\":11184640,\"width\":16,\"height\":8},{\"byte_offset\":11184768,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/jupiter.bc1.zst",
+     "parts": [
+      {
+       "asset": "light-jupiter.bc1.zst",
+       "bytes": 2994465,
+       "sha256": "9be2f0df9d6338b9fee45bd95921948a75cb10893f92e1e654e6a0fbc896a2b1"
+      }
+     ]
+    },
+    {
+     "path": "textures/jupiter.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":2048,\"row_stride_bytes\":8192,\"payload_bytes\":5592400,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/jupiter\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":4096,\"height\":2048},{\"byte_offset\":4194304,\"width\":2048,\"height\":1024},{\"byte_offset\":5242880,\"width\":1024,\"height\":512},{\"byte_offset\":5505024,\"width\":512,\"height\":256},{\"byte_offset\":5570560,\"width\":256,\"height\":128},{\"byte_offset\":5586944,\"width\":128,\"height\":64},{\"byte_offset\":5591040,\"width\":64,\"height\":32},{\"byte_offset\":5592064,\"width\":32,\"height\":16},{\"byte_offset\":5592320,\"width\":16,\"height\":8},{\"byte_offset\":5592384,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/phobos.bc1.zst",
+     "parts": [
+      {
+       "asset": "light-phobos.bc1.zst",
+       "bytes": 2505624,
+       "sha256": "eb3d83af0a7b9a05255c674262cfabda2410ac80d733d548f9bcb285fc6f4bf0"
+      }
+     ]
+    },
+    {
+     "path": "textures/phobos.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":2048,\"row_stride_bytes\":8192,\"payload_bytes\":5592400,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/phobos\",\"source_width\":8192,\"source_height\":4096,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":4096,\"height\":2048},{\"byte_offset\":4194304,\"width\":2048,\"height\":1024},{\"byte_offset\":5242880,\"width\":1024,\"height\":512},{\"byte_offset\":5505024,\"width\":512,\"height\":256},{\"byte_offset\":5570560,\"width\":256,\"height\":128},{\"byte_offset\":5586944,\"width\":128,\"height\":64},{\"byte_offset\":5591040,\"width\":64,\"height\":32},{\"byte_offset\":5592064,\"width\":32,\"height\":16},{\"byte_offset\":5592320,\"width\":16,\"height\":8},{\"byte_offset\":5592384,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/io.bc1.zst",
+     "parts": [
+      {
+       "asset": "light-io.bc1.zst",
+       "bytes": 2645579,
+       "sha256": "687c5d62c8ccd0f3c1d0b2b05d284fc42f23d0926c54cd457b320c097c82df79"
+      }
+     ]
+    },
+    {
+     "path": "textures/io.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":2048,\"row_stride_bytes\":8192,\"payload_bytes\":5592400,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/io\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":4096,\"height\":2048},{\"byte_offset\":4194304,\"width\":2048,\"height\":1024},{\"byte_offset\":5242880,\"width\":1024,\"height\":512},{\"byte_offset\":5505024,\"width\":512,\"height\":256},{\"byte_offset\":5570560,\"width\":256,\"height\":128},{\"byte_offset\":5586944,\"width\":128,\"height\":64},{\"byte_offset\":5591040,\"width\":64,\"height\":32},{\"byte_offset\":5592064,\"width\":32,\"height\":16},{\"byte_offset\":5592320,\"width\":16,\"height\":8},{\"byte_offset\":5592384,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/europa.bc1.zst",
+     "parts": [
+      {
+       "asset": "light-europa.bc1.zst",
+       "bytes": 3314240,
+       "sha256": "80f53a46b49e5873240080194fb082a88b5c0d86e8a17f444f79f8368842e9fa"
+      }
+     ]
+    },
+    {
+     "path": "textures/europa.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":2048,\"row_stride_bytes\":8192,\"payload_bytes\":5592400,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/europa\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":4096,\"height\":2048},{\"byte_offset\":4194304,\"width\":2048,\"height\":1024},{\"byte_offset\":5242880,\"width\":1024,\"height\":512},{\"byte_offset\":5505024,\"width\":512,\"height\":256},{\"byte_offset\":5570560,\"width\":256,\"height\":128},{\"byte_offset\":5586944,\"width\":128,\"height\":64},{\"byte_offset\":5591040,\"width\":64,\"height\":32},{\"byte_offset\":5592064,\"width\":32,\"height\":16},{\"byte_offset\":5592320,\"width\":16,\"height\":8},{\"byte_offset\":5592384,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/ganymede.bc1.zst",
+     "parts": [
+      {
+       "asset": "light-ganymede.bc1.zst",
+       "bytes": 3518172,
+       "sha256": "4a55c12256812694755727840973e1b25d4e03f6987f367a7c3115533801519e"
+      }
+     ]
+    },
+    {
+     "path": "textures/ganymede.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":2048,\"row_stride_bytes\":8192,\"payload_bytes\":5592400,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/ganymede\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":4096,\"height\":2048},{\"byte_offset\":4194304,\"width\":2048,\"height\":1024},{\"byte_offset\":5242880,\"width\":1024,\"height\":512},{\"byte_offset\":5505024,\"width\":512,\"height\":256},{\"byte_offset\":5570560,\"width\":256,\"height\":128},{\"byte_offset\":5586944,\"width\":128,\"height\":64},{\"byte_offset\":5591040,\"width\":64,\"height\":32},{\"byte_offset\":5592064,\"width\":32,\"height\":16},{\"byte_offset\":5592320,\"width\":16,\"height\":8},{\"byte_offset\":5592384,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/callisto.bc1.zst",
+     "parts": [
+      {
+       "asset": "light-callisto.bc1.zst",
+       "bytes": 3534789,
+       "sha256": "2bcf3e397f0c0f5176c3c8110186dd0d53caadc3c1036dafbc341362fc12cf35"
+      }
+     ]
+    },
+    {
+     "path": "textures/callisto.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":2048,\"row_stride_bytes\":8192,\"payload_bytes\":5592400,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/callisto\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":4096,\"height\":2048},{\"byte_offset\":4194304,\"width\":2048,\"height\":1024},{\"byte_offset\":5242880,\"width\":1024,\"height\":512},{\"byte_offset\":5505024,\"width\":512,\"height\":256},{\"byte_offset\":5570560,\"width\":256,\"height\":128},{\"byte_offset\":5586944,\"width\":128,\"height\":64},{\"byte_offset\":5591040,\"width\":64,\"height\":32},{\"byte_offset\":5592064,\"width\":32,\"height\":16},{\"byte_offset\":5592320,\"width\":16,\"height\":8},{\"byte_offset\":5592384,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/mimas.bc1.zst",
+     "parts": [
+      {
+       "asset": "light-mimas.bc1.zst",
+       "bytes": 3136883,
+       "sha256": "90e5bebf1e3774f5d0859537ac91c48710e9bb110930025765fc30959c2e67d5"
+      }
+     ]
+    },
+    {
+     "path": "textures/mimas.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":2048,\"row_stride_bytes\":8192,\"payload_bytes\":5592400,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/mimas\",\"source_width\":8192,\"source_height\":4096,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":4096,\"height\":2048},{\"byte_offset\":4194304,\"width\":2048,\"height\":1024},{\"byte_offset\":5242880,\"width\":1024,\"height\":512},{\"byte_offset\":5505024,\"width\":512,\"height\":256},{\"byte_offset\":5570560,\"width\":256,\"height\":128},{\"byte_offset\":5586944,\"width\":128,\"height\":64},{\"byte_offset\":5591040,\"width\":64,\"height\":32},{\"byte_offset\":5592064,\"width\":32,\"height\":16},{\"byte_offset\":5592320,\"width\":16,\"height\":8},{\"byte_offset\":5592384,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/enceladus.bc1.zst",
+     "parts": [
+      {
+       "asset": "light-enceladus.bc1.zst",
+       "bytes": 3333398,
+       "sha256": "dee3d0253c3b7d43c713779f8bbb01d4592fba645a31aed7612c5d3040dc5781"
+      }
+     ]
+    },
+    {
+     "path": "textures/enceladus.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":2048,\"row_stride_bytes\":8192,\"payload_bytes\":5592400,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/enceladus\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":4096,\"height\":2048},{\"byte_offset\":4194304,\"width\":2048,\"height\":1024},{\"byte_offset\":5242880,\"width\":1024,\"height\":512},{\"byte_offset\":5505024,\"width\":512,\"height\":256},{\"byte_offset\":5570560,\"width\":256,\"height\":128},{\"byte_offset\":5586944,\"width\":128,\"height\":64},{\"byte_offset\":5591040,\"width\":64,\"height\":32},{\"byte_offset\":5592064,\"width\":32,\"height\":16},{\"byte_offset\":5592320,\"width\":16,\"height\":8},{\"byte_offset\":5592384,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/tethys.bc1.zst",
+     "parts": [
+      {
+       "asset": "light-tethys.bc1.zst",
+       "bytes": 3348962,
+       "sha256": "a9027c2f468d0ee123a6d6fbcd4828b8ad46b29d18b0f86bd796fe344c0ad77c"
+      }
+     ]
+    },
+    {
+     "path": "textures/tethys.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":2048,\"row_stride_bytes\":8192,\"payload_bytes\":5592400,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/tethys\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":4096,\"height\":2048},{\"byte_offset\":4194304,\"width\":2048,\"height\":1024},{\"byte_offset\":5242880,\"width\":1024,\"height\":512},{\"byte_offset\":5505024,\"width\":512,\"height\":256},{\"byte_offset\":5570560,\"width\":256,\"height\":128},{\"byte_offset\":5586944,\"width\":128,\"height\":64},{\"byte_offset\":5591040,\"width\":64,\"height\":32},{\"byte_offset\":5592064,\"width\":32,\"height\":16},{\"byte_offset\":5592320,\"width\":16,\"height\":8},{\"byte_offset\":5592384,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/dione.bc1.zst",
+     "parts": [
+      {
+       "asset": "light-dione.bc1.zst",
+       "bytes": 3361700,
+       "sha256": "9ad8a99b85805540abf72b2c3e786920274eedc8cc29dc461bb2dbcadf44421e"
+      }
+     ]
+    },
+    {
+     "path": "textures/dione.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":2048,\"row_stride_bytes\":8192,\"payload_bytes\":5592400,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/dione\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":4096,\"height\":2048},{\"byte_offset\":4194304,\"width\":2048,\"height\":1024},{\"byte_offset\":5242880,\"width\":1024,\"height\":512},{\"byte_offset\":5505024,\"width\":512,\"height\":256},{\"byte_offset\":5570560,\"width\":256,\"height\":128},{\"byte_offset\":5586944,\"width\":128,\"height\":64},{\"byte_offset\":5591040,\"width\":64,\"height\":32},{\"byte_offset\":5592064,\"width\":32,\"height\":16},{\"byte_offset\":5592320,\"width\":16,\"height\":8},{\"byte_offset\":5592384,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/rhea.bc1.zst",
+     "parts": [
+      {
+       "asset": "light-rhea.bc1.zst",
+       "bytes": 3083502,
+       "sha256": "03eb7c73c55035111cc642dc53944ad96d459125071572b05db1aa15c856b02d"
+      }
+     ]
+    },
+    {
+     "path": "textures/rhea.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":2048,\"row_stride_bytes\":8192,\"payload_bytes\":5592400,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/rhea\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":4096,\"height\":2048},{\"byte_offset\":4194304,\"width\":2048,\"height\":1024},{\"byte_offset\":5242880,\"width\":1024,\"height\":512},{\"byte_offset\":5505024,\"width\":512,\"height\":256},{\"byte_offset\":5570560,\"width\":256,\"height\":128},{\"byte_offset\":5586944,\"width\":128,\"height\":64},{\"byte_offset\":5591040,\"width\":64,\"height\":32},{\"byte_offset\":5592064,\"width\":32,\"height\":16},{\"byte_offset\":5592320,\"width\":16,\"height\":8},{\"byte_offset\":5592384,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/iapetus.bc1.zst",
+     "parts": [
+      {
+       "asset": "light-iapetus.bc1.zst",
+       "bytes": 3310336,
+       "sha256": "544f53b2626fe16c53871a6f7d3e13fd8b641b89fd6c057f8f142db54d83964d"
+      }
+     ]
+    },
+    {
+     "path": "textures/iapetus.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":2048,\"row_stride_bytes\":8192,\"payload_bytes\":5592400,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/iapetus\",\"source_width\":8192,\"source_height\":4096,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":4096,\"height\":2048},{\"byte_offset\":4194304,\"width\":2048,\"height\":1024},{\"byte_offset\":5242880,\"width\":1024,\"height\":512},{\"byte_offset\":5505024,\"width\":512,\"height\":256},{\"byte_offset\":5570560,\"width\":256,\"height\":128},{\"byte_offset\":5586944,\"width\":128,\"height\":64},{\"byte_offset\":5591040,\"width\":64,\"height\":32},{\"byte_offset\":5592064,\"width\":32,\"height\":16},{\"byte_offset\":5592320,\"width\":16,\"height\":8},{\"byte_offset\":5592384,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/triton.bc1.zst",
+     "parts": [
+      {
+       "asset": "light-triton.bc1.zst",
+       "bytes": 1912668,
+       "sha256": "067a2fa8b2672dd7e9d4aef87c04d0bf33c77d1a72f75dd02e946dd67284aaba"
+      }
+     ]
+    },
+    {
+     "path": "textures/triton.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":2048,\"row_stride_bytes\":8192,\"payload_bytes\":5592400,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/triton\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":4096,\"height\":2048},{\"byte_offset\":4194304,\"width\":2048,\"height\":1024},{\"byte_offset\":5242880,\"width\":1024,\"height\":512},{\"byte_offset\":5505024,\"width\":512,\"height\":256},{\"byte_offset\":5570560,\"width\":256,\"height\":128},{\"byte_offset\":5586944,\"width\":128,\"height\":64},{\"byte_offset\":5591040,\"width\":64,\"height\":32},{\"byte_offset\":5592064,\"width\":32,\"height\":16},{\"byte_offset\":5592320,\"width\":16,\"height\":8},{\"byte_offset\":5592384,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/pluto.bc1.zst",
+     "parts": [
+      {
+       "asset": "light-pluto.bc1.zst",
+       "bytes": 1837680,
+       "sha256": "30530b845b83c2612b4c159f4cf9575bac47d8b17a35bd929bd261c7fada0e4f"
+      }
+     ]
+    },
+    {
+     "path": "textures/pluto.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":2048,\"row_stride_bytes\":8192,\"payload_bytes\":5592400,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/pluto\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":4096,\"height\":2048},{\"byte_offset\":4194304,\"width\":2048,\"height\":1024},{\"byte_offset\":5242880,\"width\":1024,\"height\":512},{\"byte_offset\":5505024,\"width\":512,\"height\":256},{\"byte_offset\":5570560,\"width\":256,\"height\":128},{\"byte_offset\":5586944,\"width\":128,\"height\":64},{\"byte_offset\":5591040,\"width\":64,\"height\":32},{\"byte_offset\":5592064,\"width\":32,\"height\":16},{\"byte_offset\":5592320,\"width\":16,\"height\":8},{\"byte_offset\":5592384,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/charon.bc1.zst",
+     "parts": [
+      {
+       "asset": "light-charon.bc1.zst",
+       "bytes": 1713190,
+       "sha256": "6562349cf8da1adb7cd103611f2f4cdb27f434995452a88eb596771577d7fc77"
+      }
+     ]
+    },
+    {
+     "path": "textures/charon.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":2048,\"row_stride_bytes\":8192,\"payload_bytes\":5592400,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/charon\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":4096,\"height\":2048},{\"byte_offset\":4194304,\"width\":2048,\"height\":1024},{\"byte_offset\":5242880,\"width\":1024,\"height\":512},{\"byte_offset\":5505024,\"width\":512,\"height\":256},{\"byte_offset\":5570560,\"width\":256,\"height\":128},{\"byte_offset\":5586944,\"width\":128,\"height\":64},{\"byte_offset\":5591040,\"width\":64,\"height\":32},{\"byte_offset\":5592064,\"width\":32,\"height\":16},{\"byte_offset\":5592320,\"width\":16,\"height\":8},{\"byte_offset\":5592384,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/ceres.bc1.zst",
+     "parts": [
+      {
+       "asset": "light-ceres.bc1.zst",
+       "bytes": 3541720,
+       "sha256": "4d7f57aeb76b91564f5c88a805c9c97f1dbd605cf952f43c475b023c3c1b7d30"
+      }
+     ]
+    },
+    {
+     "path": "textures/ceres.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":2048,\"row_stride_bytes\":8192,\"payload_bytes\":5592400,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/ceres\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":4096,\"height\":2048},{\"byte_offset\":4194304,\"width\":2048,\"height\":1024},{\"byte_offset\":5242880,\"width\":1024,\"height\":512},{\"byte_offset\":5505024,\"width\":512,\"height\":256},{\"byte_offset\":5570560,\"width\":256,\"height\":128},{\"byte_offset\":5586944,\"width\":128,\"height\":64},{\"byte_offset\":5591040,\"width\":64,\"height\":32},{\"byte_offset\":5592064,\"width\":32,\"height\":16},{\"byte_offset\":5592320,\"width\":16,\"height\":8},{\"byte_offset\":5592384,\"width\":8,\"height\":4}]}"
+    },
+    {
+     "path": "textures/vesta.bc1.zst",
+     "parts": [
+      {
+       "asset": "light-vesta.bc1.zst",
+       "bytes": 3193747,
+       "sha256": "2deb02a1aee713f99f4aa140ad1de654327b5a5e4e8325a34150bd1b5233938a"
+      }
+     ]
+    },
+    {
+     "path": "textures/vesta.bc1.json",
+     "text": "{\"schema_version\":1,\"asset\":\"earth_native_preview_texture\",\"width\":4096,\"height\":2048,\"row_stride_bytes\":8192,\"payload_bytes\":5592400,\"pixel_format\":\"bc1\",\"color_space\":\"srgb\",\"origin\":\"top_left\",\"source_object_path\":\"NASA/vesta\",\"source_width\":16384,\"source_height\":8192,\"source_blocks\":1,\"filter\":\"lanczos\",\"rgb_filter\":\"linear-light-srgb-v1\",\"layout\":\"equirectangular\",\"mips\":[{\"byte_offset\":0,\"width\":4096,\"height\":2048},{\"byte_offset\":4194304,\"width\":2048,\"height\":1024},{\"byte_offset\":5242880,\"width\":1024,\"height\":512},{\"byte_offset\":5505024,\"width\":512,\"height\":256},{\"byte_offset\":5570560,\"width\":256,\"height\":128},{\"byte_offset\":5586944,\"width\":128,\"height\":64},{\"byte_offset\":5591040,\"width\":64,\"height\":32},{\"byte_offset\":5592064,\"width\":32,\"height\":16},{\"byte_offset\":5592320,\"width\":16,\"height\":8},{\"byte_offset\":5592384,\"width\":8,\"height\":4}]}"
+    }
+   ]
+  }
+ ]
+}

@@ -31,10 +31,10 @@ const MAPS: &[(&str, &str, &[&str])] = &[
     ("EARTH_NATIVE_VENUS", "venus", &["bc1", "bgra"]),
     ("EARTH_NATIVE_MARS", "mars", &["bc1", "bgra"]),
     ("EARTH_NATIVE_JUPITER", "jupiter", &["bc1", "bgra"]),
-    ("EARTH_NATIVE_SATURN", "saturn", &["bc1", "bgra"]),
+    ("EARTH_NATIVE_SATURN", "saturn", &["bgra", "bc1"]),
     ("EARTH_NATIVE_SATURN_RING", "saturn-ring", &["bgra"]),
-    ("EARTH_NATIVE_URANUS", "uranus", &["bc1", "bgra"]),
-    ("EARTH_NATIVE_NEPTUNE", "neptune", &["bc1", "bgra"]),
+    ("EARTH_NATIVE_URANUS", "uranus", &["bgra", "bc1"]),
+    ("EARTH_NATIVE_NEPTUNE", "neptune", &["bgra", "bc1"]),
     ("EARTH_NATIVE_CLOUDS_A", "clouds", &["bc4"]),
     ("EARTH_NATIVE_CLOUDS_BA", "cloud-empty", &["bgra"]),
     ("EARTH_NATIVE_DESERT_CLOUD_MASK", "desert", &["bgra"]),
@@ -64,7 +64,20 @@ fn candidates() -> Vec<PathBuf> {
     paths
 }
 
-fn texture_dir(data_dir: &Path) -> PathBuf {
+/// The user's own data directory, whether it exists yet or not: the order of
+/// `DATA` in pipeline/data_pipeline.py (empty values are unset).
+pub fn user_data_dir() -> Option<PathBuf> {
+    user_data_dir_from(|name| env::var_os(name))
+}
+
+fn user_data_dir_from(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let var = |name| var(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+    var("EARTH_NATIVE_DATA_DIR")
+        .or_else(|| var("XDG_DATA_HOME").map(|dir| dir.join("earth-native")))
+        .or_else(|| var("HOME").map(|home| home.join(".local/share/earth-native")))
+}
+
+pub fn texture_dir(data_dir: &Path) -> PathBuf {
     let name = std::fs::read(data_dir.join("active.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
@@ -74,10 +87,9 @@ fn texture_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(name)
 }
 
+/// `path` when the map is there, plain or as `path.zst` (packed_file.rs).
 fn with_sidecar(path: PathBuf) -> Option<PathBuf> {
-    let mut sidecar = path.clone().into_os_string();
-    sidecar.push(".json");
-    (path.is_file() && Path::new(&sidecar).is_file()).then_some(path)
+    crate::packed_file::exists_with_sidecar(&path).then_some(path)
 }
 
 /// Export the texture pack's variables; returns the texture directory used.
@@ -93,7 +105,7 @@ pub fn configure_environment() -> Option<PathBuf> {
     })?;
     // SAFETY (single-threaded): runs at startup before any thread is spawned.
     env::set_var("EARTH_NATIVE_NASA_DATA", &textures);
-    let clouds_ok = with_sidecar(textures.join("clouds.bc4")).is_some();
+    let clouds_ok = ["clouds.bc4", "clouds-tail.bc4"].iter().any(|name| with_sidecar(textures.join(name)).is_some());
     if clouds_ok && env::var_os("EARTH_NATIVE_CLOUDS_A").is_none() {
         env::set_var("EARTH_NATIVE_NASA_CLOUDS", "1");
     }
@@ -113,14 +125,18 @@ pub fn configure_environment() -> Option<PathBuf> {
         if env::var_os(variable).is_some() {
             continue;
         }
-        let stem = match (use_static, *stem) {
-            (true, "night" | "clouds" | "relief") => format!("{stem}-tail"),
-            _ => (*stem).to_owned(),
+        let find = |stem: &str| {
+            extensions.iter().find_map(|extension| with_sidecar(textures.join(format!("{stem}.{extension}"))))
         };
-        if let Some(path) = extensions
-            .iter()
-            .find_map(|extension| with_sidecar(textures.join(format!("{stem}.{extension}"))))
-        {
+        // With the streamed container only the tails; without it the full
+        // map, or on the small texture set the tail alone (10 km a texel).
+        let tail = || find(&format!("{stem}-tail"));
+        let path = match (*stem, use_static) {
+            ("night" | "clouds" | "relief", true) => tail(),
+            ("night" | "clouds" | "relief", false) => find(stem).or_else(tail),
+            _ => find(stem),
+        };
+        if let Some(path) = path {
             env::set_var(variable, path);
         }
     }
@@ -154,16 +170,10 @@ pub fn configure_environment() -> Option<PathBuf> {
 }
 
 /// The weather pipeline always writes to the user's data dir, even when the
-/// texture pack comes from a system prefix such as `/usr/share`: the same
-/// order as `DATA` in pipeline/data_pipeline.py (empty values are unset).
+/// texture pack comes from a system prefix such as `/usr/share`.
 /// Falls back to the texture pack's dir only when no home is known.
 fn weather_manifest(data_dir: &Path, var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
-    let var = |name| var(name).filter(|value| !value.is_empty()).map(PathBuf::from);
-    var("EARTH_NATIVE_DATA_DIR")
-        .or_else(|| var("XDG_DATA_HOME").map(|dir| dir.join("earth-native")))
-        .or_else(|| var("HOME").map(|home| home.join(".local/share/earth-native")))
-        .unwrap_or_else(|| data_dir.to_owned())
-        .join("weather/current.json")
+    user_data_dir_from(var).unwrap_or_else(|| data_dir.to_owned()).join("weather/current.json")
 }
 
 /// UTC calendar month (1-12) of the system clock.

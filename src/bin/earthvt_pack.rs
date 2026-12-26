@@ -1,22 +1,44 @@
+//! usage: earthvt-pack MANIFEST.json OUTPUT.earthvt
+//!        earthvt-pack compress IN.earthvt OUT.earthvt [--drop-mips N]
+//!        earthvt-pack squeeze FILE...          (writes FILE.zst beside each)
+//!        earthvt-pack verify A.earthvt B.earthvt [--drop-mips N]
+//!
+//! `compress` and `squeeze` make the texture pack: the same pixels in less
+//! space. `--drop-mips 1` leaves the finest level out (a quarter of the size,
+//! half the resolution). `verify` decodes every tile of B and compares it
+//! with A's.
 #![allow(dead_code)] // Shares the runtime format parser for pack-time validation.
 
 #[path = "../earthvt.rs"]
 mod earthvt;
+#[path = "../packed_file.rs"]
+mod packed_file;
 
 use std::{
+    collections::HashMap,
     env,
+    ffi::OsString,
     fs::{self, File, OpenOptions},
-    io::{BufReader, Read, Seek, SeekFrom, Write},
+    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use earthvt::{
     full_mip_count, EarthVt, LayerDescriptor, PixelFormat, TextureChannel, TileKey, GUTTER_SIZE,
     HEADER_BYTES, INDEX_ENTRY_BYTES, LAYER_ENTRY_BYTES, LAYER_FLAG_CLAMP_Y, LAYER_FLAG_SRGB,
-    LAYER_FLAG_WRAP_X, MAGIC, PAYLOAD_ALIGNMENT, TILE_SIZE, VERSION,
+    LAYER_FLAG_WRAP_X, MAGIC, PAYLOAD_ALIGNMENT, TILE_FLAG_ZSTD, TILE_SIZE, VERSION, VERSION_COMPRESSED,
 };
-use memmap2::MmapOptions;
+use memmap2::{Mmap, MmapOptions};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+type Failure = Box<dyn std::error::Error>;
+
+/// zstd's highest regular level: packing is done once, decoding costs the same.
+const LEVEL: i32 = 19;
+/// Tiles read, compressed and written at a time (up to 285 MB of BC7).
+const BATCH: usize = 4_096;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,18 +94,236 @@ fn main() {
     }
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let mut arguments = env::args_os().skip(1);
-    let manifest_path = arguments
-        .next()
-        .ok_or("usage: earthvt-pack MANIFEST.json OUTPUT.earthvt")?;
-    let output_path = arguments
-        .next()
-        .ok_or("usage: earthvt-pack MANIFEST.json OUTPUT.earthvt")?;
-    if arguments.next().is_some() {
-        return Err("usage: earthvt-pack MANIFEST.json OUTPUT.earthvt".into());
+fn run() -> Result<(), Failure> {
+    const USAGE: &str = "usage: earthvt-pack {MANIFEST.json OUTPUT.earthvt | compress IN OUT [--drop-mips N] | squeeze FILE... | verify A B [--drop-mips N]}";
+    let mut arguments: Vec<OsString> = env::args_os().skip(1).collect();
+    let mut drop_mips = 0;
+    if let Some(at) = arguments.iter().position(|argument| argument == "--drop-mips") {
+        drop_mips = arguments.get(at + 1).and_then(|value| value.to_str()).ok_or(USAGE)?.parse()?;
+        arguments.drain(at..at + 2);
     }
-    pack(Path::new(&manifest_path), Path::new(&output_path))
+    let paths: Vec<&Path> = arguments.iter().map(Path::new).collect();
+    match (arguments.first().and_then(|first| first.to_str()), paths.as_slice()) {
+        (Some("compress"), [_, input, output]) => compress(input, output, drop_mips),
+        (Some("verify"), [_, a, b]) => verify(a, b, drop_mips),
+        (Some("squeeze"), [_, files @ ..]) if !files.is_empty() => files.iter().try_for_each(|file| squeeze(file)),
+        (Some(_), [manifest, output]) => pack(manifest, output),
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn map(path: &Path) -> Result<(File, Mmap), Failure> {
+    let file = File::open(path)?;
+    let bytes = unsafe { MmapOptions::new().map(&file)? };
+    Ok((file, bytes))
+}
+
+/// Worker threads: a quarter of the logical cores, so a pack build of many
+/// minutes leaves the machine usable; EARTHVT_PACK_THREADS overrides it.
+fn threads() -> usize {
+    let set = std::env::var("EARTHVT_PACK_THREADS").ok().and_then(|value| value.parse().ok());
+    set.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()) / 4).max(1)
+}
+
+/// Runs `work` for 0..count on the worker threads, results in order.
+fn parallel<T: Send>(count: usize, work: impl Fn(usize) -> Result<T, String> + Sync) -> Result<Vec<T>, Failure> {
+    let threads = threads();
+    let next = AtomicUsize::new(0);
+    let mut results: Vec<(usize, T)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= count {
+                            return Ok::<_, String>(done);
+                        }
+                        done.push((index, work(index)?));
+                    }
+                })
+            })
+            .collect();
+        let mut all = Vec::with_capacity(count);
+        for worker in workers {
+            all.extend(worker.join().map_err(|_| "worker thread failed".to_owned())??);
+        }
+        Ok::<_, String>(all)
+    })?;
+    results.sort_by_key(|(index, _)| *index);
+    Ok(results.into_iter().map(|(_, result)| result).collect())
+}
+
+/// One tile's GPU payload, from either version of the container.
+fn plain_tile(file: &File, entry: earthvt::TileIndexEntry, format: PixelFormat) -> Result<Vec<u8>, String> {
+    let mut stored = vec![0; entry.payload_bytes as usize];
+    packed_file::read_exact_at(file, &mut stored, entry.payload_offset).map_err(|error| error.to_string())?;
+    if !entry.is_compressed() {
+        return Ok(stored);
+    }
+    let plain = zstd::bulk::decompress(&stored, format.encoded_tile_bytes() as usize).map_err(|error| error.to_string())?;
+    if plain.len() as u64 != format.encoded_tile_bytes() {
+        return Err(format!("tile {:?} decodes to {} bytes", entry.key, plain.len()));
+    }
+    Ok(plain)
+}
+
+/// A layer without its `drop` finest levels: level `drop` becomes level 0.
+fn coarser(layer: LayerDescriptor, drop: u16) -> Result<LayerDescriptor, Failure> {
+    let (base_width, base_height) = layer.mip_dimensions(drop).ok_or("--drop-mips exceeds the pyramid")?;
+    let mut coarse = LayerDescriptor { base_width, base_height, mip_count: layer.mip_count - drop, ..layer };
+    if full_mip_count(base_width, base_height) != Some(coarse.mip_count) {
+        return Err("the remaining levels are no complete pyramid".into());
+    }
+    coarse.index_count = coarse.expected_tile_count().ok_or("tile count overflow")?;
+    Ok(coarse)
+}
+
+fn compress(input: &Path, output: &Path, drop_mips: u16) -> Result<(), Failure> {
+    let (file, bytes) = map(input)?;
+    let source = EarthVt::parse(&bytes)?;
+    let mut layers = Vec::new();
+    let mut entries = Vec::new();
+    for layer in source.layers() {
+        let mut coarse = coarser(*layer, drop_mips)?;
+        coarse.first_index = u32::try_from(entries.len())?;
+        entries.extend(source.entries().filter(|entry| entry.key.layer == layer.id && entry.key.mip >= drop_mips)
+            .map(|entry| (entry, layer.format)));
+        if entries.len() != (coarse.first_index + coarse.index_count) as usize {
+            return Err("unexpected tile count".into());
+        }
+        layers.push(coarse);
+    }
+    let index_offset = (HEADER_BYTES + layers.len() * LAYER_ENTRY_BYTES) as u64;
+    let payload_offset = align(index_offset + (entries.len() * INDEX_ENTRY_BYTES) as u64, PAYLOAD_ALIGNMENT)?;
+    let temporary = output.with_extension(format!("earthvt.tmp.{}", std::process::id()));
+    let mut out = BufWriter::new(OpenOptions::new().create_new(true).write(true).open(&temporary)?);
+    let written = (|| -> Result<u64, Failure> {
+        out.seek(SeekFrom::Start(payload_offset))?;
+        let mut index = Vec::with_capacity(entries.len() * INDEX_ENTRY_BYTES);
+        let mut cursor = payload_offset;
+        // Equal tiles (open sea, dark night) are stored once.
+        let mut stored: HashMap<[u8; 32], (u64, u64, u32)> = HashMap::new();
+        for batch in entries.chunks(BATCH) {
+            let tiles = parallel(batch.len(), |i| {
+                let (entry, format) = batch[i];
+                let plain = plain_tile(&file, entry, format)?;
+                let packed = zstd::bulk::compress(&plain, LEVEL).map_err(|error| error.to_string())?;
+                let (payload, flags) = if packed.len() < plain.len() { (packed, TILE_FLAG_ZSTD) } else { (plain, 0) };
+                Ok((<[u8; 32]>::from(Sha256::digest(&payload)), payload, flags))
+            })?;
+            for ((entry, _), (digest, payload, flags)) in batch.iter().zip(tiles) {
+                let (offset, length, flags) = match stored.get(&digest) {
+                    Some(place) => *place,
+                    None => {
+                        if flags == 0 {
+                            let aligned = align(cursor, PAYLOAD_ALIGNMENT)?;
+                            out.write_all(&vec![0; (aligned - cursor) as usize])?;
+                            cursor = aligned;
+                        }
+                        out.write_all(&payload)?;
+                        let place = (cursor, payload.len() as u64, flags);
+                        cursor += payload.len() as u64;
+                        stored.insert(digest, place);
+                        place
+                    }
+                };
+                let mut row = [0_u8; INDEX_ENTRY_BYTES];
+                put_u16(&mut row, 0, entry.key.layer);
+                put_u16(&mut row, 2, entry.key.mip - drop_mips);
+                put_u32(&mut row, 4, entry.key.x);
+                put_u32(&mut row, 8, entry.key.y);
+                put_u32(&mut row, 12, flags);
+                put_u64(&mut row, 16, offset);
+                put_u64(&mut row, 24, length);
+                put_u32(&mut row, 32, entry.content_hash);
+                index.extend_from_slice(&row);
+            }
+        }
+        out.seek(SeekFrom::Start(0))?;
+        out.write_all(&header_bytes(VERSION_COMPRESSED, layers.len(), entries.len(), index_offset, payload_offset, cursor)?)?;
+        for layer in &layers {
+            out.write_all(&layer_bytes(layer))?;
+        }
+        out.write_all(&index)?;
+        out.flush()?;
+        out.get_ref().sync_all()?;
+        Ok(cursor)
+    })();
+    let size = written.and_then(|size| {
+        EarthVt::parse(&map(&temporary)?.1)?;
+        fs::rename(&temporary, output)?;
+        Ok(size)
+    }).inspect_err(|_| {
+        let _ = fs::remove_file(&temporary);
+    })?;
+    println!("{}: {} tiles, {size} bytes ({:.1} % of {})", output.display(), entries.len(),
+        100.0 * size as f64 / bytes.len() as f64, bytes.len());
+    Ok(())
+}
+
+fn verify(a: &Path, b: &Path, drop_mips: u16) -> Result<(), Failure> {
+    let ((file_a, bytes_a), (file_b, bytes_b)) = (map(a)?, map(b)?);
+    let (a, b) = (EarthVt::parse(&bytes_a)?, EarthVt::parse(&bytes_b)?);
+    let count = b.header().index_count as usize;
+    parallel(count, |i| {
+        let theirs = b.index_entry(i as u32).ok_or("missing entry")?;
+        let key = TileKey { mip: theirs.key.mip + drop_mips, ..theirs.key };
+        let ours = a.tile_entry(key).ok_or_else(|| format!("{key:?} is not in the first container"))?;
+        let format = a.layer(key.layer).ok_or("missing layer")?.format;
+        if ours.content_hash != theirs.content_hash
+            || plain_tile(&file_a, ours, format)? != plain_tile(&file_b, theirs, format)?
+        {
+            return Err(format!("{key:?} differs"));
+        }
+        Ok(())
+    })?;
+    println!("{count} tiles identical");
+    Ok(())
+}
+
+fn squeeze(path: &Path) -> Result<(), Failure> {
+    let plain = fs::read(path)?;
+    let packed = packed_file::squeeze(&plain, LEVEL, threads())?;
+    let target = packed_file::compressed_path(path);
+    let temporary = target.with_extension(format!("zst.tmp.{}", std::process::id()));
+    fs::write(&temporary, &packed)?;
+    fs::rename(&temporary, &target)?;
+    println!("{}: {} -> {} bytes ({:.1} %)", path.display(), plain.len(), packed.len(),
+        100.0 * packed.len() as f64 / plain.len().max(1) as f64);
+    Ok(())
+}
+
+fn header_bytes(version: u16, layers: usize, tiles: usize, index_offset: u64, payload_offset: u64, file_bytes: u64) -> Result<[u8; HEADER_BYTES], Failure> {
+    let mut header = [0_u8; HEADER_BYTES];
+    header[..8].copy_from_slice(&MAGIC);
+    put_u16(&mut header, 8, version);
+    put_u16(&mut header, 10, HEADER_BYTES as u16);
+    put_u16(&mut header, 16, TILE_SIZE);
+    put_u16(&mut header, 18, GUTTER_SIZE);
+    put_u16(&mut header, 20, u16::try_from(layers)?);
+    put_u16(&mut header, 22, LAYER_ENTRY_BYTES as u16);
+    put_u16(&mut header, 24, INDEX_ENTRY_BYTES as u16);
+    put_u32(&mut header, 28, u32::try_from(tiles)?);
+    put_u64(&mut header, 32, HEADER_BYTES as u64);
+    put_u64(&mut header, 40, index_offset);
+    put_u64(&mut header, 48, payload_offset);
+    put_u64(&mut header, 56, file_bytes);
+    Ok(header)
+}
+
+fn layer_bytes(layer: &LayerDescriptor) -> [u8; LAYER_ENTRY_BYTES] {
+    let mut entry = [0_u8; LAYER_ENTRY_BYTES];
+    put_u16(&mut entry, 0, layer.id);
+    put_u16(&mut entry, 2, layer.channel.raw());
+    put_u16(&mut entry, 4, layer.format.raw());
+    put_u16(&mut entry, 6, layer.mip_count);
+    put_u32(&mut entry, 8, layer.base_width);
+    put_u32(&mut entry, 12, layer.base_height);
+    put_u32(&mut entry, 16, layer.first_index);
+    put_u32(&mut entry, 20, layer.index_count);
+    put_u32(&mut entry, 24, layer.flags);
+    entry
 }
 
 fn pack(manifest_path: &Path, output_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -300,36 +540,13 @@ fn write_container(
         .write(true)
         .open(output)?;
     file.set_len(file_bytes)?;
-    let mut header = [0_u8; HEADER_BYTES];
-    header[..8].copy_from_slice(&MAGIC);
-    put_u16(&mut header, 8, VERSION);
-    put_u16(&mut header, 10, HEADER_BYTES as u16);
-    put_u16(&mut header, 16, TILE_SIZE);
-    put_u16(&mut header, 18, GUTTER_SIZE);
-    put_u16(&mut header, 20, u16::try_from(layers.len())?);
-    put_u16(&mut header, 22, LAYER_ENTRY_BYTES as u16);
-    put_u16(&mut header, 24, INDEX_ENTRY_BYTES as u16);
-    put_u32(&mut header, 28, index_count);
-    put_u64(&mut header, 32, layer_table_offset);
-    put_u64(&mut header, 40, index_offset);
-    put_u64(&mut header, 48, payload_offset);
-    put_u64(&mut header, 56, file_bytes);
+    let header = header_bytes(VERSION, layers.len(), index_count as usize, index_offset, payload_offset, file_bytes)?;
     file.seek(SeekFrom::Start(0))?;
     file.write_all(&header)?;
 
     file.seek(SeekFrom::Start(layer_table_offset))?;
     for layer in layers {
-        let mut entry = [0_u8; LAYER_ENTRY_BYTES];
-        put_u16(&mut entry, 0, layer.descriptor.id);
-        put_u16(&mut entry, 2, layer.descriptor.channel.raw());
-        put_u16(&mut entry, 4, layer.descriptor.format.raw());
-        put_u16(&mut entry, 6, layer.descriptor.mip_count);
-        put_u32(&mut entry, 8, layer.descriptor.base_width);
-        put_u32(&mut entry, 12, layer.descriptor.base_height);
-        put_u32(&mut entry, 16, layer.descriptor.first_index);
-        put_u32(&mut entry, 20, layer.descriptor.index_count);
-        put_u32(&mut entry, 24, layer.descriptor.flags);
-        file.write_all(&entry)?;
+        file.write_all(&layer_bytes(&layer.descriptor))?;
     }
 
     file.seek(SeekFrom::Start(index_offset))?;
@@ -448,5 +665,64 @@ mod tests {
             expected_key_at(&layer, 2).unwrap(),
             TileKey::new(1, 1, 0, 0)
         );
+    }
+
+    #[test]
+    fn a_compressed_container_holds_the_same_tiles() {
+        let folder = env::temp_dir().join(format!("earthvt-pack-test-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        // Levels of 2x1, 1x1, ... tiles; two of them equal, one of them noise.
+        let bytes = PixelFormat::Bc7.encoded_tile_bytes() as usize;
+        let mut state = 1_u32;
+        let noise: Vec<u8> = (0..bytes)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        let mips = full_mip_count(512, 256).unwrap();
+        let mut tiles = Vec::new();
+        for mip in 0..mips {
+            for x in 0..if mip == 0 { 2 } else { 1 } {
+                let content = if mip == 1 { noise.clone() } else { vec![(mip / 2) as u8; bytes] };
+                let name = format!("{mip}-{x}.bc7");
+                fs::write(folder.join(&name), content).unwrap();
+                tiles.push(serde_json::json!({"mip": mip, "x": x, "y": 0, "path": name, "content_hash": mip}));
+            }
+        }
+        let manifest = serde_json::json!({"layers": [{"id": 1, "channel": "day_color", "format": "bc7",
+            "base_width": 512, "base_height": 256, "srgb": true, "wrap_x": true, "clamp_y": true, "tiles": tiles}]});
+        let file = |name: &str| folder.join(name);
+        fs::write(file("manifest.json"), manifest.to_string()).unwrap();
+        pack(&file("manifest.json"), &file("plain")).unwrap();
+
+        compress(&file("plain"), &file("small"), 0).unwrap();
+        verify(&file("plain"), &file("small"), 0).unwrap();
+        let packed = fs::read(file("small")).unwrap();
+        // The noise tile cannot shrink and is stored as it is; the rest nearly vanishes.
+        assert!(packed.len() < bytes + 8 * 1024, "{}", packed.len());
+        let container = EarthVt::parse(&packed).unwrap();
+        let entry = |mip, x| container.tile_entry(TileKey::new(1, mip, x, 0)).unwrap();
+        assert!(!entry(1, 0).is_compressed() && entry(0, 0).is_compressed());
+        assert_eq!(entry(0, 0).payload_offset, entry(0, 1).payload_offset);
+
+        // Without the finest level the next one becomes level 0.
+        compress(&file("plain"), &file("half"), 1).unwrap();
+        verify(&file("plain"), &file("half"), 1).unwrap();
+        assert!(verify(&file("plain"), &file("half"), 0).is_err());
+
+        // A version 1 container must not carry compressed tiles.
+        let mut old = packed.clone();
+        put_u16(&mut old, 8, VERSION);
+        assert!(EarthVt::parse(&old).is_err());
+        // A damaged tile is an error.
+        let mut damaged = packed.clone();
+        let at = entry(0, 0).payload_offset as usize;
+        damaged[at] ^= 0xff;
+        fs::write(file("damaged"), &damaged).unwrap();
+        assert!(verify(&file("plain"), &file("damaged"), 0).is_err());
+        fs::remove_dir_all(&folder).unwrap();
     }
 }

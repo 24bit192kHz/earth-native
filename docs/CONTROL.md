@@ -91,7 +91,8 @@ and volumetric aurora (`unreal`, requiring no live weather sync). Persisted to
 | `look` | `"live"`, `"unreal"`, `"max"`, `"max-realism"`, or `"toggle"` | optional; omit to query the current look |
 
 Reply: `look` (`"live"` or `"unreal"`). Errors: `look must be a string (...)`,
-`unknown cloud look "<look>"`, `max-realism assets missing under <dir>/unreal`.
+`unknown cloud look "<look>"`,
+`the max-realism look needs <dir>/unreal: earth-native data get earth`.
 
 ### `goto`
 

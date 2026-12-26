@@ -1426,6 +1426,9 @@ struct PinnedPlanetTextures {
     companion_is_map: bool,
     /// The companion's albedo (binding 12; 1x1 fallback when none).
     companion: PinnedBgraTexture,
+    /// The body's relief normals (binding 13; 1x1 fallback when none).
+    relief: PinnedBgraTexture,
+    relief_is_map: bool,
     /// Resident Saturn ring alpha (1x1 fallback unless Saturn is drawn or
     /// is the companion).
     ring: PinnedBgraTexture,
@@ -6427,9 +6430,10 @@ impl PinnedBgraTexture {
             resources.max_image_dimension,
             format_features,
         )?;
-        // Canonical colour/mask previews get a one-time GPU mip bake. Raw
+        // Canonical colour/mask previews (and the rings' radial strip, one
+        // texel high) get a one-time GPU mip bake. Raw
         // 5x5 normal pages cannot be filtered across their unrelated neighbours.
-        let generate_mips = mips.len() == 1 && width > 1 && height > 1
+        let generate_mips = mips.len() == 1 && width > 1 && (height > 1 || label == "saturn ring")
             && !is_block_compressed(format)
             && !label.contains("surface-normal")
             && !label.contains("no-mip")
@@ -6574,47 +6578,41 @@ impl PinnedPlanetTextures {
         body == crate::body::Body::Saturn || body.companion() == Some(crate::body::Body::Saturn)
     }
 
-    /// Upload `body`'s albedo, its companion's and the ring (when needed).
+    /// Upload `body`'s albedo, its companion's, its relief and the ring
+    /// (when needed), in that order.
     fn load(
         device: &Device,
         resources: &StarTextureResources,
         body: crate::body::Body,
         planet_previews: &PlanetPreviews,
         saturn_ring_preview: Option<&RingPreview>,
-    ) -> RendererResult<(PinnedBgraTexture, PinnedBgraTexture, PinnedBgraTexture)> {
-        let albedo = PinnedStarTexture::create_preview_or_fallback(device, resources, planet_previews.get(body), [0, 0, 0, 255], "planet albedo")?;
-        let companion = match PinnedStarTexture::create_preview_or_fallback(
-            device,
-            resources,
-            body.companion().and_then(|companion| planet_previews.get(companion)),
-            [0, 0, 0, 255],
-            "companion albedo",
-        ) {
-            Ok(texture) => texture,
-            Err(error) => {
-                unsafe { albedo.destroy(device) };
-                return Err(error);
-            }
-        };
-        let ring = match saturn_ring_preview.filter(|_| Self::wants_ring(body)) {
-            Some(preview) => {
-                let source = preview.texture();
-                source.map_payload().map_err(Into::into).and_then(|mapped| {
-                    PinnedBgraTexture::create_from_preview(device, resources, STAR_PANORAMA_FORMAT, vk::SamplerAddressMode::CLAMP_TO_EDGE, source, mapped.bytes(), "saturn ring")
-                })
-            }
+    ) -> RendererResult<[PinnedBgraTexture; 4]> {
+        let upload = |source: Option<&PreviewTexture>, bgra_format: vk::Format, label: &str| match source {
+            Some(source) => source.map_payload().map_err(Into::into).and_then(|mapped| {
+                PinnedBgraTexture::create_from_preview(device, resources, bgra_format, vk::SamplerAddressMode::CLAMP_TO_EDGE, source, mapped.bytes(), label)
+            }),
             None => Self::create_fallback(device, resources),
         };
-        match ring {
-            Ok(ring) => Ok((albedo, companion, ring)),
-            Err(error) => {
-                unsafe {
-                    albedo.destroy(device);
-                    companion.destroy(device);
+        let albedo = |body| planet_previews.get(body).map(PlanetPreview::texture);
+        let wanted = [
+            (albedo(body), STAR_PANORAMA_FORMAT, "planet albedo"),
+            (body.companion().and_then(albedo), STAR_PANORAMA_FORMAT, "companion albedo"),
+            (planet_previews.relief(body), LINEAR_PREVIEW_FORMAT, "planet relief"),
+            (saturn_ring_preview.filter(|_| Self::wants_ring(body)).map(RingPreview::texture), STAR_PANORAMA_FORMAT, "saturn ring"),
+        ];
+        let mut textures = Vec::with_capacity(4);
+        for (source, format, label) in wanted {
+            match upload(source, format, label) {
+                Ok(texture) => textures.push(texture),
+                Err(error) => {
+                    for texture in &textures {
+                        unsafe { texture.destroy(device) };
+                    }
+                    return Err(error);
                 }
-                Err(error)
             }
         }
+        textures.try_into().map_err(|_| "four body textures".into())
     }
 
     fn create_for_body(
@@ -6625,7 +6623,7 @@ impl PinnedPlanetTextures {
         saturn_ring_preview: Option<&RingPreview>,
     ) -> RendererResult<Self> {
         let fallback = Self::create_fallback(device, resources)?;
-        let (albedo, companion, ring) = match Self::load(device, resources, body, planet_previews, saturn_ring_preview) {
+        let [albedo, companion, relief, ring] = match Self::load(device, resources, body, planet_previews, saturn_ring_preview) {
             Ok(textures) => textures,
             Err(error) => {
                 unsafe { fallback.destroy(device) };
@@ -6638,6 +6636,8 @@ impl PinnedPlanetTextures {
             albedo_is_map: planet_previews.get(body).is_some(),
             companion_is_map: body.companion().and_then(|companion| planet_previews.get(companion)).is_some(),
             companion,
+            relief,
+            relief_is_map: planet_previews.relief(body).is_some(),
             ring,
             fallback,
             resources: *resources,
@@ -6646,8 +6646,8 @@ impl PinnedPlanetTextures {
 
     /// Descriptor infos for bindings 11..=15: binding 11 carries whichever
     /// body's albedo is resident (the shader reads it for every non-Earth
-    /// body), 12 its companion's, 15 Saturn's ring; 13 and 14 are legacy
-    /// slots kept as fallbacks so the descriptor layout is unchanged.
+    /// body), 12 its companion's, 13 its relief, 15 Saturn's ring; 14 is a
+    /// legacy slot kept as a fallback so the descriptor layout is unchanged.
     fn descriptor_infos(&self) -> [vk::DescriptorImageInfo; 5] {
         let info = |texture: &PinnedBgraTexture| {
             vk::DescriptorImageInfo::default()
@@ -6659,7 +6659,7 @@ impl PinnedPlanetTextures {
         [
             info(if not_earth { &self.albedo } else { &self.fallback }),
             info(&self.companion),
-            info(&self.fallback),
+            info(&self.relief),
             info(&self.fallback),
             info(&self.ring),
         ]
@@ -6680,29 +6680,22 @@ impl PinnedPlanetTextures {
         if body == self.resident {
             return Ok(());
         }
-        let (albedo, companion, ring) = Self::load(device, &self.resources, body, planet_previews, saturn_ring_preview)?;
+        let new = Self::load(device, &self.resources, body, planet_previews, saturn_ring_preview)?;
         if let Err(error) = unsafe { device.queue_wait_idle(self.resources.queue) } {
-            unsafe {
-                albedo.destroy(device);
-                companion.destroy(device);
-                ring.destroy(device);
+            for texture in &new {
+                unsafe { texture.destroy(device) };
             }
             return Err(error.into());
         }
-        let infos = {
-            let old_albedo = std::mem::replace(&mut self.albedo, albedo);
-            let old_companion = std::mem::replace(&mut self.companion, companion);
-            let old_ring = std::mem::replace(&mut self.ring, ring);
-            self.resident = body;
-            self.albedo_is_map = planet_previews.get(body).is_some();
-            self.companion_is_map = body.companion().and_then(|companion| planet_previews.get(companion)).is_some();
-            unsafe {
-                old_albedo.destroy(device);
-                old_companion.destroy(device);
-                old_ring.destroy(device);
-            }
-            self.descriptor_infos()
-        };
+        for (slot, texture) in [&mut self.albedo, &mut self.companion, &mut self.relief, &mut self.ring].into_iter().zip(new) {
+            let old = std::mem::replace(slot, texture);
+            unsafe { old.destroy(device) };
+        }
+        self.resident = body;
+        self.albedo_is_map = planet_previews.get(body).is_some();
+        self.companion_is_map = body.companion().and_then(|companion| planet_previews.get(companion)).is_some();
+        self.relief_is_map = planet_previews.relief(body).is_some();
+        let infos = self.descriptor_infos();
         let mut writes = Vec::with_capacity(infos.len());
         for (binding, info) in infos.iter().enumerate() {
             writes.push(
@@ -6720,40 +6713,13 @@ impl PinnedPlanetTextures {
     unsafe fn destroy(&self, device: &Device) {
         self.albedo.destroy(device);
         self.companion.destroy(device);
+        self.relief.destroy(device);
         self.ring.destroy(device);
         self.fallback.destroy(device);
     }
 }
 
 impl PinnedStarTexture {
-    /// Upload a planet albedo or ring texture, falling back to a 1x1 texture
-    /// when the preview is absent so the shared descriptor set always carries
-    /// a valid sampler for every switchable body.
-    fn create_preview_or_fallback(
-        device: &Device,
-        resources: &StarTextureResources,
-        preview: Option<&PlanetPreview>,
-        fallback: [u8; 4],
-        label: &str,
-    ) -> RendererResult<PinnedBgraTexture> {
-        match preview {
-            Some(preview) => {
-                let source = preview.texture();
-                let mapped = source.map_payload()?;
-                PinnedBgraTexture::create_from_preview(device, resources, STAR_PANORAMA_FORMAT, vk::SamplerAddressMode::CLAMP_TO_EDGE, source, mapped.bytes(), label)
-            }
-            None => PinnedBgraTexture::create(
-                device,
-                resources,
-                STAR_PANORAMA_FORMAT,
-                vk::SamplerAddressMode::CLAMP_TO_EDGE,
-                1,
-                1,
-                &fallback,
-                &format!("{label} fallback"),
-            ),
-        }
-    }
     fn upload_moon_albedo(
         device: &Device,
         resources: &StarTextureResources,
@@ -9457,7 +9423,8 @@ impl OutputTarget {
                         if let Some(bodies) = self.bodies.as_ref() {
                             // Which maps are resident only the renderer knows.
                             let (mut drawn, mut companion) = (uniforms.drawn_body, uniforms.companion);
-                            drawn.look[0] = if texture.planets.albedo_is_map { 1.0 } else { 0.0 };
+                            drawn.look[0] = f32::from(u8::from(texture.planets.albedo_is_map));
+                            drawn.look[3] = f32::from(u8::from(texture.planets.relief_is_map));
                             if texture.planets.companion_is_map {
                                 companion.colour[3] += 4.0;
                             }
@@ -10716,8 +10683,9 @@ mod tests {
             !earth.contains("texture(planet_texture,"),
             "planet_texture must not use implicit LOD across the cut"
         );
-        assert!(earth.contains("textureGrad(saturn_ring_texture, ring_uv, ring_dx, ring_dy)"));
+        // The rings pick their level from the pixel's width across them.
         assert!(!earth.contains("texture(saturn_ring_texture,"));
+        assert!(!include_str!("../shaders/bodies.glsl").contains("texture(ring,"));
     }
 
     #[test]
@@ -10727,7 +10695,7 @@ mod tests {
         // These pins guard the evaluation order, not the rendered result.
         let earth = include_str!("../shaders/earth.frag");
         let grad = earth.find("vec2 planet_dx = dFdx(planet_uv)").unwrap();
-        let branch = earth.find("if (body_distance > 0.0)").unwrap();
+        let branch = earth.find("if (globe_coverage > 0.0) {").unwrap();
         assert!(grad < branch, "planet gradients must precede the hit branch");
         let stars = include_str!("../shaders/stars_textured.frag");
         let grad = stars.find("vec2 moon_dx = dFdx(moon_uv)").unwrap();
@@ -10740,9 +10708,6 @@ mod tests {
         assert!(grad < branch, "panorama gradients must precede the early-out");
         let moon_grad = stars.find("vec2 moon_dx = dFdx(moon_uv)").unwrap();
         assert!(moon_grad < branch, "moon gradients must precede the planet occlusion early-out");
-        let ring_grad = earth.find("vec2 ring_dx = dFdx(ring_uv)").unwrap();
-        let ring_gate = earth.find("if (abs(ray.z) < 1.0e-7) return vec4(0.0);").unwrap();
-        assert!(ring_grad < ring_gate, "ring gradients must precede the silhouette gates");
         let earth_width = earth.find("float horizon_width = max(fwidth(sunlight), 1.0e-4);").unwrap();
         let earth_discard = earth.find("if (atmosphere_distance < 0.0)").unwrap();
         assert!(earth_width < earth_discard, "earth fwidth must precede the atmosphere discard");
