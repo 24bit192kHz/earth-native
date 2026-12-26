@@ -1,6 +1,7 @@
-// Shared by earth.frag (the drawn body) and stars_textured.frag (the
-// bodies in the sky and the companion globe): the per-frame block
-// vulkan/body_points.rs writes (set 3), and the light laws both use.
+// Shared by earth.frag (the drawn body, and each other globe near enough
+// to show its map) and stars_textured.frag (the bodies in the sky): the
+// per-frame block vulkan/body_points.rs writes (set 3), one for each globe,
+// and the light laws.
 // Requires `frame` (the push constants) to be declared first.
 
 // The bodies seen but not drawn by the body pass: the other planets,
@@ -22,21 +23,10 @@ struct DrawnBody {
     vec4 haze;           // normal optical depth (550 nm), scale height / R, top / R, HG g (x 0: none)
     vec4 limb;           // Minnaert k for red, green, blue
 };
-// The planet seen from its moon (or Charon from Pluto), traced by the star pass.
-struct Companion {
-    vec4 centre_radius;  // centre from the camera (scene units); equatorial radius (0: none)
-    vec4 axis_x;         // world-to-body rows; x.w polar/equatorial radius
-    vec4 axis_y;         //                     y.w true albedo
-    vec4 axis_z;         //                     z.w Minnaert k (<= 0: Lunar-Lambert)
-    vec4 sun;            // direction to the Sun; sunlight there (1/au^2)
-    vec4 colour;         // colour; w flags: 1 rings, 2 balance the map's colour to it, 4 map resident
-    vec4 limb;           // Minnaert k for red, green, blue
-};
 layout(set = 3, binding = 0, std140) uniform BodyPoints {
     uvec4 count;
     BodyPoint points[64];
     DrawnBody drawn;
-    Companion companion;
 } bodies;
 
 // Disk-resolved photometry, in albedo-times-cosine units like Lambert.
@@ -119,8 +109,7 @@ float ring_lod(sampler2D ring, float share) {
 // Saturn's equatorial radius `scale` (scene units): rgba with the layer's own
 // light (premultiplied by alpha) and opacity, for a ray from `origin` along
 // `direction` (both in Saturn's body frame), its globe hit at `globe_t`
-// (< 0: none), averaged over the pixel's reach along the rings; the same
-// physics whether Saturn is the drawn body or its moon's companion.
+// (< 0: none), averaged over the pixel's reach along the rings.
 vec4 ring_layer(sampler2D ring, vec3 origin, vec3 direction, vec3 sun, float scale, float globe_t, float solar_au, float polar_ratio, float pixel_angle) {
     const float inner = 74490.0 / 60268.0;
     const float outer = 140600.0 / 60268.0;

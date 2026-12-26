@@ -26,7 +26,8 @@ describes. Nobody named here endorses this project.
 | Moons, Pluto, Charon, Ceres, Vesta | USGS Astrogeology global mosaics; NASA Photojournal PIA17214 (Mimas) and PIA07775 (Phoebe), NASA/JPL-Caltech/SSI; NASA 3D Resources (Deimos, the moons of Uranus); New Horizons colour from NASA PDS (NASA/JHUAPL/SwRI); Ceres and Vesta: NASA/JPL-Caltech/UCLA/MPS/DLR/IDA | Public domain; credit as named |
 | Colour of Europa, Ganymede, Callisto | Planetary maps created by Björn Jónsson (https://bjj.mmedia.is/) from NASA/JPL Galileo and Voyager images | Free use; credit Björn Jónsson |
 | Places | GeoNames, https://www.geonames.org; Natural Earth | CC BY 4.0; public domain |
-| Positions of moons and small bodies | JPL Horizons; rotation and shapes: NAIF `pck00011.tpc` | Public domain; credit NASA/JPL |
+| Places on the other worlds | Gazetteer of Planetary Nomenclature, International Astronomical Union (IAU) Working Group for Planetary System Nomenclature, kept by the USGS Astrogeology Science Center (https://planetarynames.wr.usgs.gov) | Public domain; credit IAU and USGS |
+| Positions of moons and small bodies | JPL Horizons; rotation and shapes: NAIF `pck00011.tpc`; masses: NAIF `gm_de440.tpc` | Public domain; credit NASA/JPL |
 | Weather | NOAA NCEP GFS 0.25° analysis (AWS Open Data) | Public domain (NOAA) |
 | Live clouds | NOAA NESDIS Global Mosaic of Geostationary Satellite Imagery (GMGSI, AWS Open Data) | Public domain (NOAA) |
 | Aerosol | NOAA NCEP GEFS-Aerosols analysis (AWS Open Data) | Public domain (NOAA) |

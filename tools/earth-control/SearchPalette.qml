@@ -1,7 +1,8 @@
 import QtQuick
 import "Fmt.js" as Fmt
 
-// Centre search palette: places (search), events (events) and a static command list.
+// Centre search palette: the world one is at first (its views, its places, its
+// moons), then the other worlds, the clock, and what the Earth has to offer.
 // Keyboard focus is held by the overlay only while this is open.
 Sheet {
     id: root
@@ -20,9 +21,26 @@ Sheet {
     property var rows: []
     property int seq: 0
 
+    readonly property var world: st.world || ({"name": "earth", "display": "Earth", "family": []})
+    readonly property string worldName: world.name
+    readonly property bool away: worldName !== "earth"
+    property var known: []
+
+    // Arrived at another world with the search open: its places, not the last one's.
+    onWorldNameChanged: if (visible) {
+        root.known = [];
+        rebuild();
+        fetchKnown();
+        searchTimer.restart();
+    }
+
+    readonly property var views: away ? [
+        {"cat": "At " + Fmt.inText(world.display), "key": "iss orbit", "label": "From low orbit, as the ISS sees the Earth", "text": "camera orbit", "not": "sun"},
+        {"cat": "At " + Fmt.inText(world.display), "key": "globe", "label": "Whole " + world.display, "text": "camera globe"}
+    ] : []
     readonly property var commands: [
-        {"cat": "Views", "key": "iss", "label": "From the ISS", "text": "camera live"},
-        {"cat": "Views", "key": "globe", "label": "Whole Earth", "text": "camera globe"},
+        {"cat": "Views", "key": "iss home", "label": "From the ISS", "text": "camera live"},
+        {"cat": "Views", "key": "globe", "label": "Whole Earth", "text": "camera globe", "only": "earth"},
         {"cat": "Views", "key": "moon", "label": "Moon, Artemis II far side", "text": "camera moon"},
         {"cat": "Views", "key": "artemis", "label": "Aboard Orion at Earthset", "text": "camera artemis"},
         {"cat": "Views", "key": "earthset", "label": "Earthset, 400 mm", "text": "camera artemis earth 0 0 5.2"},
@@ -64,7 +82,9 @@ Sheet {
 
     function opened() {
         input.text = "";
+        root.known = [];
         rebuild();
+        fetchKnown();
         fetchEvents();
         focusTimer.restart();
     }
@@ -79,6 +99,28 @@ Sheet {
         id: searchTimer
         interval: 180
         onTriggered: root.runSearch()
+    }
+
+    // What there is to see at this world. (The Earth's places are for typing.)
+    function fetchKnown() {
+        if (!root.away)
+            return;
+        var body = root.world.name;
+        root.client.send("places", {"body": body, "limit": 6}, function (msg) {
+            if (msg.ok && msg.body === body) {
+                root.known = msg.results || [];
+                root.rebuild();
+            }
+        });
+    }
+
+    function placeRow(p) {
+        var detail = p.kind === "admin1" ? "region" : (p.kind || "");
+        if (p.body && p.body !== "earth")
+            detail += (p.body !== root.world.name ? " on " + Fmt.inText(p.on) : "") + (Fmt.isNum(p.sun_elev) && p.sun_elev < 0 ? ", dark now" : "");
+        else
+            detail += " " + (p.cc || "") + (root.away ? " on Earth" : "");
+        return {"group": "place", "label": p.name, "detail": detail.trim(), "item": p};
     }
 
     function fetchEvents() {
@@ -129,7 +171,7 @@ Sheet {
             root.rebuild();
             return;
         }
-        root.client.send("search", {"q": q, "limit": 8}, function (msg) {
+        root.client.send("search", {"q": q, "limit": 8, "body": root.world.name}, function (msg) {
             if (mine !== root.seq)
                 return;
             if (msg.ok) {
@@ -159,8 +201,11 @@ Sheet {
         var q = parts.q;
         var byCat = {};
         var cats = [];
-        for (var i = 0; i < root.commands.length; i++) {
-            var c = root.commands[i];
+        var commands = root.views.concat(root.commands);
+        for (var i = 0; i < commands.length; i++) {
+            var c = commands[i];
+            if ((c.only && c.only !== root.world.name) || c.not === root.world.name || c.text === "body " + root.world.name)
+                continue;
             if (q !== "" && c.key.indexOf(q) < 0 && c.label.toLowerCase().indexOf(q) < 0 && c.cat.toLowerCase().indexOf(q) < 0)
                 continue;
             if (!byCat[c.cat]) {
@@ -183,11 +228,11 @@ Sheet {
         }
         var places = [];
         for (var k = 0; k < root.places.length; k++) {
-            var p = root.places[k];
-            places.push({"group": "place", "label": p.name, "detail": ((p.kind || "") + " " + (p.cc || "")).trim(), "item": p});
+            places.push(root.placeRow(root.places[k]));
         }
         // With a place named too, an eclipse is watched from over that place.
-        var from = parts.eclipseWords.length > 0 && root.places.length > 0 ? root.places[0] : null;
+        var ground = root.places.filter(p => !p.body || p.body === "earth");
+        var from = parts.eclipseWords.length > 0 && ground.length > 0 ? ground[0] : null;
         var eclipses = [];
         for (var x = 0; x < root.eclipses.length; x++) {
             var ec = root.eclipses[x];
@@ -215,11 +260,25 @@ Sheet {
         addGroup(out, "Places", places);
         addGroup(out, "Fly to", bodies);
         for (var n = 0; n < cats.length; n++) {
-            addGroup(out, cats[n], byCat[cats[n]]);
-            if (q === "" && cats[n] === "Views")
+            // Away from the Earth its views are the way home, after the rest.
+            var home = root.away && cats[n] === "Views";
+            if (!home)
+                addGroup(out, cats[n], byCat[cats[n]]);
+            if (q === "" && n === 0 && root.away) {
+                addGroup(out, "Places on " + Fmt.inText(root.world.display), root.known.map(root.placeRow));
+                var family = root.world.family || [];
+                if (family.length > 1)
+                    addGroup(out, Fmt.capitalise(Fmt.inText(family[0].display)) + (family.length > 2 ? " and its moons" : " and its moon"),
+                        family.filter(f => f.name !== root.world.name).map(f => ({"group": "body", "label": f.display, "detail": "", "item": f})));
+            }
+            if (q === "" && !root.away && cats[n] === "Views")
                 addGroup(out, "Eclipses", eclipses);
         }
-        addGroup(out, q === "" ? "Coming up" : "Events", evs);
+        if (root.away && byCat["Views"])
+            addGroup(out, "Back at the Earth", byCat["Views"]);
+        if (q === "" && root.away)
+            addGroup(out, "Eclipses on the Earth", eclipses);
+        addGroup(out, q === "" ? "Coming up" + (root.away ? " at the Earth" : "") : "Events", evs);
         root.rows = out;
         list.currentIndex = out.length > 1 ? 1 : 0;
         list.positionViewAtBeginning();
@@ -241,9 +300,11 @@ Sheet {
         if (!row || row.header)
             return;
         if (row.group === "cmd") {
-            if (row.item.picker)
-                root.ui.pickerOpen = true;
-            else if (row.item.text)
+            if (row.item.picker) {
+                root.ui.summon("date");
+                return;
+            }
+            if (row.item.text)
                 root.client.send("text", {"line": row.item.text}, null);
             else
                 root.client.send(row.item.cmd, row.item.args, null);
@@ -255,7 +316,7 @@ Sheet {
             root.client.send("text", {"line": "body " + row.item.name}, null);
         } else if (row.group === "place") {
             var p = row.item;
-            root.client.send("goto", {"lat": p.lat, "lon": p.lon, "alt_km": p.view_alt_km || 420, "fly_s": 2.5}, null);
+            root.client.send("goto", {"body": p.body || "earth", "lat": p.lat, "lon": p.lon, "alt_km": p.view_alt_km || 420, "fly_s": 2.5}, null);
         }
         root.ui.paletteOpen = false;
     }
@@ -268,7 +329,7 @@ Sheet {
             anchors.left: input.left
             anchors.verticalCenter: input.verticalCenter
             visible: input.text === ""
-            text: "A place, a world, an eclipse, or a date"
+            text: root.away ? "A place on " + Fmt.inText(root.world.display) + ", a world, an eclipse, or a date" : "A place, a world, an eclipse, or a date"
             color: Theme.faint
             font.family: Theme.face
             font.pixelSize: Theme.s(16)
@@ -306,7 +367,7 @@ Sheet {
         id: list
         x: -Theme.s(10)
         width: parent.width + Theme.s(20)
-        height: Math.min(contentHeight, Theme.s(400))
+        height: Math.min(contentHeight, Theme.s(430))
         clip: true
         model: root.rows
         currentIndex: 0

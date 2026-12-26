@@ -2,7 +2,8 @@
 //! planets, the Earth and its Moon seen from elsewhere, written each frame
 //! into a small uniform block (set 3 of the shared layout) that the star
 //! pass reads (stars_textured.frag `bodies`) to draw each as a point of
-//! light or, once it spans a pixel, a small sunlit disc.
+//! light or, once it spans a pixel, a small sunlit disc. The nearest ones
+//! are globes with their maps instead (`Globe`).
 
 use std::ptr;
 
@@ -13,7 +14,8 @@ use super::{find_memory_type, RendererResult};
 /// At most this many bodies a frame (the planets, the brightest moons,
 /// dwarf planets and asteroids in view, brightest first).
 pub const MAX_BODY_POINTS: usize = 64;
-const MAX_TARGETS: u32 = 32;
+/// Blocks: one for the drawn body and one a globe, for each output.
+const MAX_TARGETS: u32 = 32 * (1 + MAX_GLOBES as u32);
 
 /// One body as the camera sees it, in the scene frame.
 #[repr(C)]
@@ -67,27 +69,40 @@ pub struct DrawnBody {
     pub limb: [f32; 4],
 }
 
-/// A second textured globe the star pass traces: the planet seen from its
-/// moon (or Charon from Pluto), filling much of the sky.
-#[repr(C)]
+/// At most this many globes are drawn beside the drawn body.
+pub const MAX_GLOBES: usize = 2;
+
+/// Another globe near enough to show its map: the planet seen from its moon,
+/// and in a flight both its ends. The body pass draws it like the drawn body
+/// (same shader, its own frame), so which of them is "the drawn body" makes
+/// no difference to the picture.
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
-pub struct Companion {
-    /// xyz: centre relative to the camera in the drawn body's scene units;
-    /// w: equatorial radius in those units (0: none).
-    pub centre_radius: [f32; 4],
-    /// Rows: its +X, +Y, +Z axes in the scene frame (world to body).
-    /// x.w: polar over equatorial radius; y.w: true albedo; z.w: Minnaert k.
-    pub axis_x: [f32; 4],
-    pub axis_y: [f32; 4],
-    pub axis_z: [f32; 4],
-    /// xyz: unit direction from it to the Sun (scene); w: sunlight there
-    /// (1 / au^2).
-    pub sun: [f32; 4],
-    /// rgb: its colour; w: flags, 1 = Saturn's rings, 2 = balance the map's
-    /// colour to it (the planets), 4 = a map is resident.
-    pub colour: [f32; 4],
-    /// rgb: Minnaert's k for red, green, blue; w: unused.
-    pub limb: [f32; 4],
+pub struct Globe {
+    /// `Body::id`; 0 (the Earth): none.
+    pub id: f32,
+    /// The camera from its centre, in its scene units (its radius is 0.78).
+    pub camera_position: [f32; 3],
+    /// Its Sun and its axes, as `FrameUniforms` has the drawn body's.
+    pub sun_direction: [f32; 3],
+    pub sun_distance_earth_radii: f32,
+    pub world_to_fixed: [[f32; 3]; 3],
+    pub look: DrawnBody,
+    /// A length in its scene units over the same length in the drawn body's.
+    pub units: f32,
+    /// It hides the drawn body where they overlap, not the other way round.
+    pub in_front: bool,
+}
+
+impl Globe {
+    pub fn body(&self) -> Option<crate::body::Body> {
+        (self.id >= 1.0).then(|| crate::body::Body::from_index(self.id as usize)).flatten()
+    }
+
+    /// Its angular radius as the camera sees it.
+    pub fn angular_radius(&self) -> f32 {
+        let distance = self.camera_position.iter().map(|c| c * c).sum::<f32>().sqrt();
+        (crate::camera::SCENE_EARTH_RADIUS / distance.max(1.0e-9)).min(1.0).asin()
+    }
 }
 
 /// The uniform block's layout (std140: arrays of vec4 only).
@@ -97,7 +112,6 @@ struct BodyPointsBlock {
     count: [u32; 4],
     points: [BodyPoint; MAX_BODY_POINTS],
     drawn: DrawnBody,
-    companion: Companion,
 }
 
 /// Set layout (set 3 of the shared layout) and its pool.
@@ -141,7 +155,7 @@ impl BodyPointsShared {
     }
 }
 
-/// One output's block: host-coherent, mapped for its lifetime. Written
+/// One globe's block of one output: host-coherent, mapped for its lifetime. Written
 /// after the output's fence, so the GPU never reads it mid-write.
 pub(super) struct BodyPointsBuffer {
     buffer: vk::Buffer,
@@ -216,11 +230,15 @@ impl BodyPointsBuffer {
     }
 
     /// Writes this frame's bodies (at most `MAX_BODY_POINTS`), the drawn
-    /// body's parameters and the companion globe.
-    pub fn write(&self, points: &[BodyPoint], drawn: DrawnBody, companion: Companion) {
-        let mut block = BodyPointsBlock { count: [0; 4], points: [BodyPoint::default(); MAX_BODY_POINTS], drawn, companion };
+    /// body's parameters. `units`: a length in its scene units over the same
+    /// length in those the points' distances are in.
+    pub fn write(&self, points: &[BodyPoint], drawn: DrawnBody, units: f32) {
+        let mut block = BodyPointsBlock { count: [0; 4], points: [BodyPoint::default(); MAX_BODY_POINTS], drawn };
         let count = points.len().min(MAX_BODY_POINTS);
-        block.points[..count].copy_from_slice(&points[..count]);
+        for (slot, point) in block.points.iter_mut().zip(points) {
+            *slot = *point;
+            slot.sun_direction[3] *= units;
+        }
         block.count[0] = count as u32;
         unsafe {
             ptr::copy_nonoverlapping((&block as *const BodyPointsBlock).cast::<u8>(), self.mapped, size_of::<BodyPointsBlock>());

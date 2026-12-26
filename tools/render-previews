@@ -31,6 +31,9 @@ VIEWS = {
 }
 # Each as `body NAME` arrives there.
 WORLDS = ["moon", "mercury", "venus", "mars", "jupiter", "saturn", "uranus", "neptune", "io", "europa", "enceladus", "pluto"]
+# Low over a world, as the ISS is over the Earth: the hours from WORLDS_UNIX at
+# which it is day below.
+ORBITS = {"mars": 0, "jupiter": 0}
 # In Saturn's shadow at WORLDS_UNIX.
 LATER = {"enceladus": 3 * 3600}
 
@@ -103,6 +106,12 @@ def main():
                 cli("time", "unix", WORLDS_UNIX + LATER.get(name, 0))
                 cli("body", name, "instant")
                 publish(name, folder, 800)
+        for name, hours in ORBITS.items():
+            if only is None or f"{name}-orbit" in only:
+                cli("time", "unix", WORLDS_UNIX + round(hours * 3600))
+                cli("body", name, "instant")
+                cli("camera", "orbit", "instant")
+                publish(f"{name}-orbit", folder, 1000)
     finally:
         for command in (("body", "earth", "instant"), ("camera", "live"), ("time", "live")):
             subprocess.run([CLI, *command], capture_output=True)

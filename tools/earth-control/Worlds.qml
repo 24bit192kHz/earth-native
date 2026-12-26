@@ -2,7 +2,8 @@ import QtQuick
 import "Fmt.js" as Fmt
 
 // Where else: the worlds in their order from the Sun, each in the colour its
-// sunlight was measured to have, then the view and the sky.
+// sunlight was measured to have, the moons of the one in view, then the view
+// and the sky.
 Column {
     id: root
 
@@ -24,6 +25,10 @@ Column {
         {"name": "neptune", "label": "Neptune", "size": 11, "tone": "#9ac1da"},
         {"name": "pluto", "label": "Pluto", "size": 5, "tone": "#daceb8"}
     ]
+    readonly property var world: st.world || ({"name": st.body || "earth", "display": "Earth", "family": []})
+    readonly property string planet: world.parent ? world.parent.name : world.name
+    // The planet and its moons; the Earth's Moon stands among the worlds.
+    readonly property var family: planet === "earth" ? [] : (world.family || [])
     property string pointed: ""
 
     spacing: Theme.s(4)
@@ -48,7 +53,8 @@ Column {
             delegate: Item {
                 id: world
                 required property var modelData
-                readonly property bool here: (root.st.body || "earth") === modelData.name
+                readonly property bool here: root.world.name === modelData.name
+                    || (root.planet === modelData.name && modelData.name !== "earth")
                 width: Math.max(Theme.s(modelData.size + (modelData.name === "saturn" ? 14 : 0)), Theme.s(17))
                 height: Theme.s(34)
 
@@ -100,20 +106,36 @@ Column {
     }
     Row {
         anchors.right: parent.right
+        visible: root.family.length > 0
 
+        Repeater {
+            model: root.family
+            delegate: Word {
+                required property var modelData
+                label: modelData.display
+                quiet: true
+                active: root.world.name === modelData.name
+                onClicked: root.go("body " + modelData.name)
+            }
+        }
+    }
+    Row {
+        anchors.right: parent.right
+
+        Word {
+            visible: root.world.name !== "sun"
+            label: root.onEarth ? "From the ISS" : "From low orbit"
+            active: root.st.view === "iss" || root.st.view === "orbit"
+            onClicked: root.go("camera orbit")
+        }
+        Word {
+            label: "Whole " + (root.world.display || "Earth")
+            active: root.st.view === "globe" || root.st.view === "fixed"
+            onClicked: root.go("camera globe")
+        }
+        Item { width: Theme.s(18); height: 1 }
         Row {
             visible: root.onEarth
-            Word {
-                label: "From the ISS"
-                active: root.st.view === "iss"
-                onClicked: root.go("camera live")
-            }
-            Word {
-                label: "Whole Earth"
-                active: root.st.view === "globe"
-                onClicked: root.go("camera globe")
-            }
-            Item { width: Theme.s(18); height: 1 }
             Word {
                 label: "Live clouds"
                 active: !root.maxLook
@@ -128,14 +150,11 @@ Column {
         }
         Word {
             label: "Search"
-            onClicked: {
-                root.ui.pickerOpen = false;
-                root.ui.paletteOpen = true;
-            }
+            onClicked: root.ui.summon("palette")
         }
         Word {
             label: "Keys"
-            onClicked: root.ui.helpOpen = true
+            onClicked: root.ui.summon("help")
         }
     }
     Row {

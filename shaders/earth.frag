@@ -16,9 +16,8 @@ layout(constant_id = 0) const int METER_MODE = 0;
 // The planet albedos (equirectangular 2:1) plus Saturn's ring alpha
 // (radial strip), bound in the same descriptor set as the star panorama. Only
 // the selected body's sampler is read, so Earth never samples them.
-// Binding 11 holds the resident body's albedo (only one body is ever shown);
-// 13 its relief (Mars's, from MOLA; unit normals, east and north), 12 its
-// companion's map (the star pass); 14 is a legacy fallback slot.
+// Binding 11 holds the albedo of the globe this draw is for (each has its own
+// set), 13 its relief (Mars's, from MOLA; unit normals, east and north).
 layout(set = 0, binding = 11) uniform sampler2D planet_texture;
 layout(set = 0, binding = 13) uniform sampler2D planet_relief;
 layout(set = 0, binding = 15) uniform sampler2D saturn_ring_texture;
@@ -137,6 +136,36 @@ vec3 relief_normal(vec3 normal, vec2 uv, vec2 planet_dx, vec2 planet_dy) {
     return normalize(body_to_world(east * slope.x + north * slope.y + up * sqrt(max(1.0 - dot(slope, slope), 0.04))));
 }
 
+// Jupiter from close by (a low orbit), where a pixel of its map (27 km) covers
+// several of the screen: finer cloud between the map's pixels, which no global
+// map has. It is the map's own turbulence at a quarter of its size (the
+// folded filaments of 35 to 55 degrees north). The map's hue comes from its
+// next levels: a compressed texture's colour steps show at this size. Nothing
+// changes where a pixel covers a texel.
+vec3 near_jupiter(vec3 colour, vec2 uv, vec2 planet_dx, vec2 planet_dy) {
+    const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+    const float times = 4.0;
+    vec2 size = vec2(textureSize(planet_texture, 0));
+    float texels = sqrt(length(planet_dx * size) * length(planet_dy * size));
+    float near = 1.0 - smoothstep(0.35, 0.8, texels);
+    if (near <= 0.0) return colour;
+    vec3 soft = textureLod(planet_texture, uv, 2.0).rgb;
+    colour = mix(colour, soft * (dot(colour, luma) / max(dot(soft, luma), 1.0e-3)), near);
+    // The strip runs there and back; a second one, half a strip on and
+    // elsewhere round the planet, takes over where the first turns.
+    float row = uv.y * times / 0.111;
+    float detail = 0.0;
+    for (int strip = 0; strip < 2; ++strip) {
+        float fold = abs(fract(0.5 * row + 0.25 * float(strip)) * 2.0 - 1.0);
+        vec2 at = vec2(uv.x * times + 0.37 * float(strip), 0.194 + 0.111 * fold);
+        float fine = dot(textureGrad(planet_texture, at, planet_dx * times, planet_dy * times).rgb, luma);
+        float mean = dot(textureLod(planet_texture, at, 5.0).rgb, luma);
+        float weight = smoothstep(0.0, 1.0, 1.0 - abs(2.0 * fold - 1.0));
+        detail += weight * (fine / max(mean, 1.0e-3) - 1.0);
+    }
+    return colour * (1.0 + near * 0.8 * detail);
+}
+
 vec3 planet_textured(vec3 normal, vec2 uv, vec2 planet_dx, vec2 planet_dy, vec3 sun, vec3 ray, int body) {
     // uv + wrap-folded gradients arrive precomputed in uniform control flow
     // at the call site: dFdx/dFdy inside the disc branch below would be
@@ -148,7 +177,9 @@ vec3 planet_textured(vec3 normal, vec2 uv, vec2 planet_dx, vec2 planet_dy, vec3 
     // and the map only says how that varies over the globe.
     vec3 measured = bodies.drawn.colour.rgb * bodies.drawn.shape.z;
     vec3 balance = measured / max(map_whole_mean(planet_texture), vec3(0.004));
-    vec3 albedo = textureGrad(planet_texture, uv, planet_dx, planet_dy).rgb * balance;
+    vec3 albedo = textureGrad(planet_texture, uv, planet_dx, planet_dy).rgb;
+    if (body == 1) albedo = near_jupiter(albedo, uv, planet_dx, planet_dy);
+    albedo *= balance;
     if (bodies.drawn.look.x < 0.5) albedo = measured;
     // Venus' cloud deck in visible light shows a percent or two of contrast
     // (its markings are ultraviolet ones); the cloud map is

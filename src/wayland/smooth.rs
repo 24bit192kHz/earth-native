@@ -215,7 +215,7 @@ impl NativeApp {
             && !self.is_interactive(now)
             && self.flight.is_none()
             && self.globe_turn.is_none()
-            && self.body_flight.is_none()
+            && self.glide.is_none()
             && !self.climate.busy()
             && !continuous_rendering()
             && !self.renderer.needs_whole_frame()

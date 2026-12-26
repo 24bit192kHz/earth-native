@@ -26,8 +26,8 @@ Sheet {
     Repeater {
         model: [
             ["On the picture", [["Drag, arrows", "Look around, or turn the globe"], ["Scroll, Q E", "Zoom"],
-                ["W A S D", "Fly over the Earth; with Shift four times as fast"], ["C", "Close view or whole globe"],
-                ["R", "Look straight ahead again"], ["Ctrl \u2190 \u2192", "The next world"], ["Esc", "Give the desktop back"]]],
+                ["W A S D", "Fly over the ground; with Shift four times as fast"], ["C", "Low orbit or whole globe, at any world"],
+                ["R", "Look straight ahead again"], ["Ctrl \u2190 \u2192", "The next world"], ["H", "Home, to the ISS"], ["Esc", "Give the desktop back"]]],
             ["On the ribbon of light", [["Drag", "Move through time"], ["Scroll", "One hour"], ["Click a mark", "Watch that event"]]],
             ["Anywhere", [["Super Alt K", "Search"], ["Super Alt I", "Show this panel for six seconds"]]]
         ]

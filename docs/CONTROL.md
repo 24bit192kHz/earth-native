@@ -101,14 +101,15 @@ Reply: `look` (`"live"` or `"unreal"`). Errors: `look must be a string (...)`,
 
 ### `goto`
 
-Flies the camera to a place. On the globe view, without `alt_km` and
-`pitch`, the globe turns to it instead.
+Flies the camera to a place, on any world. On a globe view, without
+`alt_km` and `pitch`, the globe turns to it instead.
 
 | Field | Type | |
 |---|---|---|
-| `place` | string | a name to look up; the best match is used. Else `lat` and `lon` are required |
-| `lat`, `lon` | number | the place; `lat` in [-90, 90] |
-| `alt_km` | number | camera altitude. Default 420; for a named place its own viewing altitude clamped to 250-20 000. Clamped to 150-40 000 |
+| `place` | string | a name to look up; the best match is used, one on `body` first. Else `lat` and `lon` are required |
+| `lat`, `lon` | number | the place; `lat` in [-90, 90], planetocentric except on the Earth |
+| `body` | string | the world it is on. Default: the one the view is of |
+| `alt_km` | number | camera altitude. Default 420; for a named place its own viewing altitude clamped to 250-20 000. Clamped to 150-40 000. (On another world the four numbers are scaled by its radius over the Earth's; `alt_km` itself is always real km) |
 | `pitch` | number | degrees below the horizontal, clamped to 5-89. Default 50, or 85 above 2 500 km (named place: 45, or 80) |
 | `heading` | number | compass heading of the view. Default 0 |
 | `fov` | number | field of view, clamped to 8-120. Default: the current one (named place: 40, or 60 above 2 500 km) |
@@ -116,37 +117,54 @@ Flies the camera to a place. On the globe view, without `alt_km` and
 | `distance_re` | number | globe view only: the camera's distance in Earth radii |
 | `fly_s` | number | seconds the flight takes. Default 2.4 |
 
-Reply: `view` (`"pov"` or `"globe"`), `to` (the camera's target: `lat`,
+Reply: `view` (`"pov"` or `"globe"`), `body`, `to` (the camera's target: `lat`,
 `lon`, and for `pov` also `alt_km`, `heading`, `pitch`, `fov`), and `place`
 (the matched name) when a name was given.
 
-Errors: `no gazetteer installed (pipeline gazetteer.py)`,
-`no place matches "<name>"`, `goto needs lat and lon, or place`,
-`lat must be in [-90, 90]`.
+Errors: `no place matches "<name>"`, `goto needs lat and lon, or place`,
+`lat must be in [-90, 90]`, `no body is called "<name>"`.
 
 ### `look_at`
 
-Switches to the fixed globe and turns it (over 1.6 s) so a point faces the
-camera.
+Switches to the globe of a world and turns it (over 1.6 s) so a point faces
+the camera; from another world, flies there.
 
 | Field | Type | |
 |---|---|---|
 | `lat`, `lon` | number | required |
-| `distance_re` | number | optional: the camera's distance in Earth radii (default: unchanged) |
+| `body` | string | the world. Default: the one the view is of |
+| `distance_re` | number | optional: the camera's distance from the centre in radii of the world (default: unchanged) |
 
 Reply: `ok` only. Error: `look_at needs lat and lon`.
 
+### `places`
+
+The best-known places of a world, to choose from.
+
+| Field | Type | |
+|---|---|---|
+| `body` | string | the world. Default: the one the view is of |
+| `limit` | number | most results, 1-100. Default 12 |
+
+Reply: `body`, `display`, and `results`, a list of places as `search` returns them
+(empty for the Earth, whose places are too many to choose from).
+
 ### `search`
 
-Finds places on Earth and bodies of the solar system by name.
+Finds places and bodies of the solar system by name: the Earth's, and those
+of the other worlds (the IAU's names, the landing sites, the giants' storms
+and belts).
 
 | Field | Type | |
 |---|---|---|
 | `q` | string | the text typed so far. Default `""` |
 | `limit` | number | most results of each kind, 1-50. Default 8 |
+| `body` | string | the world whose places come first. Default: the one the view is of |
 
-Reply: `results`, a list of places (`name`, `kind`, `lat`, `lon`, `pop`,
-`cc`, `country`, `admin1`, `view_alt_km`, `score`), best first; `bodies`, a
+Reply: `results`, a list of places (`name`, `kind`, `body`, `on` (the body's
+name as shown), `lat`, `lon`, `pop`, `cc`, `country`, `admin1` (these four
+empty off the Earth), `view_alt_km`, `score`, `sun_elev` (the Sun's height
+there now; `null` on the Earth)), best first; `bodies`, a
 list of `name`, `display`, `kind`, `radius_km`.
 
 Error: `no gazetteer installed (pipeline gazetteer.py)`, only when no body
@@ -263,8 +281,10 @@ more than 64 KiB without a newline is closed.
 | `utc` | the same as text |
 | `time` | `mode` (`live`, `paused`, `running`), `rate` |
 | `control` | the controlled monitor's name, or `"none"` |
-| `view` | `iss`, `globe`, `pov`, `moon`, `artemis`, `fixed` (a fixed globe or ISS camera) or `debug` |
-| `body` | the body shown |
+| `view` | `iss`, `orbit` (a low orbit of another world, as the ISS has at the Earth), `globe`, `pov`, `artemis`, `fixed` (a fixed ISS camera) or `debug` |
+| `body` | the world the view is of |
+| `world` | that world: `name`, `display`, `parent` (the planet it circles, or `null`), `family` (the planet and its known moons, itself among them, for a menu; empty for a world alone), `orbit` (in the `orbit` view: `height_km`, `speed_km_s`, `minutes` for a turn) |
+| `moving` | the world a flight is going to, or `null` |
 | `camera` | `lat`, `lon`, `alt_km`, `heading`, `pitch` (degrees below the horizontal), `fov`, `distance_re`; `null` before the first frame |
 | `iss` | `lat`, `lon`, `alt_km`, `speed_km_s`, `sunlit`, `next_sunrise`, `next_sunset` (Unix times or `null`); `null` without orbit data |
 | `sun` | `lat`, `lon` of the point under the Sun |
@@ -281,4 +301,9 @@ water), `country` (its code), `local_time` (`HH:MM`), `utc_offset_h`,
 `sun_elev` (the Sun's height there) and `cloud` (`cover`, `top_km`,
 `thickness`, `ice`, or `null`), and `under_camera` (`true`, present only
 when the view's centre is sky and the place is the one under the camera).
-On another body: `body`, `place`, `kind`.
+On another world: `body`, `display`, `place`, `kind`, `description`, `lat`,
+`lon`, `shadow_of` (the planet a moon is in the shadow of, or `null`),
+`sun_elev`, `sun_lat`, `sun_lon` (where the Sun is overhead), `sun_drift_deg_h`
+(how fast that place moves east), `sun_au`, `earth_au`, `sunlight` (over the
+Earth's), `light_hours`, `radius_km` and `feature`, the named place at the
+view's centre (`name`, `kind`, `away_km`, `inside`), when there is one.

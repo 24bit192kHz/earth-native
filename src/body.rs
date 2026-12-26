@@ -556,16 +556,6 @@ impl Body {
         self.info().naif
     }
 
-    /// The other globe the star pass traces textured while this one is
-    /// drawn: a moon's planet (not the Earth: its scene has its own Moon
-    /// path), Pluto's Charon. None for the rest.
-    pub fn companion(self) -> Option<Self> {
-        if self == Self::Pluto {
-            return Self::parse("charon");
-        }
-        self.parent().filter(|parent| *parent != Self::Earth)
-    }
-
     /// Parse a name (case-insensitive; "S/2003 J 23", "s2003_j23" and
     /// NAIF ids such as "606" work too).
     pub fn parse(value: &str) -> Option<Self> {

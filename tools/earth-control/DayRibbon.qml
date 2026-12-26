@@ -1,7 +1,7 @@
 import QtQuick
 import "Fmt.js" as Fmt
 
-// Two days of light at the place in view: its nights, dawns, days and dusks,
+// Two days of light at the place in view, on any world: its nights, dawns, days and dusks,
 // from the Sun's height there. The moment shown is in the middle. Drag to
 // move through time, roll the wheel for an hour, click a moment or an event.
 Item {
@@ -11,7 +11,7 @@ Item {
     property var st: ({})
     readonly property double halfSpan: 86400
     readonly property var here: st.here || ({})
-    readonly property bool placed: Fmt.isNum(here.lat) && !here.body
+    readonly property bool placed: Fmt.isNum(here.lat) && (!here.body || (Fmt.isNum(here.sun_drift_deg_h) && here.body !== "sun"))
     property var events: []
     property double fetchCenter: 0
     property double lastFetchMs: 0
@@ -88,7 +88,7 @@ Item {
         anchors.right: parent.right
         height: root.bandHeight
         readonly property string key: [Math.round(root.shownUnix / Math.max(1, 2 * root.halfSpan / Math.max(root.width, 1))), width,
-            root.placed ? Math.round(root.here.lat) : "", root.placed ? Math.round(root.here.lon) : ""].join(" ")
+            root.here.body || "", root.placed ? Math.round(root.here.lat) : "", root.placed ? Math.round(root.here.lon) : ""].join(" ")
         onKeyChanged: requestPaint()
         onPaint: {
             var ctx = getContext("2d");
@@ -97,7 +97,7 @@ Item {
             var steps = root.placed ? 240 : 1;
             for (var i = 0; i <= steps; i++) {
                 var t = root.shownUnix + (i / steps * 2 - 1) * root.halfSpan;
-                fill.addColorStop(i / steps, root.placed ? Fmt.skyColour(Fmt.sunHeight(t, root.here.lat, root.here.lon)) : "rgba(120,130,150,0.45)");
+                fill.addColorStop(i / steps, root.placed ? Fmt.skyColour(Fmt.lightHeight(root.here, t, root.st.unix)) : "rgba(120,130,150,0.45)");
             }
             ctx.fillStyle = fill;
             ctx.fillRect(0, 0, width, height);
@@ -177,7 +177,7 @@ Item {
             id: said
             anchors.centerIn: parent
             text: root.hoverEvent ? (root.hoverEvent.title || root.hoverEvent.kind) + ", " + Fmt.clockHM(root.hoverEvent.unix)
-                : Fmt.momentSentence(root.unixAt(root.hoverX), root.placed ? root.here : null)
+                : Fmt.momentSentence(root.unixAt(root.hoverX), root.placed ? root.here : null, root.st.unix)
             color: Theme.ink
             font.family: Theme.face
             font.pixelSize: Theme.small

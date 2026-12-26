@@ -1,61 +1,19 @@
 //! The solar system around the camera: where every body is for a camera
 //! anywhere, the bodies in view that the body pass does not draw, and the
-//! flight from one body to another when the body is switched.
+//! side of a world a visit looks at.
 //!
-//! Flights are laid out in the J2000 frame (geocentric km), which does not
-//! turn with the Earth: the drawn scene is Earth-fixed, so a distant planet
-//! sweeps 44 000 km a second through it. Each frame the camera is turned
-//! back into the scene frame with that second's rotation, so the stars stay
-//! put while it travels, as they would.
+//! Directions and places are in the J2000 frame (geocentric km), which does
+//! not turn with the Earth: the drawn scene is Earth-fixed, so a distant
+//! planet sweeps 44 000 km a second through it.
 
 use std::f64::consts::PI;
-use std::time::Instant;
 
-use super::{moon_orbit_camera, NativeApp, ViewMode, MOON_SCENE_RADIUS};
+use super::ground::Ground;
 use crate::astronomy::{CelestialState, ASTRONOMICAL_UNIT_KM};
 use crate::body::Body;
 use crate::camera::{CameraPose, Vec3, SCENE_EARTH_RADIUS};
-use crate::vulkan::{BodyPoint, Companion, DrawnBody, MAX_BODY_POINTS};
-
-type V = [f64; 3];
-
-fn add(a: V, b: V) -> V { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
-fn sub(a: V, b: V) -> V { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
-fn scale(a: V, k: f64) -> V { [a[0] * k, a[1] * k, a[2] * k] }
-fn dot(a: V, b: V) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
-fn cross(a: V, b: V) -> V { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
-fn length(a: V) -> f64 { dot(a, a).sqrt() }
-fn unit(a: V) -> V { let l = length(a); if l > 0.0 { scale(a, 1.0 / l) } else { [1.0, 0.0, 0.0] } }
-fn vec3(v: V) -> Vec3 { Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32) }
-fn v(v: Vec3) -> V { [f64::from(v.x), f64::from(v.y), f64::from(v.z)] }
-
-fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
-    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-fn smootherstep(x: f64) -> f64 {
-    let t = x.clamp(0.0, 1.0);
-    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
-}
-
-/// Spherical interpolation of unit vectors.
-fn slerp(a: V, b: V, t: f64) -> V {
-    let cosine = dot(a, b).clamp(-1.0, 1.0);
-    let angle = cosine.acos();
-    if angle < 1.0e-6 {
-        return b;
-    }
-    let axis = if angle > PI - 1.0e-3 {
-        let reference = if a[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] };
-        unit(cross(a, reference))
-    } else {
-        unit(cross(a, b))
-    };
-    let theta = angle * t;
-    // Rodrigues' rotation of a about the axis.
-    add(add(scale(a, theta.cos()), scale(cross(axis, a), theta.sin())), scale(axis, dot(axis, a) * (1.0 - theta.cos())))
-}
+use super::space::*;
+use crate::vulkan::{BodyPoint, DrawnBody, Globe, MAX_BODY_POINTS, MAX_GLOBES};
 
 /// J2000 (geocentric, unmirrored) to the renderer's scene frame: Earth-
 /// fixed, longitude-mirrored (Y negated).
@@ -87,12 +45,31 @@ fn sun_j2000_km(celestial: &CelestialState) -> V {
     asset_to_j2000(celestial, celestial.sun_position_km)
 }
 
-fn radius_km(body: Body) -> f64 {
+/// The J2000 direction from a body to the Sun.
+pub(super) fn sun_direction_j2000(celestial: &CelestialState, body: Body) -> V {
+    unit(sub(sun_j2000_km(celestial), body_j2000_km(celestial, body)))
+}
+
+pub(super) fn radius_km(body: Body) -> f64 {
     body.equatorial_radius_km()
 }
 
+/// How far its surface is from a body's centre in a direction (J2000, unit):
+/// its ellipsoid turned as the body is. The Earth and the Moon are spheres,
+/// as they are drawn.
+pub(super) fn surface_km(celestial: &CelestialState, body: Body, direction: V) -> f64 {
+    let radii = body.info().radii_km;
+    if matches!(body, Body::Earth | Body::Moon) || (radii[0] == radii[1] && radii[1] == radii[2]) {
+        return radius_km(body);
+    }
+    let Some(state) = crate::solar_system::state(celestial, body) else { return radius_km(body) };
+    let asset = crate::solar_system::j2000_to_asset(celestial, direction);
+    let fixed = state.world_to_fixed.map(|row| dot(row.map(f64::from), asset));
+    1.0 / (0..3).map(|i| (fixed[i] / radii[i]).powi(2)).sum::<f64>().sqrt()
+}
+
 /// The body pass draws the Earth's scene for the Moon (it is traced there).
-fn drawn_for(body: Body) -> Body {
+pub(super) fn drawn_for(body: Body) -> Body {
     if body == Body::Moon { Body::Earth } else { body }
 }
 
@@ -114,7 +91,7 @@ const FAINTEST_MAGNITUDE: f64 = 9.5;
 /// phase law make it, in sunlight-at-1-AU units. The Sun is drawn by the
 /// star pass itself.
 ///
-/// The drawn body itself is listed too while it is under a pixel across
+/// The drawn body and the `globes` are listed too while under a pixel across
 /// (`pixel_angle`, radians): the body pass's sphere then falls between pixel
 /// centres and would blink in and out; once resolved it draws over its point.
 ///
@@ -122,7 +99,7 @@ const FAINTEST_MAGNITUDE: f64 = 9.5;
 /// diagonal plus a margin), brighter than magnitude 9.5 or wider than half
 /// a pixel, are listed, brightest first: the star pass tests each one at
 /// every pixel, so the frame does not pay for the ones out of sight.
-pub(super) fn body_points(celestial: &CelestialState, drawn: Body, camera: V, pixel_angle: f64, view: (V, f64)) -> ([BodyPoint; MAX_BODY_POINTS], u32) {
+pub(super) fn body_points(celestial: &CelestialState, drawn: Body, globes: &[Globe], camera: V, pixel_angle: f64, view: (V, f64)) -> ([BodyPoint; MAX_BODY_POINTS], u32) {
     let in_view = |direction_scene: V, radius: f64| dot(direction_scene, view.0) >= (view.1.clamp(-1.0, 1.0).acos() + radius + 0.02).min(PI).cos();
     let sun = sun_j2000_km(celestial);
     let faintest_flux = 10f64.powf(-0.4 * (FAINTEST_MAGNITUDE + 26.74));
@@ -135,7 +112,8 @@ pub(super) fn body_points(celestial: &CelestialState, drawn: Body, camera: V, pi
         let offset = sub(centre, camera);
         let distance = length(offset);
         let radius = radius_km(body);
-        if distance <= radius * 1.01 || (body == drawn && radius / distance > pixel_angle) {
+        let own_globe = body == drawn || globes.iter().any(|globe| globe.body() == Some(body));
+        if distance <= radius * 1.01 || (own_globe && radius / distance > pixel_angle) {
             continue;
         }
         let angular_radius = (radius / distance).asin();
@@ -206,17 +184,9 @@ pub(super) fn body_points(celestial: &CelestialState, drawn: Body, camera: V, pi
     (points, count as u32)
 }
 
-fn scene_axes(celestial: &CelestialState, body: Body) -> [[f32; 3]; 3] {
-    // Rows in the asset frame; the scene reads the mirrored Y (as
-    // vulkan.rs ShaderFrame does for the drawn body).
-    let rows = crate::solar_system::state(celestial, body).map_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], |state| state.world_to_fixed);
-    rows.map(|row| [row[0], -row[1], row[2]])
-}
-
-/// The drawn body's own parameters (earth.frag's generic path, ids 9 and
-/// up) and the globe the star pass traces beside it (`Body::companion`),
-/// for a camera at `camera` (J2000 km).
-pub(super) fn scene_bodies(celestial: &CelestialState, drawn: Body, camera: V) -> (DrawnBody, Companion) {
+/// A body's own parameters for the body pass (earth.frag's generic path,
+/// ids 9 and up).
+pub(super) fn body_look(celestial: &CelestialState, drawn: Body) -> DrawnBody {
     let info = drawn.info();
     let a = info.radii_km[0].max(info.radii_km[1]);
     // shape.w: Minnaert's k, -1 for McEwen's Lunar-Lambert, or -A on the
@@ -284,7 +254,7 @@ pub(super) fn scene_bodies(celestial: &CelestialState, drawn: Body, camera: V) -
     // Planetshine: the planet's sunlit face lights the moon's night side
     // (and Charon's lights Pluto's: 0.03 % of its sunlight, as faint as
     // earthshine on the Moon relative to its day).
-    let lamp = drawn.parent().or_else(|| (drawn == Body::Pluto).then(|| drawn.companion()).flatten());
+    let lamp = drawn.parent().or_else(|| neighbour(drawn));
     if let Some(parent) = lamp {
         let parent_centre = body_j2000_km(celestial, parent);
         let offset = sub(parent_centre, centre);
@@ -303,40 +273,71 @@ pub(super) fn scene_bodies(celestial: &CelestialState, drawn: Body, camera: V) -
             params.shine_colour = [c[0], c[1], c[2], (parent_radius / distance).asin() as f32];
         }
     }
-    let mut companion = Companion::default();
-    if let Some(other) = drawn.companion() {
-        let other_info = other.info();
-        let other_centre = body_j2000_km(celestial, other);
-        let relative = j2000_to_scene(celestial, scale(sub(other_centre, camera), 1.0 / per_unit));
-        let other_a = other_info.radii_km[0].max(other_info.radii_km[1]);
-        let axes = scene_axes(celestial, other);
-        let other_k = match other_info.photometry {
-            crate::body::Photometry::Minnaert(k) => k,
-            crate::body::Photometry::LunarLambert | crate::body::Photometry::IcyLunarLambert { .. } => -1.0,
-        };
-        let other_to_sun = sub(sun, other_centre);
-        let sun_au = length(other_to_sun) / ASTRONOMICAL_UNIT_KM;
-        let s = j2000_to_scene(celestial, unit(other_to_sun));
-        let (c, other_albedo) = balanced(other);
-        let flags = if other == Body::Saturn { 1.0 } else { 0.0 } + if other.kind() == crate::body::Kind::Planet { 2.0 } else { 0.0 };
-        companion = Companion {
-            centre_radius: [relative[0] as f32, relative[1] as f32, relative[2] as f32, (other_a / per_unit) as f32],
-            axis_x: [axes[0][0], axes[0][1], axes[0][2], (other_info.radii_km[2] / other_a) as f32],
-            axis_y: [axes[1][0], axes[1][1], axes[1][2], other_albedo],
-            axis_z: [axes[2][0], axes[2][1], axes[2][2], other_k],
-            sun: [s[0] as f32, s[1] as f32, s[2] as f32, (1.0 / (sun_au * sun_au)) as f32],
-            colour: [c[0], c[1], c[2], flags],
-            limb: limb(other),
-        };
-    }
-    (params, companion)
+    params
 }
 
-/// How far from a body (in its radii) a flight ends: the whole disc within
+/// The body near `drawn` that its views show as a globe: a moon's planet
+/// (not the Earth: its scene has its own Moon path), Pluto's Charon.
+pub(super) fn neighbour(drawn: Body) -> Option<Body> {
+    if drawn == Body::Pluto {
+        return Body::parse("charon");
+    }
+    drawn.parent().filter(|parent| *parent != Body::Earth)
+}
+
+/// `body` as a globe beside the drawn one, for a camera at `camera` (J2000
+/// km). None for the Earth and the Moon, whose own scene draws them, and
+/// for a body with no known orbit.
+fn globe(celestial: &CelestialState, body: Body, drawn: Body, camera: V) -> Option<Globe> {
+    if matches!(body, Body::Earth | Body::Moon) || body == drawn {
+        return None;
+    }
+    let state = crate::solar_system::state(celestial, body)?;
+    let per_unit = radius_km(body) / f64::from(SCENE_EARTH_RADIUS);
+    let from_centre = sub(camera, body_j2000_km(celestial, body));
+    let position = vec3(j2000_to_scene(celestial, scale(from_centre, 1.0 / per_unit)));
+    Some(Globe {
+        id: body.id(),
+        camera_position: [position.x, position.y, position.z],
+        sun_direction: state.sun_direction,
+        sun_distance_earth_radii: state.sun_distance_earth_radii,
+        world_to_fixed: state.world_to_fixed,
+        look: body_look(celestial, body),
+        units: (radius_km(drawn) / radius_km(body)) as f32,
+        in_front: length(from_centre) < length(sub(camera, body_j2000_km(celestial, drawn))),
+    })
+}
+
+/// The globes to draw beside `drawn`: the bodies that matter to the view
+/// (`near`: a flight's two ends) and the neighbours of all of them, as many
+/// as fit, the largest in the sky first; `to` in any case, for its map to be
+/// there when one arrives.
+pub(super) fn globes(celestial: &CelestialState, drawn: Body, near: &[Body], to: Option<Body>, camera: V) -> [Globe; MAX_GLOBES] {
+    let mut bodies: Vec<Body> = Vec::new();
+    for body in std::iter::once(drawn).chain(near.iter().copied()) {
+        for body in [Some(body), neighbour(body)].into_iter().flatten() {
+            if !bodies.contains(&body) {
+                bodies.push(body);
+            }
+        }
+    }
+    let mut found: Vec<Globe> = bodies.into_iter().filter_map(|body| globe(celestial, body, drawn, camera)).collect();
+    found.sort_by(|a, b| b.angular_radius().total_cmp(&a.angular_radius()));
+    if let Some(cut_off) = found.iter().position(|globe| globe.body() == to && to.is_some()).filter(|index| *index >= MAX_GLOBES) {
+        found.swap(MAX_GLOBES - 1, cut_off);
+    }
+    let mut globes = [Globe::default(); MAX_GLOBES];
+    for (slot, globe) in globes.iter_mut().zip(found) {
+        *slot = globe;
+    }
+    globes
+}
+
+/// How far from a body (in its radii) its whole globe is seen from: the whole disc within
 /// a 16:9 view's height (half-height 14.7 degrees at the 50 degree lens);
 /// Saturn with its rings (2.27 radii); the Moon where Artemis II passed
 /// (8 282 km from its centre).
-fn arrival_radii(body: Body) -> f64 {
+pub(super) fn arrival_radii(body: Body) -> f64 {
     match body {
         Body::Saturn => 11.0,
         Body::Moon => 8_282.0 / 1_737.4,
@@ -369,46 +370,6 @@ fn to_local(axes: &[V; 3], j: V) -> V {
 
 fn from_local(axes: &[V; 3], l: V) -> V {
     add(add(scale(axes[0], l[0]), scale(axes[1], l[1])), scale(axes[2], l[2]))
-}
-
-const TABLE_STEPS: usize = 600;
-
-/// A flight from the camera's place to a body, fixed in J2000 when it starts
-/// (in its seconds the planets move a few hundred km).
-pub(super) struct BodyFlight {
-    pub to: Body,
-    start: Instant,
-    seconds: f64,
-    /// Cubic Bezier, J2000 km from the Earth's centre.
-    control: [V; 4],
-    from: (V, f64),
-    /// The scene the departure is drawn in (the Earth's for the Moon).
-    from_drawn: Body,
-    target: (V, f64),
-    look_start: V,
-    arrival_direction: V,
-    /// Cumulative "zoom time" at TABLE_STEPS + 1 even steps of the curve,
-    /// normalised to 1: the camera moves at a speed proportional to its
-    /// distance from the nearer body, so leaving and approaching look like a
-    /// steady exponential zoom (and the cruise between is quick).
-    table: Vec<f64>,
-}
-
-impl BodyFlight {
-    fn point(&self, s: f64) -> V {
-        let [p0, p1, p2, p3] = self.control;
-        let u = 1.0 - s;
-        add(add(scale(p0, u * u * u), scale(p1, 3.0 * u * u * s)), add(scale(p2, 3.0 * u * s * s), scale(p3, s * s * s)))
-    }
-
-    /// The curve parameter reached when a share `tau` of the zoom time is
-    /// spent.
-    fn parameter(&self, tau: f64) -> f64 {
-        let index = self.table.partition_point(|&t| t < tau).clamp(1, TABLE_STEPS);
-        let (t0, t1) = (self.table[index - 1], self.table[index]);
-        let fraction = if t1 > t0 { (tau - t0) / (t1 - t0) } else { 0.0 };
-        ((index - 1) as f64 + fraction.clamp(0.0, 1.0)) / TABLE_STEPS as f64
-    }
 }
 
 /// The place a body is known by (latitude, east longitude in degrees, as on
@@ -444,6 +405,19 @@ fn feature(body: Body) -> Option<(f64, f64, f64)> {
     Some((lat, lon, 52.0))
 }
 
+/// The planet a moon is in the shadow of, if it is (its centre).
+pub(super) fn shaded_by(celestial: &CelestialState, body: Body) -> Option<Body> {
+    let planet = body.parent()?;
+    let to_planet = sub(body_j2000_km(celestial, planet), body_j2000_km(celestial, body));
+    let covers = (radius_km(planet) / length(to_planet)).min(1.0).asin();
+    (angle(unit(to_planet), sun_direction_j2000(celestial, body)) < covers).then_some(planet)
+}
+
+/// The place a body is known by, as a J2000 direction from its centre.
+pub(super) fn feature_place(celestial: &CelestialState, body: Body) -> Option<V> {
+    feature(body).map(|(lat, lon, _)| Ground::of(celestial, body).direction_j2000(lat, lon))
+}
+
 /// Facing the feature as nearly as the light allows, as a J2000 unit
 /// direction from the body's centre: over its latitude, turned about the
 /// pole toward the Sun until it is within the limit. None while the feature
@@ -472,8 +446,8 @@ fn feature_direction(celestial: &CelestialState, body: Body, to_sun: V) -> Optio
 /// until it shows a terminator: a globe with the Sun square behind the camera
 /// is a flat disc. Saturn is met 20 degrees off its ring plane, on the side
 /// the Sun shines on.
-fn arrival_direction(celestial: &CelestialState, body: Body, incoming: V) -> V {
-    let to_sun = unit(sub(sun_j2000_km(celestial), body_j2000_km(celestial, body)));
+pub(super) fn arrival_direction(celestial: &CelestialState, body: Body, incoming: V) -> V {
+    let to_sun = sun_direction_j2000(celestial, body);
     if body == Body::Sun {
         return incoming;
     }
@@ -481,7 +455,7 @@ fn arrival_direction(celestial: &CelestialState, body: Body, incoming: V) -> V {
     let mut direction = feature_direction(celestial, body, to_sun).unwrap_or_else(|| {
         let limit = 45f64.to_radians();
         let between = dot(to_sun, incoming).clamp(-1.0, 1.0).acos();
-        if between <= limit { incoming } else { slerp(to_sun, incoming, limit / between) }
+        if between <= limit { incoming } else { Turn::between(to_sun, incoming).part(limit / between).apply(to_sun) }
     });
     let least = 36f64.to_radians();
     if dot(to_sun, direction).clamp(-1.0, 1.0).acos() < least {
@@ -500,237 +474,27 @@ fn arrival_direction(celestial: &CelestialState, body: Body, incoming: V) -> V {
     direction
 }
 
-fn plan(
-    celestial: &CelestialState,
-    from: (V, f64),
-    from_drawn: Body,
-    to: Body,
-    camera: V,
-    look: V,
-    now: Instant,
-) -> BodyFlight {
-    let centre = body_j2000_km(celestial, to);
-    let radius = radius_km(to);
-    let arrival_direction = arrival_direction(celestial, to, unit(sub(camera, centre)));
-    let end = add(centre, scale(arrival_direction, radius * arrival_radii(to)));
-    let span = length(sub(end, camera));
-    let away = unit(sub(camera, from.0));
-    let control = [camera, add(camera, scale(away, span / 3.0)), add(end, scale(arrival_direction, span / 3.0)), end];
-    let mut flight = BodyFlight {
-        to,
-        start: now,
-        seconds: 6.0,
-        control,
-        from,
-        from_drawn,
-        target: (centre, radius),
-        look_start: unit(look),
-        arrival_direction,
-        table: Vec::with_capacity(TABLE_STEPS + 1),
-    };
-    flight.table.push(0.0);
-    let mut previous = flight.point(0.0);
-    let mut total = 0.0;
-    for step in 1..=TABLE_STEPS {
-        let point = flight.point(step as f64 / TABLE_STEPS as f64);
-        let middle = scale(add(point, previous), 0.5);
-        let near_from = (length(sub(middle, from.0)) - 0.95 * from.1).max(0.02 * from.1);
-        let near_to = (length(sub(middle, centre)) - 0.95 * radius).max(0.02 * radius);
-        total += length(sub(point, previous)) / near_from.min(near_to);
-        flight.table.push(total);
-        previous = point;
+/// The orbit camera's pose round `body` (its own axes: pole up, fixed against
+/// the stars) in the scene: the terminator and the bands stay put while the
+/// Earth-fixed scene turns once a sidereal day.
+pub(super) fn planet_pose(celestial: &CelestialState, body: Body, pose: CameraPose) -> CameraPose {
+    let axes = planet_axes(celestial, body);
+    let turn = |vector: Vec3| vec3(j2000_to_scene(celestial, from_local(&axes, v(vector))));
+    let up_axis = vec3(j2000_to_scene(celestial, axes[2]));
+    let forward = turn(pose.forward);
+    let mut right = up_axis.cross(forward);
+    if right.length_squared() < 1.0e-12 {
+        right = turn(pose.right);
     }
-    for t in &mut flight.table {
-        *t /= total.max(1.0e-9);
-    }
-    // ~22 e-folds (the ISS to Jupiter) take 9 s, the Earth to the Moon ~6.
-    flight.seconds = (2.0 + 0.32 * total).clamp(4.0, 10.0);
-    flight
+    let right = right.normalized();
+    CameraPose { position: turn(pose.position), forward, right, up: forward.cross(right).normalized() }
 }
 
-impl NativeApp {
-    /// Fly to `body` from wherever the camera is (an instant switch before
-    /// the first frame).
-    pub(super) fn fly_to_body(&mut self, body: Body) -> String {
-        let celestial = self.celestial_state;
-        let drawn = self.renderer.body();
-        let same = match body {
-            Body::Moon => self.view_mode == ViewMode::Moon && drawn == Body::Earth,
-            Body::Earth => drawn == Body::Earth && !matches!(self.view_mode, ViewMode::Moon | ViewMode::Artemis),
-            _ => drawn == body,
-        };
-        if same && self.body_flight.is_none() {
-            return format!("ok body {}", body.name());
-        }
-        if crate::solar_system::position_km(&celestial, body).is_none() {
-            return format!("error body {} has no known orbit (run pipeline/ephemeris_kit.py)", body.name());
-        }
-        let Some(pose) = self.last_pose else {
-            return self.switch_body_now(body);
-        };
-        let camera = camera_j2000_km(&celestial, drawn, pose.position);
-        // Leave the nearer of the drawn body and (from the Earth) the Moon.
-        let mut from_body = drawn;
-        if drawn == Body::Earth {
-            let to_moon = length(sub(camera, body_j2000_km(&celestial, Body::Moon))) / radius_km(Body::Moon);
-            let to_earth = length(camera) / radius_km(Body::Earth);
-            if to_moon < to_earth {
-                from_body = Body::Moon;
-            }
-        }
-        let from = (body_j2000_km(&celestial, from_body), radius_km(from_body));
-        let look = scene_to_j2000(&celestial, v(pose.forward));
-        self.leave_artemis_time();
-        self.flight = None;
-        self.globe_turn = None;
-        let flight = plan(&celestial, from, drawn, body, camera, look, Instant::now());
-        let seconds = flight.seconds;
-        self.body_flight = Some(flight);
-        self.renderer.set_deep_space(true);
-        self.mark_interactive();
-        self.dirty = true;
-        format!("ok body {} flight_seconds={seconds:.1}", body.name())
-    }
-
-    /// Switch at once, to the view a flight would end in.
-    pub(super) fn switch_body_now(&mut self, body: Body) -> String {
-        self.body_flight = None;
-        self.renderer.set_deep_space(false);
-        match body {
-            Body::Moon => {
-                self.enter_moon_view(None);
-                let celestial = self.celestial_state;
-                let from_earth = unit(scale(body_j2000_km(&celestial, body), -1.0));
-                let direction = arrival_direction(&celestial, body, from_earth);
-                self.pose_at_moon(scale(direction, radius_km(body) * arrival_radii(body)));
-            }
-            _ => {
-                self.leave_artemis_time();
-                self.renderer.set_body(body);
-                if body == Body::Earth && matches!(self.view_mode, ViewMode::Moon | ViewMode::Artemis) {
-                    self.view_mode = ViewMode::Globe;
-                }
-                if body != Body::Earth {
-                    let celestial = self.celestial_state;
-                    let from_earth = unit(scale(body_j2000_km(&celestial, body), -1.0));
-                    self.pose_at(body, arrival_direction(&celestial, body, from_earth));
-                }
-            }
-        }
-        self.dirty = true;
-        format!("ok body {}", body.name())
-    }
-
-    /// This frame's pose of a flight in progress (scene frame of the body it
-    /// draws, which it switches to as the camera nears it), or None.
-    pub(super) fn advance_body_flight(&mut self, now: Instant) -> Option<CameraPose> {
-        let flight = self.body_flight.as_ref()?;
-        let celestial = self.celestial_state;
-        let elapsed = now.saturating_duration_since(flight.start).as_secs_f64() / flight.seconds;
-        if elapsed >= 1.0 {
-            let flight = self.body_flight.take()?;
-            self.arrive(&flight);
-            return None;
-        }
-        let tau = smootherstep(elapsed);
-        let position = flight.point(flight.parameter(tau));
-        let (target_centre, target_radius) = flight.target;
-        // Look at where we left, then turn to the target over the first half.
-        let forward = unit(slerp(flight.look_start, unit(sub(target_centre, position)), smoothstep(0.04, 0.5, tau)));
-        let from_share = length(sub(position, flight.from.0)) / flight.from.1;
-        let to_share = length(sub(position, target_centre)) / target_radius;
-        // The nearer body (in its radii) is the drawn one; the other is a
-        // point or a disc in the star pass. They trade places mid-cruise,
-        // where both are a pixel or less.
-        let drawn = if to_share < from_share { drawn_for(flight.to) } else { flight.from_drawn };
-        if drawn != self.renderer.body() {
-            self.renderer.set_body_in_flight(drawn);
-        }
-        let per_unit = radius_km(drawn) / f64::from(SCENE_EARTH_RADIUS);
-        let scene_position = scale(j2000_to_scene(&celestial, sub(position, body_j2000_km(&celestial, drawn))), 1.0 / per_unit);
-        let forward_scene = unit(j2000_to_scene(&celestial, forward));
-        let mut right = cross([0.0, 0.0, 1.0], forward_scene);
-        if length(right) < 1.0e-9 {
-            right = [0.0, 1.0, 0.0];
-        }
-        let right = unit(right);
-        let up = unit(cross(forward_scene, right));
-        self.mark_interactive();
-        Some(CameraPose { position: vec3(scene_position), forward: vec3(forward_scene), right: vec3(right), up: vec3(up) })
-    }
-
-    /// The flight's end: the target's own view, posed where the flight ends.
-    fn arrive(&mut self, flight: &BodyFlight) {
-        let celestial = self.celestial_state;
-        self.renderer.set_deep_space(false);
-        let forward_j2000 = scale(flight.arrival_direction, -1.0);
-        match flight.to {
-            Body::Moon => {
-                self.renderer.set_body_in_flight(Body::Earth);
-                self.pose_at_moon(sub(flight.control[3], body_j2000_km(&celestial, Body::Moon)));
-                self.fixed_camera = false;
-                self.view_mode = ViewMode::Moon;
-            }
-            Body::Earth => {
-                self.renderer.set_body_in_flight(Body::Earth);
-                let forward = unit(j2000_to_scene(&celestial, forward_j2000));
-                self.camera.set_base_orbit_direction(Vec3::X);
-                self.camera.set_orbit_angles(forward[1].atan2(forward[0]).to_degrees() as f32, forward[2].asin().to_degrees() as f32);
-                self.camera.set_distance_scale_immediate(arrival_radii(Body::Earth) as f32);
-                self.view_mode = ViewMode::Globe;
-                self.fixed_camera = true;
-            }
-            body => {
-                self.renderer.set_body_in_flight(body);
-                self.pose_at(body, flight.arrival_direction);
-            }
-        }
-        self.mark_interactive();
-        self.dirty = true;
-    }
-
-    /// The Moon's orbit camera at `offset` (J2000, km) from its centre.
-    fn pose_at_moon(&mut self, offset: V) {
-        let (_, [x, y, z]) = self.moon_frame();
-        let local = scale(j2000_to_scene(&self.celestial_state, offset), f64::from(SCENE_EARTH_RADIUS) / radius_km(Body::Earth));
-        let local = [dot(local, v(x)), dot(local, v(y)), dot(local, v(z))];
-        let forward = unit(scale(local, -1.0));
-        self.moon_camera = moon_orbit_camera();
-        self.moon_camera.set_orbit_angles(forward[1].atan2(forward[0]).to_degrees() as f32, forward[2].asin().to_degrees() as f32);
-        self.moon_camera.set_distance_scale_immediate((length(local) / f64::from(MOON_SCENE_RADIUS)) as f32);
-    }
-
-    /// The orbit camera over the point of `body` in `direction` (J2000) from
-    /// its centre, as far out as a visit ends. The orbit angles count from
-    /// the body's own axes (planet_pose), not the Earth view's ISS-tracking
-    /// base.
-    fn pose_at(&mut self, body: Body, direction: V) {
-        let forward = unit(to_local(&planet_axes(&self.celestial_state, body), scale(direction, -1.0)));
-        self.camera.set_base_orbit_direction(Vec3::X);
-        self.camera.set_orbit_angles(forward[1].atan2(forward[0]).to_degrees() as f32, forward[2].asin().to_degrees() as f32);
-        self.camera.set_distance_scale_immediate(arrival_radii(body) as f32);
-        self.view_mode = ViewMode::Globe;
-        self.fixed_camera = true;
-    }
-
-    /// The orbit camera around a planet holds still against the stars: its
-    /// pose is in the planet's own axes (pole up, fixed in J2000), turned
-    /// into the (Earth-fixed) scene each frame. Fixed in the scene it went
-    /// round the planet once a sidereal day, the terminator sweeping 15
-    /// degrees an hour, with the Earth's pole for up.
-    pub(super) fn planet_pose(&self, pose: CameraPose) -> CameraPose {
-        let celestial = &self.celestial_state;
-        let axes = planet_axes(celestial, self.renderer.body());
-        let turn = |vector: Vec3| vec3(j2000_to_scene(celestial, from_local(&axes, v(vector))));
-        let up_axis = vec3(j2000_to_scene(celestial, axes[2]));
-        let forward = turn(pose.forward);
-        let mut right = up_axis.cross(forward);
-        if right.length_squared() < 1.0e-12 {
-            right = turn(pose.right);
-        }
-        let right = right.normalized();
-        CameraPose { position: turn(pose.position), forward, right, up: forward.cross(right).normalized() }
-    }
+/// The orbit camera's yaw and pitch (degrees) over the point of `body` in
+/// `direction` (J2000) from its centre.
+pub(super) fn planet_angles(celestial: &CelestialState, body: Body, direction: V) -> (f32, f32) {
+    let forward = unit(to_local(&planet_axes(celestial, body), scale(direction, -1.0)));
+    (forward[1].atan2(forward[0]).to_degrees() as f32, forward[2].asin().to_degrees() as f32)
 }
 
 #[cfg(test)]
@@ -779,28 +543,6 @@ mod tests {
     }
 
     #[test]
-    fn a_flight_leaves_and_arrives_where_it_should_and_speeds_through_the_cruise() {
-        let celestial = crate::astronomy::celestial_state(1_794_000_000).unwrap();
-        let earth = (body_j2000_km(&celestial, Body::Earth), radius_km(Body::Earth));
-        let camera = [6_378.0 + 420.0, 0.0, 0.0];
-        let flight = plan(&celestial, earth, Body::Earth, Body::Jupiter, camera, [-1.0, 0.0, 0.0], Instant::now());
-        let jupiter = body_j2000_km(&celestial, Body::Jupiter);
-        let end = flight.point(1.0);
-        let end_radii = length(sub(end, jupiter)) / radius_km(Body::Jupiter);
-        assert!((end_radii - 5.0).abs() < 1.0e-6, "{end_radii}");
-        assert_eq!(flight.point(0.0), camera);
-        // Half the zoom time is spent within ~1 AU of either end; the
-        // cruise between them is crossed in a sliver of it.
-        let middle = flight.point(flight.parameter(0.5));
-        let from_earth = length(middle) / ASTRONOMICAL_UNIT_KM;
-        assert!(from_earth > 0.05 && from_earth < 5.5, "{from_earth}");
-        assert!((4.0..=10.0).contains(&flight.seconds), "{}", flight.seconds);
-        // Monotone table.
-        assert!(flight.table.windows(2).all(|w| w[1] >= w[0]));
-        assert!((flight.table[TABLE_STEPS] - 1.0).abs() < 1.0e-12);
-    }
-
-    #[test]
     fn every_visit_arrives_on_a_lit_side_with_a_terminator_and_saturn_over_its_rings() {
         let celestial = crate::astronomy::celestial_state(1_794_000_000).unwrap();
         for body in Body::all().filter(|body| !matches!(*body, Body::Earth | Body::Moon | Body::Sun)) {
@@ -845,7 +587,7 @@ mod tests {
             let number = |key: &str| row.get(key).and_then(|v| v.as_str()).and_then(|v| v.parse::<f64>().ok());
             // Brightness: the listed point toward the body from the geocentre.
             let centre = body_j2000_km(&celestial, body);
-            let (points, count) = body_points(&celestial, Body::Earth, [0.0; 3], 1.0e-9, (unit(centre), -1.0));
+            let (points, count) = body_points(&celestial, Body::Earth, &[], [0.0; 3], 1.0e-9, (unit(centre), -1.0));
             let want = j2000_to_scene(&celestial, unit(centre));
             // f32 directions resolve ~0.03 degree, closer than Jupiter's
             // inner moons sit to it: match the angular size too.
@@ -907,7 +649,7 @@ mod tests {
         let celestial = crate::astronomy::celestial_state(unix.parse().unwrap()).unwrap();
         let body = Body::parse(&name).unwrap();
         let axes = planet_axes(&celestial, body);
-        let Some(parent) = body.companion() else {
+        let Some(parent) = neighbour(body) else {
             // A planet: the camera on the Sun's side looking at it.
             let to_sun = to_local(&axes, unit(sub(sun_j2000_km(&celestial), body_j2000_km(&celestial, body))));
             let forward = scale(to_sun, -1.0);
@@ -932,7 +674,7 @@ mod tests {
         let (Ok(name), Ok(unix)) = (std::env::var("EARTH_NATIVE_VIEW_BODY"), std::env::var("EARTH_NATIVE_VIEW_UNIX")) else { return };
         let start: i64 = unix.parse().unwrap();
         let body = Body::parse(&name).unwrap();
-        let parent = body.companion().unwrap();
+        let parent = neighbour(body).unwrap();
         let (mut shadow, mut transit) = ((f64::MAX, 0), (f64::MAX, 0));
         for minute in 0..(2 * 24 * 60) {
             let t = start + minute * 60;
@@ -955,7 +697,7 @@ mod tests {
         // Jupiter in line within 0.2 degree, print_eclipse_times).
         let celestial = crate::astronomy::celestial_state(1_794_120_720).unwrap();
         let jupiter = body_j2000_km(&celestial, Body::Jupiter);
-        let (params, companion) = scene_bodies(&celestial, Body::Jupiter, add(jupiter, [0.0, 0.0, 400_000.0]));
+        let params = body_look(&celestial, Body::Jupiter);
         assert!(params.occluders[0][3] > 0.0, "{:?}", params.occluders);
         // Io's own radius (1821.6 km) in Jupiter's scene units: the biggest
         // shadow is Io's.
@@ -964,15 +706,41 @@ mod tests {
         // A day and a quarter earlier Io was in Jupiter's shadow: then
         // Jupiter is Io's occluder.
         let earlier = crate::astronomy::celestial_state(1_794_043_980).unwrap();
-        let io_body = Body::parse("io").unwrap();
-        let (in_shadow, _) = scene_bodies(&earlier, io_body, add(body_j2000_km(&earlier, io_body), [9_000.0, 0.0, 0.0]));
-        assert!(in_shadow.occluders[0][3] > 0.0);
-        assert_eq!(companion, Companion::default(), "a planet has no companion");
-        // From Io: Jupiter is its companion, its planetshine on.
         let io = Body::parse("io").unwrap();
-        let (io_params, io_companion) = scene_bodies(&celestial, io, add(body_j2000_km(&celestial, io), [9_000.0, 0.0, 0.0]));
-        assert!(io_companion.centre_radius[3] > 0.0);
-        assert!(io_params.shine[3] > 0.0);
+        assert!(body_look(&earlier, io).occluders[0][3] > 0.0);
+        assert_eq!((shaded_by(&earlier, io), shaded_by(&celestial, io)), (Some(Body::Jupiter), None));
+        // From beside Jupiter no other globe is near; from Io Jupiter is,
+        // its planetshine on, behind Io or in front of it.
+        assert!(globes(&celestial, Body::Jupiter, &[], None, add(jupiter, [0.0, 0.0, 400_000.0])).iter().all(|globe| globe.body().is_none()));
+        assert!(body_look(&celestial, io).shine[3] > 0.0);
+        let io_centre = body_j2000_km(&celestial, io);
+        let to_jupiter = unit(sub(jupiter, io_centre));
+        let [behind, none] = globes(&celestial, io, &[], None, add(io_centre, scale(to_jupiter, -9_000.0)));
+        assert_eq!((behind.body(), behind.in_front, none.body()), (Some(Body::Jupiter), false, None));
+        let [before, _] = globes(&celestial, io, &[], None, add(jupiter, scale(to_jupiter, 300_000.0)));
+        assert!(before.in_front);
+        // The size it is drawn at is Jupiter's from there.
+        let from_jupiter = length(sub(jupiter, add(io_centre, scale(to_jupiter, -9_000.0))));
+        assert!((f64::from(behind.angular_radius()) - (71_492.0 / from_jupiter).asin()).abs() < 1.0e-5);
+    }
+
+    /// What a frame's sky costs on the CPU, with --ignored --nocapture.
+    #[test]
+    #[ignore]
+    fn bench_sky() {
+        let celestial = crate::astronomy::celestial_state(1_794_000_000).unwrap();
+        let io = Body::parse("io").unwrap();
+        let camera = add(body_j2000_km(&celestial, io), [9_000.0, 0.0, 0.0]);
+        let time = |name: &str, work: &mut dyn FnMut(i64)| {
+            let start = std::time::Instant::now();
+            for i in 0..200 { work(i) }
+            println!("{name}: {:.0} us", start.elapsed().as_secs_f64() * 1.0e6 / 200.0);
+        };
+        time("celestial_state", &mut |i| { std::hint::black_box(crate::astronomy::celestial_state(1_794_000_000 + i).unwrap()); });
+        time("body_points", &mut |_| { std::hint::black_box(body_points(&celestial, io, &[], camera, 4.5e-4, ([1.0, 0.0, 0.0], 0.5))); });
+        time("globes", &mut |_| { std::hint::black_box(globes(&celestial, io, &[Body::Saturn], None, camera)); });
+        time("body_look", &mut |_| { std::hint::black_box(body_look(&celestial, io)); });
+        time("body_look jupiter", &mut |_| { std::hint::black_box(body_look(&celestial, Body::Jupiter)); });
     }
 
     /// The listed point nearest a body's direction from `camera`.
@@ -992,7 +760,7 @@ mod tests {
     fn the_planets_are_in_the_sky_with_their_brightness() {
         let celestial = crate::astronomy::celestial_state(1_794_000_000).unwrap();
         let camera = [6_800.0, 0.0, 0.0];
-        let (points, count) = body_points(&celestial, Body::Earth, camera, 4.5e-4, ([1.0, 0.0, 0.0], -1.0));
+        let (points, count) = body_points(&celestial, Body::Earth, &[], camera, 4.5e-4, ([1.0, 0.0, 0.0], -1.0));
         let points = &points[..count as usize];
         // Seven planets, Jupiter's four moons, and what else is brighter
         // than magnitude 9.5 (Titan, Vesta, Ceres...).
@@ -1015,12 +783,12 @@ mod tests {
         // From Mars the Earth and the Moon are in the list too.
         let mars = body_j2000_km(&celestial, Body::Mars);
         let near_mars = add(mars, [20_000.0, 0.0, 0.0]);
-        let (from_mars, count) = body_points(&celestial, Body::Mars, near_mars, 4.5e-4, ([1.0, 0.0, 0.0], -1.0));
+        let (from_mars, count) = body_points(&celestial, Body::Mars, &[], near_mars, 4.5e-4, ([1.0, 0.0, 0.0], -1.0));
         let earth = point_for(&celestial, &from_mars[..count as usize], near_mars, Body::Earth);
         assert!(earth.radiance_flux[3] > 0.0);
         // The drawn body joins the list only while it is under a pixel.
         let far = add(mars, [5.0e7, 0.0, 0.0]);
-        let (from_far, far_count) = body_points(&celestial, Body::Mars, far, 4.5e-4, ([1.0, 0.0, 0.0], -1.0));
+        let (from_far, far_count) = body_points(&celestial, Body::Mars, &[], far, 4.5e-4, ([1.0, 0.0, 0.0], -1.0));
         let mars_point = point_for(&celestial, &from_far[..far_count as usize], far, Body::Mars);
         assert!(mars_point.direction_radius[3] < 4.5e-4);
 }

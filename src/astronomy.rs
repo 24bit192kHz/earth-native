@@ -79,6 +79,45 @@ pub struct CelestialState {
     pub tt_days: f64,
 }
 
+impl CelestialState {
+    /// The sky a share `t` of the way from this state to one a moment later
+    /// (a second: its curves are straight to within a metre at the Moon).
+    pub fn between(&self, later: &Self, t: f64) -> Self {
+        use std::array::from_fn;
+        let t32 = t as f32;
+        let mix = |a: f32, b: f32| a + (b - a) * t32;
+        let mix3 = |a: [f32; 3], b: [f32; 3]| from_fn(|i| mix(a[i], b[i]));
+        let mix33 = |a: [[f32; 3]; 3], b: [[f32; 3]; 3]| from_fn(|i| mix3(a[i], b[i]));
+        let mixv = |a: [f64; 3], b: [f64; 3]| from_fn(|i| a[i] + (b[i] - a[i]) * t);
+        let (a, b) = (self, later);
+        let sidereal = (b.greenwich_apparent_sidereal_angle_radians - a.greenwich_apparent_sidereal_angle_radians + std::f32::consts::PI)
+            .rem_euclid(2.0 * std::f32::consts::PI) - std::f32::consts::PI;
+        Self {
+            unix_seconds: a.unix_seconds,
+            sun_direction: mix3(a.sun_direction, b.sun_direction),
+            sun_distance_earth_radii: mix(a.sun_distance_earth_radii, b.sun_distance_earth_radii),
+            moon_direction: mix3(a.moon_direction, b.moon_direction),
+            moon_distance_earth_radii: mix(a.moon_distance_earth_radii, b.moon_distance_earth_radii),
+            greenwich_apparent_sidereal_angle_radians: a.greenwich_apparent_sidereal_angle_radians + sidereal * t32,
+            moon_illuminated_fraction: mix(a.moon_illuminated_fraction, b.moon_illuminated_fraction),
+            moon_phase_angle_radians: mix(a.moon_phase_angle_radians, b.moon_phase_angle_radians),
+            moon_world_to_body: mix33(a.moon_world_to_body, b.moon_world_to_body),
+            body_sun_directions: from_fn(|i| mix3(a.body_sun_directions[i], b.body_sun_directions[i])),
+            body_sun_distances_earth_radii: from_fn(|i| mix(a.body_sun_distances_earth_radii[i], b.body_sun_distances_earth_radii[i])),
+            body_world_to_fixed: from_fn(|i| mix33(a.body_world_to_fixed[i], b.body_world_to_fixed[i])),
+            sun_angular_radius_radians: mix(a.sun_angular_radius_radians, b.sun_angular_radius_radians),
+            moon_angular_radius_radians: mix(a.moon_angular_radius_radians, b.moon_angular_radius_radians),
+            eqj_to_world: mix33(a.eqj_to_world, b.eqj_to_world),
+            earth_velocity_over_c: mix3(a.earth_velocity_over_c, b.earth_velocity_over_c),
+            body_positions_km: from_fn(|i| mixv(a.body_positions_km[i], b.body_positions_km[i])),
+            sun_position_km: mixv(a.sun_position_km, b.sun_position_km),
+            jupiter_moons_j2000_km: from_fn(|i| mixv(a.jupiter_moons_j2000_km[i], b.jupiter_moons_j2000_km[i])),
+            pluto_position_km: mixv(a.pluto_position_km, b.pluto_position_km),
+            tt_days: a.tt_days + (b.tt_days - a.tt_days) * t,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AstronomyError {
     FfiStatus {

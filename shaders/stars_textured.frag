@@ -12,11 +12,6 @@ layout(set = 0, binding = 10) uniform sampler2D moon_albedo;
 // moon_body.glsl); 1x1 flat / zero when not installed.
 layout(set = 0, binding = 21) uniform sampler2D moon_relief;
 layout(set = 0, binding = 22) uniform sampler2D moon_height;
-// The companion globe's map (the planet a moon circles; vulkan.rs
-// PinnedPlanetTextures) and Saturn's ring strip (resident when Saturn is
-// drawn or is the companion).
-layout(set = 0, binding = 12) uniform sampler2D companion_texture;
-layout(set = 0, binding = 15) uniform sampler2D ring_texture;
 layout(push_constant) uniform FrameData {
     vec4 camera_position_distance;
     vec4 camera_forward;
@@ -241,15 +236,23 @@ void main() {
         frame.camera_up.w));
     vec3 moon_centre = moon_from_earth * (max(frame.celestial_distances.y, 1.0) * scene_earth_radius);
     float moon_radius = max(frame.celestial_distances.w, 1.0e-4) * scene_earth_radius;
+    // From near the Moon its place comes from the camera's own distance to
+    // it: the difference of two places 60 Earth radii out is good to 30 m,
+    // and shook the ground under a low orbit.
+    bool moon_near = frame.celestial_moon_view.w > 0.02;
+    vec3 moon_offset = moon_centre - camera;
+    if (moon_near) {
+        moon_offset = frame.celestial_moon_view.xyz * (moon_radius / sin(frame.celestial_moon_view.w));
+    }
     float pixel_angle = max(length(dFdx(ray)), length(dFdy(ray)));
     // A pixel's reach in the sky: more than its own where the limb's air
     // squeezes the image.
     float sky_pixel_angle = max(length(dFdx(sky_ray)), length(dFdy(sky_ray)));
     // The Moon is seen through the limb's air unless the camera is beyond it
     // (then it is in front of the air, and drawn where it is).
-    bool moon_beyond_air = dot(moon_centre - camera, ray) > -closest;
+    bool moon_beyond_air = dot(moon_offset, ray) > -closest;
     vec3 moon_ray = moon_beyond_air ? sky_ray : ray;
-    MoonHit moon = moon_hit(moon_centre - (moon_beyond_air ? sky_camera : camera), moon_radius, moon_ray,
+    MoonHit moon = moon_hit(moon_near || !moon_beyond_air ? moon_offset : moon_centre - sky_camera, moon_radius, moon_ray,
         moon_beyond_air ? max(pixel_angle, sky_pixel_angle) : pixel_angle);
     vec3 moon_body_normal = normalize(vec3(
         dot(frame.moon_body_x.xyz, moon.normal),
@@ -339,95 +342,11 @@ void main() {
                 * (mean_radiance / 0.8 * 1.0e-6 * baumbach * min(exposure, CORONA_MAX_EXPOSURE));
         }
     }
-    // The companion globe (the planet a moon circles, Charon from Pluto),
-    // ray traced as an oblate spheroid with its map, lit like the drawn
-    // body (earth.frag) under its own sunlight, Saturn with its rings. Its
-    // geometry and map gradients sit in uniform control flow (the block is
-    // uniform), above the shading branches.
-    vec4 companion = bodies.companion.centre_radius;
-    float companion_t = 1.0e30;
-    float companion_coverage = 0.0;
-    vec3 companion_light = vec3(0.0);
-    if (companion.w > 0.0) {
-        vec3 ax = bodies.companion.axis_x.xyz;
-        vec3 ay = bodies.companion.axis_y.xyz;
-        vec3 az = bodies.companion.axis_z.xyz;
-        float polar = bodies.companion.axis_x.w;
-        vec3 scale_ = vec3(companion.w, companion.w, companion.w * polar);
-        vec3 origin = vec3(dot(ax, -companion.xyz), dot(ay, -companion.xyz), dot(az, -companion.xyz));
-        vec3 local_ray = vec3(dot(ax, ray), dot(ay, ray), dot(az, ray));
-        vec3 o = origin / scale_;
-        vec3 d = local_ray / scale_;
-        float stretch = length(d);
-        d /= stretch;
-        float b = dot(o, d);
-        vec3 miss = o - d * b;
-        float miss_length = length(miss);
-        float root = sqrt(max(1.0 - miss_length * miss_length, 0.0));
-        float near_t = (-b - root);
-        vec3 unit_point = o + d * near_t;
-        float lon = atan(unit_point.y, unit_point.x);
-        vec2 uv = vec2(0.5 + lon / 6.28318530718, 0.5 - asin(clamp(unit_point.z, -1.0, 1.0)) / 3.14159265359);
-        vec2 uv_dx = dFdx(uv);
-        vec2 uv_dy = dFdy(uv);
-        uv_dx.x -= floor(uv_dx.x + 0.5);
-        uv_dy.x -= floor(uv_dy.x + 0.5);
-        float centre_distance = length(companion.xyz);
-        float edge = (miss_length - 1.0) * companion.w / max(centre_distance, 1.0e-6) / max(pixel_angle, 1.0e-7);
-        float flags = bodies.companion.colour.w;
-        float solar_au = 1.0 / sqrt(max(bodies.companion.sun.w, 1.0e-12));
-        if (b < 0.0 && miss_length < 1.0 + 2.0 * pixel_angle * centre_distance / companion.w) {
-            companion_coverage = clamp(0.5 - edge, 0.0, 1.0);
-            companion_t = near_t / stretch;
-            vec3 normal_local = normalize(unit_point / vec3(1.0, 1.0, polar));
-            vec3 normal = normalize(ax * normal_local.x + ay * normal_local.y + az * normal_local.z);
-            vec3 sun_c = bodies.companion.sun.xyz;
-            float mu0 = dot(normal, sun_c);
-            float mu = dot(normal, -ray);
-            float phase_degrees = degrees(acos(clamp(dot(sun_c, -ray), -1.0, 1.0)));
-            float day = smoothstep(-0.004, 0.004, mu0);
-            float true_albedo = bodies.companion.axis_y.w;
-            vec3 albedo = bodies.companion.colour.rgb * true_albedo;
-            if (mod(floor(flags / 4.0), 2.0) > 0.5) {
-                vec3 map = textureGrad(companion_texture, uv, uv_dx, uv_dy).rgb;
-                vec3 whole = map_whole_mean(companion_texture);
-                albedo = mod(floor(flags / 2.0), 2.0) > 0.5
-                    // A planet: scaled to its measured colour, as earth.frag.
-                    ? map * albedo / max(whole, vec3(0.004))
-                    : map * (true_albedo / max(dot(whole, vec3(0.2126, 0.7152, 0.0722)), 0.02));
-            }
-            companion_light = albedo * limb_photometry(bodies.companion.limb.rgb, mu0, mu, phase_degrees) * day
-                * bodies.companion.sun.w;
-        }
-        if (mod(flags, 2.0) > 0.5) {
-            // Saturn's rings, in its equatorial plane (seen nearly edge-on
-            // from the moons that orbit in it).
-            vec3 sun_local = vec3(dot(ax, bodies.companion.sun.xyz), dot(ay, bodies.companion.sun.xyz), dot(az, bodies.companion.sun.xyz));
-            vec4 ring = ring_layer(ring_texture, origin, local_ray, normalize(sun_local), companion.w,
-                companion_coverage > 0.0 ? companion_t : -1.0, solar_au, polar, pixel_angle);
-            if (ring.a > 0.0) {
-                float ring_t = -origin.z / local_ray.z;
-                companion_light = mix(companion_light, ring.rgb / max(ring.a, 1.0e-3), ring.a);
-                companion_coverage = max(companion_coverage, ring.a);
-                companion_t = min(companion_t, ring_t);
-            }
-        }
-    }
-    // The sky list: behind the companion first, then the companion over
-    // them, then whatever is in front of it (a moon crossing its planet).
+    // The sky list (the globes near enough to show a map are drawn over it,
+    // each by the body pass).
     uint listed = min(bodies.count.x, 64u);
     for (uint i = 0u; i < listed; ++i) {
-        if (bodies.points[i].sun_direction.w >= companion_t || companion_coverage <= 0.0) {
-            colour = draw_point(colour, i, sky_ray, ray, camera, pixel_angle, exposure, body);
-        }
-    }
-    if (companion_coverage > 0.0) {
-        colour = mix(colour, companion_light * exposure, companion_coverage);
-        for (uint i = 0u; i < listed; ++i) {
-            if (bodies.points[i].sun_direction.w < companion_t) {
-                colour = draw_point(colour, i, sky_ray, ray, camera, pixel_angle, exposure, body);
-            }
-        }
+        colour = draw_point(colour, i, sky_ray, ray, camera, pixel_angle, exposure, body);
     }
     // Behind the Earth's limb only the Moon's own edge shows.
     if (earth_hit) {
@@ -532,7 +451,7 @@ void main() {
             // fills the view is the subject the camera exposes for (the
             // meter reads it, earth_textured.frag): no compression.
             float lit = max(eclipse_visibility + umbral_light, 1.0e-6);
-            float apparent = asin(clamp(moon_radius / max(length(moon_centre - camera), moon_radius), 0.0, 1.0));
+            float apparent = asin(clamp(moon_radius / max(length(moon_offset), moon_radius), 0.0, 1.0));
             float adapt = 1.0 - smoothstep(0.02, 0.06, apparent);
             moon_exposure *= mix(1.0, min(1.0, 0.35 * pow(lit, 0.3) / (0.12 * moon_exposure * lit)), adapt);
             moon_colour *= moon_exposure;

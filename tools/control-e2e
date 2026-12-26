@@ -121,7 +121,7 @@ try:
         anti = call({'cmd': 'goto', 'lat': -21.5, 'lon': -140.8, 'fly_s': 1.0})
         st = wait_for(lambda s: s['here'] and km((s['here']['lat'], s['here']['lon']), (-21.5, -140.8)) < 60, 6)
         check(anti['ok'] and st['here'] and km((st['here']['lat'], st['here']['lon']), (-21.5, -140.8)) < 60, 'goto to the antipode lands', st['here'] and (round(st['here']['lat'], 1), round(st['here']['lon'], 1)))
-        call({'cmd': 'text', 'line': 'camera globe'}); time.sleep(0.5)
+        call({'cmd': 'text', 'line': 'camera globe instant'}); time.sleep(0.5)
         la = call({'cmd': 'look_at', 'lat': 15, 'lon': 10})
         st = wait_for(lambda s: s['here'] and km((s['here']['lat'], s['here']['lon']), (15, 10)) < 150, 6)
         check(la['ok'] and st['view'] in ('globe', 'fixed') and st['here'] and km((st['here']['lat'], st['here']['lon']), (15, 10)) < 150, 'globe look_at centres 15N 10E', st['here'] and (round(st['here']['lat'], 1), round(st['here']['lon'], 1)))

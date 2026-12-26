@@ -14,7 +14,27 @@ PanelWindow {
     required property var ui
     required property var targetScreen
     readonly property var st: client.snapshot
-    readonly property bool summoned: ui.paletteOpen || ui.helpOpen || ui.pickerOpen
+    readonly property bool summoned: ui.summoned
+    readonly property bool focused: stage.Window.active
+    // A sheet summoned by mouse and closed leaves the pointer over the panel,
+    // where the wallpaper does not get the keyboard back: until the pointer is
+    // on the picture again, the panel answers its keys.
+    property bool lingering: false
+    property bool heard: false
+
+    onSummonedChanged: {
+        heard = summoned && focused;
+        lingering = !summoned && client.controlOn;
+    }
+    // A sheet that lost the keyboard to something else is done with.
+    onFocusedChanged: {
+        if (focused)
+            heard = summoned;
+        else if (summoned && heard)
+            ui.dismiss();
+        else if (!summoned)
+            lingering = false;
+    }
 
     screen: targetScreen
     anchors.top: true
@@ -32,21 +52,46 @@ PanelWindow {
 
     WlrLayershell.namespace: "earth-control"
     WlrLayershell.layer: (win.summoned || win.ui.peeking) ? WlrLayer.Overlay : WlrLayer.Bottom
-    WlrLayershell.keyboardFocus: win.summoned ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+    WlrLayershell.keyboardFocus: win.summoned ? WlrKeyboardFocus.Exclusive
+        : (win.lingering && client.controlOn ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None)
 
     mask: Region {
         Region { item: ribbon }
         Region { item: clock }
         Region { item: worlds }
-        Region { item: palette.visible ? palette : emptyItem }
-        Region { item: keyHelp.visible ? keyHelp : emptyItem }
-        Region { item: picker.visible ? picker : emptyItem }
+        // With a sheet up the whole output is ours: a click beside it closes it.
+        Region { item: win.summoned ? stage : emptyItem }
     }
 
     Item {
         id: emptyItem
         width: 0
         height: 0
+    }
+    Item {
+        id: stage
+        anchors.fill: parent
+    }
+
+    Shortcut {
+        sequence: "Escape"
+        enabled: win.summoned || win.lingering
+        onActivated: win.summoned ? win.ui.dismiss() : win.client.send("control", {"on": false}, null)
+    }
+    Shortcut {
+        sequence: "C"
+        enabled: win.lingering && !win.summoned
+        onActivated: win.client.send("text", {"line": "camera next"}, null)
+    }
+    Shortcut {
+        sequence: "R"
+        enabled: win.lingering && !win.summoned
+        onActivated: win.client.send("text", {"line": "camera reset"}, null)
+    }
+    Shortcut {
+        sequence: "H"
+        enabled: win.lingering && !win.summoned
+        onActivated: win.client.send("text", {"line": "camera live"}, null)
     }
 
     // The picture darkens toward its lower edge, enough to read on cloud.
@@ -108,6 +153,15 @@ PanelWindow {
         anchors.bottomMargin: Theme.s(14)
         client: win.client
         st: win.st
+    }
+
+    MouseArea {
+        anchors.fill: parent
+        enabled: win.summoned
+        visible: win.summoned
+        acceptedButtons: Qt.AllButtons
+        onClicked: win.ui.dismiss()
+        onWheel: wheel => wheel.accepted = true
     }
 
     SearchPalette {

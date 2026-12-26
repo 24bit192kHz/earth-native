@@ -22,6 +22,31 @@ ShellRoot {
         property bool paletteOpen: false
         property bool pickerOpen: false
         property bool helpOpen: false
+        property real summonedAt: 0
+        readonly property bool summoned: paletteOpen || pickerOpen || helpOpen
+
+        // One sheet at a time.
+        function summon(sheet) {
+            paletteOpen = sheet === "palette";
+            pickerOpen = sheet === "date";
+            helpOpen = sheet === "help";
+            summonedAt = Date.now();
+        }
+        function dismiss() {
+            summon("");
+            peeking = false;
+        }
+    }
+
+    // Taking the monitor or giving it back puts away whatever is open: a
+    // sheet must never outlive the key that brought the panel. (Word of the
+    // monitor being taken comes late: a sheet asked for since then stays.)
+    Connections {
+        target: earthClient
+        function onControlOnChanged() {
+            if (!earthClient.controlOn || Date.now() - uiState.summonedAt > 3000)
+                uiState.dismiss();
+        }
     }
 
     // Monitor used when control is off (peek, palette, help). EARTH_CONTROL_MONITOR overrides it;
@@ -98,16 +123,16 @@ ShellRoot {
         }
 
         function palette() {
-            uiState.paletteOpen = true;
+            uiState.summon("palette");
         }
 
         function date() {
-            uiState.pickerOpen = true;
+            uiState.summon("date");
         }
 
         // Addition beyond SPEC section 5: opens the key help without a keyboard.
         function help() {
-            uiState.helpOpen = true;
+            uiState.summon("help");
         }
 
         function clouds() {

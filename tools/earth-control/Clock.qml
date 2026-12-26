@@ -42,10 +42,7 @@ Column {
             Word {
                 label: "Pick a date"
                 quiet: true
-                onClicked: {
-                    root.ui.paletteOpen = false;
-                    root.ui.pickerOpen = true;
-                }
+                onClicked: root.ui.summon("date")
             }
         }
         Text {

@@ -19,7 +19,7 @@ use crate::{
         load_optional_moon_preview, load_optional_planet_previews, load_optional_saturn_ring_preview,
         load_optional_tiling_noise, CloudPreviews,
         DayColorHemispheres, DesertCloudMaskPreview, HeightPreview, MoonPreview,
-        BlockFormat, NightEmissionPreview, PlanetPreview, PlanetPreviews, PreviewTexture, RingPreview, SurfaceNormalHemispheres, TilingNoisePreview,
+        BlockFormat, NightEmissionPreview, PlanetPreviews, PreviewTexture, RingPreview, SurfaceNormalHemispheres, TilingNoisePreview,
     },
     debug_capture::{self, PixelOrder},
     earthvt::{
@@ -33,12 +33,13 @@ use crate::{
     },
 };
 
+mod arrival;
 mod between;
 mod cloud_layer;
 mod post;
 mod body_points;
 pub use between::Shot;
-pub use body_points::{BodyPoint, Companion, DrawnBody, MAX_BODY_POINTS};
+pub use body_points::{BodyPoint, DrawnBody, Globe, MAX_BODY_POINTS, MAX_GLOBES};
 use body_points::{BodyPointsBuffer, BodyPointsShared};
 mod shader_stats;
 mod unreal_vt;
@@ -258,6 +259,10 @@ pub struct FrameUniforms {
     pub canvas: LogicalRect,
     pub sun_direction: [f32; 3],
     pub moon_direction: [f32; 3],
+    /// From the camera to the Moon's centre in the (mirrored) scene, where
+    /// the camera's place is known from the Moon: from an orbit of it the
+    /// difference of two places 60 Earth radii out shook by 30 m.
+    pub to_moon: Option<[f32; 3]>,
     pub sun_distance_earth_radii: f32,
     pub moon_distance_earth_radii: f32,
     pub sun_radius_earth_radii: f32,
@@ -283,8 +288,8 @@ pub struct FrameUniforms {
     pub body_point_count: u32,
     /// The drawn body's parameters for earth.frag's generic path (ids >= 9).
     pub drawn_body: DrawnBody,
-    /// The planet seen from its moon, traced by the star pass.
-    pub companion: Companion,
+    /// The other globes near enough to show their maps (body_points.rs).
+    pub globes: [Globe; MAX_GLOBES],
 }
 
 fn serialize_body_points<S: serde::Serializer>(points: &[BodyPoint; MAX_BODY_POINTS], serializer: S) -> Result<S::Ok, S::Error> {
@@ -326,6 +331,7 @@ impl Default for FrameUniforms {
             },
             sun_direction: [1.0, 0.0, 0.0],
             moon_direction: [-1.0, 0.0, 0.0],
+            to_moon: None,
             sun_distance_earth_radii: 23_455.0,
             moon_distance_earth_radii: 60.27,
             sun_radius_earth_radii: 109.076,
@@ -344,7 +350,7 @@ impl Default for FrameUniforms {
             body_points: [BodyPoint::default(); MAX_BODY_POINTS],
             body_point_count: 0,
             drawn_body: DrawnBody::default(),
-            companion: Companion::default(),
+            globes: [Globe::default(); MAX_GLOBES],
         }
     }
 }
@@ -575,6 +581,11 @@ impl ShaderFrame {
                 uniforms.camera_position,
                 scene_units_per_earth_radius,
             );
+        let (moon_direction_from_camera, moon_angular_radius) = uniforms.to_moon.map_or((moon_direction_from_camera, moon_angular_radius), |to_moon| {
+            let distance = to_moon.iter().map(|c| c * c).sum::<f32>().sqrt().max(1.0e-6);
+            let radius = uniforms.moon_radius_earth_radii * scene_units_per_earth_radius;
+            (to_moon.map(|c| c / distance), (radius / distance).clamp(0.0, 0.999999).asin())
+        });
         // Panorama (J2000) orientation: world = M * eqj with M ~ Rz(-angle),
         // so this is sidereal time plus precession in right ascension (the
         // remaining <= 0.15 degree of precession in declination is invisible
@@ -907,9 +918,10 @@ struct ExposureController {
     /// Europa, Venus's clouds, which at sunny 16 clipped white). Metered
     /// to the day key outright, dark Mercury came out white like Venus.
     planet: Option<f32>,
-    /// Between bodies (a flight), with no subject in frame: the camera
-    /// opens up to the stars instead of holding the last exposure.
-    deep_space: bool,
+    /// On a flight between two bodies: how far the camera has opened up to
+    /// the stars, from 0 (one of them fills the view and is exposed for) to
+    /// 1 (both are points).
+    flight: Option<f32>,
 }
 
 impl ExposureController {
@@ -921,7 +933,7 @@ impl ExposureController {
 
     fn new() -> Self {
         Self { ev: 0.0, target_ev: 0.0, last_update: None, snap_frames: 4, stale_frames: 0, frame: 0, cut_settle_seconds: 2.0, steering_seconds: 0.0,
-            night_ev: Self::NIGHT_SERIES_EV, night_target_ev: Self::NIGHT_SERIES_EV, sunrise: false, planet: None, deep_space: false }
+            night_ev: Self::NIGHT_SERIES_EV, night_target_ev: Self::NIGHT_SERIES_EV, sunrise: false, planet: None, flight: None }
     }
 
     /// Daylight scenes, even dark ocean, are shot near the "sunny 16"
@@ -931,8 +943,8 @@ impl ExposureController {
     const DAY_LATITUDE_STOPS: f32 = 1.5;
     /// The Moon's exposure, a stop over the Earth's sunny-16 day key (EV 0).
     const MOON_EV: f32 = 1.0;
-    /// Nothing in frame between the planets: a star field exposure (the
-    /// sky gate opens from EV 6 to 12).
+    /// Between the planets, with both of them points: a star field exposure
+    /// (the sky gate opens from EV 6 to 12).
     const DEEP_SPACE_EV: f32 = 13.0;
     /// Stops between the day key and the crew's Moon exposure at their key.
     const MOON_KEY_OFFSET: f32 = 2.88;
@@ -1077,8 +1089,17 @@ impl ExposureController {
                 .map_or(Self::NIGHT_SERIES_EV, |night| Self::target_for(night, 0.0, reading.night_city))
                 .min(Self::NIGHT_SERIES_EV);
         }
-        if reading.is_none() && self.deep_space {
-            self.target_ev = Self::DEEP_SPACE_EV;
+        if let Some(stars) = self.flight {
+            // Between the subject's exposure and the stars' as the subject
+            // shrinks and grows, both ways at the pace of the flight.
+            if reading.is_none() {
+                if let Some(sunlight) = self.planet {
+                    self.target_ev = -sunlight.max(1.0e-6).log2();
+                }
+            }
+            let subject = self.target_ev;
+            self.fly(subject, stars, now);
+            return;
         }
         // A photographer never shoots a night exposure with the Sun in the
         // frame: its glare (added after metering) would white it out.
@@ -1116,6 +1137,18 @@ impl ExposureController {
         }
         self.cut_settle_seconds = (self.cut_settle_seconds - dt).max(0.0);
         self.steering_seconds = (self.steering_seconds - dt).max(0.0);
+        self.frame = self.frame.wrapping_add(1);
+    }
+
+    /// The exposure on a flight: `subject`'s own, opened up to the stars by
+    /// `stars` (0 to 1).
+    fn fly(&mut self, subject: f32, stars: f32, now: Instant) {
+        let dt = self.last_update.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f32());
+        self.last_update = Some(now);
+        self.snap_frames = 0;
+        let ease = 1.0 - (-dt / Self::LIGHT_TIME_CONSTANT_S).exp();
+        self.ev += (subject + (Self::DEEP_SPACE_EV - subject) * stars - self.ev) * ease;
+        self.night_ev += (self.night_target_ev - self.night_ev) * ease;
         self.frame = self.frame.wrapping_add(1);
     }
 
@@ -1227,10 +1260,16 @@ impl Renderer {
         self.current_body = body;
     }
 
-    /// Between bodies, with no subject in frame, the camera opens up to the
-    /// stars (ExposureController::deep_space).
-    pub fn set_deep_space(&mut self, deep_space: bool) {
-        self.exposure.deep_space = deep_space;
+    /// How far the camera opens up to the stars on a flight between two
+    /// bodies (0 to 1), None off one.
+    pub fn set_flight_exposure(&mut self, stars: Option<f32>) {
+        let exposure = &mut self.exposure;
+        if self.cloud_look == crate::cloud_look::CloudLook::Unreal && self.current_body == crate::body::Body::Earth && stars.is_some() != exposure.flight.is_some() {
+            // That look has an exposure of its own (camera_settings): the
+            // flight takes over from it.
+            exposure.ev = unreal_preexposure().log2();
+        }
+        exposure.flight = stars;
     }
 
     pub fn body(&self) -> crate::body::Body {
@@ -1409,36 +1448,33 @@ struct PinnedStarTexture {
     /// or flat 1x1 stand-ins.
     moon_relief: [PinnedBgraTexture; 2],
     moon_residency: MoonResidency,
+    /// The full maps on their way, during a flight.
+    moon_coming: Option<arrival::Fetch>,
     planets: PinnedPlanetTextures,
     descriptor_set: vk::DescriptorSet,
 }
 
-/// The authored albedo texture for the currently selected body, its
-/// companion (the planet a moon circles, traced by the star pass) and
-/// Saturn's ring alpha, resident in VRAM only while needed. Every other
-/// binding carries a 1x1 fallback so the shared descriptor set always holds
-/// a valid sampler; switching bodies swaps the resident textures for the new
-/// ones and frees the old. Each real equirectangular map is tens to hundreds
-/// of MB, so pinning them all at once needlessly exhausts VRAM on a
-/// wallpaper.
+/// One globe's maps in VRAM: its albedo and, where there is one, its relief.
+struct GlobeMaps {
+    albedo: Option<PinnedBgraTexture>,
+    relief: Option<PinnedBgraTexture>,
+}
+
+/// The maps of the drawn body and of the globes beside it (`Globe`), in VRAM
+/// only while they are shown: each is tens of MB. Every binding without one
+/// carries a 1x1 stand-in, so the descriptor sets always hold valid samplers.
 struct PinnedPlanetTextures {
-    /// The body whose albedo is currently resident.
-    resident: crate::body::Body,
-    /// Resident albedo for `resident` (1x1 fallback when the body has no
-    /// preview or is Earth).
-    albedo: PinnedBgraTexture,
-    /// A real map (not the fallback) is resident for the body / companion.
-    albedo_is_map: bool,
-    companion_is_map: bool,
-    /// The companion's albedo (binding 12; 1x1 fallback when none).
-    companion: PinnedBgraTexture,
-    /// The body's relief normals (binding 13; 1x1 fallback when none).
-    relief: PinnedBgraTexture,
-    relief_is_map: bool,
-    /// Resident Saturn ring alpha (1x1 fallback unless Saturn is drawn or
-    /// is the companion).
-    ring: PinnedBgraTexture,
-    /// 1x1 fallback bound to every non-resident planet binding.
+    resident: Vec<(crate::body::Body, GlobeMaps)>,
+    /// The body each set shows: the star pass's own set (the drawn body's),
+    /// then `globe_sets`. None: the stand-ins.
+    bound: [Option<crate::body::Body>; 1 + MAX_GLOBES],
+    globe_sets: [vk::DescriptorSet; MAX_GLOBES],
+    /// Maps on their way. A globe shows its mean colour until its map is there.
+    coming: Vec<(crate::body::Body, arrival::Fetch)>,
+    courier: arrival::Courier,
+    /// Saturn's rings, in every set from the start (a strip 1 texel high).
+    ring: Option<PinnedBgraTexture>,
+    /// 1x1 stand-in.
     fallback: PinnedBgraTexture,
     resources: StarTextureResources,
 }
@@ -2447,8 +2483,9 @@ struct OutputTarget {
     hdr: Option<HdrTarget>,
     /// The cloud pre-pass's layer at the scene raster (rebuilt with it).
     cloud: Option<CloudLayer>,
-    /// The bodies the star pass draws this frame (set 3).
-    bodies: Option<BodyPointsBuffer>,
+    /// The bodies the star pass draws this frame and the drawn body's
+    /// parameters (set 3), then the same for each other globe.
+    bodies: Vec<BodyPointsBuffer>,
     /// Exposure metering of the last completed frame.
     last_meter: Option<post::MeterReading>,
     /// The failure last logged for this output, so a persistent error is
@@ -3892,12 +3929,11 @@ impl Renderer {
             .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
     }
 
-    /// Evict the Earth preview stack and Moon albedo while a non-Earth body
-    /// is selected; restore them before Earth presents again. Runs ahead of
+    /// Evict the Earth preview stack while a non-Earth body is selected; restore them before Earth presents again. Runs ahead of
     /// `apply_weather` so a restored stack re-uploads live weather in the
     /// same frame. Every transition no-ops when nothing changed, and the
     /// shared descriptor sets stay valid throughout (1x1 fallbacks).
-    fn sync_body_residency(&mut self, uniforms: &FrameUniforms) -> RendererResult<()> {
+    fn sync_body_residency(&mut self) -> RendererResult<()> {
         if self.current_body == crate::body::Body::Earth {
             let Some(device_state) = self.device.as_mut() else { return Ok(()); };
             let Some(textures) = device_state.day_color_textures.as_mut() else { return Ok(()); };
@@ -3927,29 +3963,30 @@ impl Renderer {
                 textures.evict_earth_stack(&device_state.device)?;
             }
         }
-        let want_moon = if self.current_body != crate::body::Body::Earth {
+        Ok(())
+    }
+
+    /// The Moon's maps for this picture. True: they are on their way.
+    fn sync_moon_maps(&mut self, uniforms: &FrameUniforms) -> RendererResult<bool> {
+        let in_flight = self.exposure.flight.is_some();
+        let want = if self.current_body != crate::body::Body::Earth {
             MoonResidency::None
         } else {
             // From Earth orbit the Moon spans ~0.5 deg (~15-25 px), where a
-            // 256x128 BC1 mip tail (0.02 MiB) is >5x oversampled; promote to full
-            // 8K + LOLA relief (69.3 MiB) only when Moon apparent radius >= 0.02 rad.
+            // 256x128 BC1 mip tail (0.02 MiB) is >5x oversampled; the full
+            // 8K + LOLA relief (69.3 MiB) only when its apparent radius is
+            // >= 0.02 rad. On a flight sooner: they take some frames to come.
             let (centre, radius) = moon_scene_sphere(uniforms);
             let dist = (0..3).map(|c| (centre[c] - uniforms.camera_position[c]).powi(2)).sum::<f32>().sqrt();
-            if dist > radius && (radius / dist).asin() >= 0.02 {
+            if dist > radius && (radius / dist).asin() >= if in_flight { 0.008 } else { 0.02 } {
                 MoonResidency::Full
             } else {
                 MoonResidency::Thumbnail
             }
         };
-        let Some(device_state) = self.device.as_mut() else { return Ok(()); };
-        if let Some(star_texture) = device_state.star_texture.as_mut() {
-            star_texture.sync_moon(
-                &device_state.device,
-                want_moon,
-                self.moon_preview.as_ref(),
-            )?;
-        }
-        Ok(())
+        let Some(device_state) = self.device.as_mut() else { return Ok(false) };
+        let Some(star_texture) = device_state.star_texture.as_mut() else { return Ok(false) };
+        star_texture.sync_moon(&device_state.device, want, in_flight, self.moon_preview.as_ref())
     }
 
     /// What a picture needs before any output draws it: textures in place,
@@ -3959,25 +3996,9 @@ impl Renderer {
     /// way (another frame then shows it).
     fn prepare(&mut self, mut uniforms: FrameUniforms) -> RendererResult<Option<(FrameUniforms, CameraSettings, f32, bool)>> {
         if Self::body_residency_enabled() {
-            self.sync_body_residency(&uniforms)?;
-        } else if let Some(device_state) = self.device.as_mut() {
-            // Even without off-Earth body eviction, keep the Moon as a 0.02 MiB
-            // 256x128 thumbnail on Earth orbit views and promote to 8K when large.
-            if let Some(star_texture) = device_state.star_texture.as_mut() {
-                let want_moon = if self.current_body != crate::body::Body::Earth {
-                    MoonResidency::None
-                } else {
-                    let (centre, radius) = moon_scene_sphere(&uniforms);
-                    let dist = (0..3).map(|c| (centre[c] - uniforms.camera_position[c]).powi(2)).sum::<f32>().sqrt();
-                    if dist > radius && (radius / dist).asin() >= 0.02 {
-                        MoonResidency::Full
-                    } else {
-                        MoonResidency::Thumbnail
-                    }
-                };
-                star_texture.sync_moon(&device_state.device, want_moon, self.moon_preview.as_ref())?;
-            }
+            self.sync_body_residency()?;
         }
+        let moon_coming = self.sync_moon_maps(&uniforms)?;
         if let Err(error) = self.sync_cloud_look() {
             eprintln!("earth-native: cloud look sync failed: {error}");
             self.cloud_look = crate::cloud_look::CloudLook::Live;
@@ -4063,23 +4084,25 @@ impl Renderer {
                 }
             }
         }
-        // Swap the resident planet texture when the body changed: only the
-        // selected body's albedo (and Saturn's ring) stays in VRAM.
+        // The maps of the drawn body and the globes beside it.
+        let mut maps_wanted = false;
         if let Some(device_state) = self.device.as_mut() {
             if let Some(star_texture) = device_state.star_texture.as_mut() {
-                star_texture.planets.swap(
+                let [first, second] = uniforms.globes.map(|globe| globe.body());
+                maps_wanted = star_texture.planets.sync(
                     &device_state.device,
                     star_texture.descriptor_set,
-                    self.current_body,
+                    [Some(self.current_body), first, second],
                     &self.planet_previews,
-                    self.saturn_ring_preview.as_ref(),
                 )?;
             }
         }
         if self.device.as_ref().is_none_or(|device| device.pipeline.is_none()) {
             return Ok(None);
         }
-        let mut needs_redraw = self.pending_weather.is_some()
+        let mut needs_redraw = maps_wanted
+            || moon_coming
+            || self.pending_weather.is_some()
             || (self.pending_ground && self.unreal_bound)
             || !self.vt_pending_jobs.is_empty()
             || self.vt_streamer.as_ref().is_some_and(VirtualTextureStreamer::busy)
@@ -4130,6 +4153,8 @@ impl Renderer {
         if !(uniforms.live_cloud_unreal && earth) {
             self.exposure.update(reading, None, sunrise, Instant::now());
             needs_redraw |= self.exposure.converging();
+        } else if let Some(stars) = self.exposure.flight {
+            self.exposure.fly(unreal_preexposure().log2(), stars, Instant::now());
         } else {
             self.exposure.frame = self.exposure.frame.wrapping_add(1);
         }
@@ -4833,7 +4858,6 @@ impl Renderer {
                     star_panorama,
                     moon_preview,
                     self.current_body,
-                    planet_previews,
                     saturn_ring_preview,
                 )?);
             }
@@ -4912,7 +4936,7 @@ impl Renderer {
                     if let Some(textures) = day_color_textures.as_ref() {
                         textures.destroy(&device.device);
                     }
-                    if let Some(texture) = star_texture.as_ref() {
+                    if let Some(texture) = star_texture.as_mut() {
                         texture.destroy(&device.device);
                     }
                     pipeline.destroy(&device.device);
@@ -5138,7 +5162,7 @@ fn camera_settings(
     earth: bool,
     unreal_grade: bool,
 ) -> CameraSettings {
-    let preexposure = if unreal_grade && earth { unreal_preexposure() } else { exposure.ev.exp2() };
+    let preexposure = if unreal_grade && earth && exposure.flight.is_none() { unreal_preexposure() } else { exposure.ev.exp2() };
     let frame = ShaderFrame::from_uniforms(uniforms, LogicalRect::default(), body_selector);
     let to_camera = |d: [f32; 4]| {
         let dot = |b: [f32; 3]| d[0] * b[0] + d[1] * b[1] + d[2] * b[2];
@@ -5395,7 +5419,7 @@ impl Drop for Renderer {
                 if let Some(mut static_texture) = device.static_texture.take() {
                     static_texture.destroy(&device.device, device.command_pool);
                 }
-                if let Some(texture) = device.star_texture.as_ref() {
+                if let Some(texture) = device.star_texture.as_mut() {
                     texture.destroy(&device.device);
                 }
                 if let Some(pipeline) = device.pipeline.as_ref() {
@@ -5626,9 +5650,9 @@ impl Pipeline {
             };
         let descriptor_pool_sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .descriptor_count(46)];
+            .descriptor_count(23 * (2 + MAX_GLOBES as u32))];
         let descriptor_pool_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(2)
+            .max_sets(2 + MAX_GLOBES as u32)
             .pool_sizes(&descriptor_pool_sizes);
         let star_descriptor_pool =
             match unsafe { device.create_descriptor_pool(&descriptor_pool_info, None) } {
@@ -6412,11 +6436,19 @@ impl PinnedBgraTexture {
         label: &str,
     ) -> RendererResult<Self> {
         let (width, height) = texture.extent();
+        if texture.block_format().is_none() {
+            return Self::create(device, resources, bgra_format, address_mode_v, width, height, bytes, label);
+        }
+        let format = Self::preview_format(bgra_format, texture, label)?;
+        Self::create_mipped(device, resources, format, address_mode_v, width, height, texture.mips(), bytes, label)
+    }
+
+    /// What a preview texture is in VRAM: `bgra_format`, or the
+    /// block-compressed format whose colour space follows it.
+    fn preview_format(bgra_format: vk::Format, texture: &PreviewTexture, label: &str) -> RendererResult<vk::Format> {
         let srgb = bgra_format == STAR_PANORAMA_FORMAT;
-        let format = match texture.block_format() {
-            None => {
-                return Self::create(device, resources, bgra_format, address_mode_v, width, height, bytes, label)
-            }
+        Ok(match texture.block_format() {
+            None => bgra_format,
             Some(BlockFormat::Bc1) if srgb => STAR_PANORAMA_BC1_FORMAT,
             Some(BlockFormat::Bc1) => return Err(format!("{label}: BC1 previews must be sRGB colour").into()),
             Some(BlockFormat::Bc3) if srgb => PREVIEW_BC3_SRGB_FORMAT,
@@ -6424,8 +6456,7 @@ impl PinnedBgraTexture {
             // Single-channel data; sRGB-encoded sources decode in the shader.
             Some(BlockFormat::Bc4) => PREVIEW_BC4_FORMAT,
             Some(BlockFormat::Bc5) => PREVIEW_BC5_FORMAT,
-        };
-        Self::create_mipped(device, resources, format, address_mode_v, width, height, texture.mips(), bytes, label)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6443,24 +6474,6 @@ impl PinnedBgraTexture {
         if mips.is_empty() {
             return Err(format!("{label} has no mip levels").into());
         }
-        let format_features = match format {
-            STAR_PANORAMA_FORMAT => resources.srgb_format_features,
-            STAR_PANORAMA_BC1_FORMAT => resources.bc1_format_features,
-            PREVIEW_BC3_SRGB_FORMAT | PREVIEW_BC3_LINEAR_FORMAT => resources.bc3_format_features,
-            PREVIEW_BC4_FORMAT | PREVIEW_BC5_FORMAT => resources.bc4_format_features,
-            LINEAR_PREVIEW_FORMAT => resources.linear_format_features,
-            SKY_LUT_FORMAT => vk::FormatFeatureFlags::SAMPLED_IMAGE
-                | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
-                | vk::FormatFeatureFlags::TRANSFER_DST,
-            _ => return Err("unsupported pinned texture format".into()),
-        };
-        validate_pinned_bgra_image_support(
-            label,
-            width,
-            height,
-            resources.max_image_dimension,
-            format_features,
-        )?;
         // Canonical colour/mask previews (and the rings' radial strip, one
         // texel high) get a one-time GPU mip bake. Raw
         // 5x5 normal pages cannot be filtered across their unrelated neighbours.
@@ -6470,42 +6483,52 @@ impl PinnedBgraTexture {
             && !label.contains("no-mip")
             && !label.contains("bright star catalogue")
             && format != SKY_LUT_FORMAT
-            && format_features.contains(vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST);
+            && Self::format_features(resources, format)?.contains(vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST);
         let mip_levels = if generate_mips { u32::BITS - width.max(height).leading_zeros() } else { mips.len() as u32 };
-        let staging = unsafe { StagingBuffer::create(device, resources.memory_properties, bytes)? };
-        let allocation = match unsafe {
-            ImageAllocation::create_mipped(
-                device,
-                resources.memory_properties,
-                format,
-                width,
-                height,
-                mip_levels,
-                generate_mips,
-            )
-        } {
-            Ok(allocation) => allocation,
-            Err(error) => {
-                unsafe { staging.destroy(device) };
-                return Err(error);
-            }
-        };
-        let upload = unsafe {
-            upload_staging_mip_image(
-                device,
-                resources.queue,
-                resources.command_pool,
-                staging.buffer,
-                allocation.image,
-                mips,
-                mip_levels,
-            )
-        };
-        unsafe { staging.destroy(device) };
+        let texture = Self::create_empty(device, resources, format, address_mode_v, width, height, mip_levels, generate_mips, label)?;
+        let upload = unsafe { StagingBuffer::create(device, resources.memory_properties, bytes) }.and_then(|staging| unsafe {
+            let upload = upload_staging_mip_image(device, resources.queue, resources.command_pool, staging.buffer, texture.image, mips, mip_levels);
+            staging.destroy(device);
+            upload
+        });
         if let Err(error) = upload {
-            unsafe { allocation.destroy(device) };
+            unsafe { texture.destroy(device) };
             return Err(error);
         }
+        Ok(texture)
+    }
+
+    fn format_features(resources: &StarTextureResources, format: vk::Format) -> RendererResult<vk::FormatFeatureFlags> {
+        Ok(match format {
+            STAR_PANORAMA_FORMAT => resources.srgb_format_features,
+            STAR_PANORAMA_BC1_FORMAT => resources.bc1_format_features,
+            PREVIEW_BC3_SRGB_FORMAT | PREVIEW_BC3_LINEAR_FORMAT => resources.bc3_format_features,
+            PREVIEW_BC4_FORMAT | PREVIEW_BC5_FORMAT => resources.bc4_format_features,
+            LINEAR_PREVIEW_FORMAT => resources.linear_format_features,
+            SKY_LUT_FORMAT => vk::FormatFeatureFlags::SAMPLED_IMAGE
+                | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
+                | vk::FormatFeatureFlags::TRANSFER_DST,
+            _ => return Err("unsupported pinned texture format".into()),
+        })
+    }
+
+    /// The texture with nothing in it yet (its layout is undefined).
+    #[allow(clippy::too_many_arguments)]
+    fn create_empty(
+        device: &Device,
+        resources: &StarTextureResources,
+        format: vk::Format,
+        address_mode_v: vk::SamplerAddressMode,
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        generate_mips: bool,
+        label: &str,
+    ) -> RendererResult<Self> {
+        validate_pinned_bgra_image_support(label, width, height, resources.max_image_dimension, Self::format_features(resources, format)?)?;
+        let allocation = unsafe {
+            ImageAllocation::create_mipped(device, resources.memory_properties, format, width, height, mip_levels, generate_mips)?
+        };
         let subresource_range = vk::ImageSubresourceRange::default()
             .aspect_mask(vk::ImageAspectFlags::COLOR)
             .base_mip_level(0)
@@ -6592,161 +6615,149 @@ fn allocate_texture_descriptor_set(
 }
 
 impl PinnedPlanetTextures {
-    fn create_fallback(device: &Device, resources: &StarTextureResources) -> RendererResult<PinnedBgraTexture> {
-        PinnedBgraTexture::create(
-            device,
-            resources,
-            STAR_PANORAMA_FORMAT,
-            vk::SamplerAddressMode::CLAMP_TO_EDGE,
-            1,
-            1,
-            &[0, 0, 0, 255],
-            "planet fallback",
-        )
-    }
-
-    fn wants_ring(body: crate::body::Body) -> bool {
-        body == crate::body::Body::Saturn || body.companion() == Some(crate::body::Body::Saturn)
-    }
-
-    /// Upload `body`'s albedo, its companion's, its relief and the ring
-    /// (when needed), in that order.
-    fn load(
-        device: &Device,
-        resources: &StarTextureResources,
-        body: crate::body::Body,
-        planet_previews: &PlanetPreviews,
-        saturn_ring_preview: Option<&RingPreview>,
-    ) -> RendererResult<[PinnedBgraTexture; 4]> {
-        let upload = |source: Option<&PreviewTexture>, bgra_format: vk::Format, label: &str| match source {
-            Some(source) => source.map_payload().map_err(Into::into).and_then(|mapped| {
-                PinnedBgraTexture::create_from_preview(device, resources, bgra_format, vk::SamplerAddressMode::CLAMP_TO_EDGE, source, mapped.bytes(), label)
-            }),
-            None => Self::create_fallback(device, resources),
-        };
-        let albedo = |body| planet_previews.get(body).map(PlanetPreview::texture);
-        let wanted = [
-            (albedo(body), STAR_PANORAMA_FORMAT, "planet albedo"),
-            (body.companion().and_then(albedo), STAR_PANORAMA_FORMAT, "companion albedo"),
-            (planet_previews.relief(body), LINEAR_PREVIEW_FORMAT, "planet relief"),
-            (saturn_ring_preview.filter(|_| Self::wants_ring(body)).map(RingPreview::texture), STAR_PANORAMA_FORMAT, "saturn ring"),
-        ];
-        let mut textures = Vec::with_capacity(4);
-        for (source, format, label) in wanted {
-            match upload(source, format, label) {
-                Ok(texture) => textures.push(texture),
-                Err(error) => {
-                    for texture in &textures {
-                        unsafe { texture.destroy(device) };
-                    }
-                    return Err(error);
-                }
-            }
-        }
-        textures.try_into().map_err(|_| "four body textures".into())
-    }
-
-    fn create_for_body(
-        device: &Device,
-        resources: &StarTextureResources,
-        body: crate::body::Body,
-        planet_previews: &PlanetPreviews,
-        saturn_ring_preview: Option<&RingPreview>,
-    ) -> RendererResult<Self> {
-        let fallback = Self::create_fallback(device, resources)?;
-        let [albedo, companion, relief, ring] = match Self::load(device, resources, body, planet_previews, saturn_ring_preview) {
-            Ok(textures) => textures,
-            Err(error) => {
-                unsafe { fallback.destroy(device) };
-                return Err(error);
-            }
-        };
-        Ok(Self {
-            resident: body,
-            albedo,
-            albedo_is_map: planet_previews.get(body).is_some(),
-            companion_is_map: body.companion().and_then(|companion| planet_previews.get(companion)).is_some(),
-            companion,
-            relief,
-            relief_is_map: planet_previews.relief(body).is_some(),
-            ring,
+    fn create(device: &Device, resources: &StarTextureResources, rings: Option<&RingPreview>) -> RendererResult<Self> {
+        let fallback = PinnedBgraTexture::create(device, resources, STAR_PANORAMA_FORMAT,
+            vk::SamplerAddressMode::CLAMP_TO_EDGE, 1, 1, &[0, 0, 0, 255], "planet fallback")?;
+        let mut made = Self {
+            resident: Vec::new(),
+            bound: [None; 1 + MAX_GLOBES],
+            globe_sets: [vk::DescriptorSet::null(); MAX_GLOBES],
+            coming: Vec::new(),
+            courier: arrival::Courier::default(),
+            ring: None,
             fallback,
             resources: *resources,
-        })
+        };
+        let filled = (|| -> RendererResult<()> {
+            if let Some(rings) = rings {
+                made.ring = Some(made.upload(device, rings.texture(), rings.texture().map_payload()?.bytes(), STAR_PANORAMA_FORMAT, "saturn ring")?);
+            }
+            for slot in 0..MAX_GLOBES {
+                made.globe_sets[slot] = allocate_texture_descriptor_set(device, resources)?;
+                made.write_set(device, made.globe_sets[slot], None);
+            }
+            Ok(())
+        })();
+        if let Err(error) = filled {
+            unsafe { made.destroy(device) };
+            return Err(error);
+        }
+        Ok(made)
     }
 
-    /// Descriptor infos for bindings 11..=15: binding 11 carries whichever
-    /// body's albedo is resident (the shader reads it for every non-Earth
-    /// body), 12 its companion's, 13 its relief, 15 Saturn's ring; 14 is a
-    /// legacy slot kept as a fallback so the descriptor layout is unchanged.
-    fn descriptor_infos(&self) -> [vk::DescriptorImageInfo; 5] {
-        let info = |texture: &PinnedBgraTexture| {
+    fn upload(&self, device: &Device, source: &PreviewTexture, bytes: &[u8], bgra_format: vk::Format, label: &str) -> RendererResult<PinnedBgraTexture> {
+        PinnedBgraTexture::create_from_preview(device, &self.resources, bgra_format, vk::SamplerAddressMode::CLAMP_TO_EDGE, source, bytes, label)
+    }
+
+    /// Whether `body`'s map and its relief are in VRAM.
+    fn has_maps(&self, body: crate::body::Body) -> (bool, bool) {
+        self.resident.iter().find(|(resident, _)| *resident == body)
+            .map_or((false, false), |(_, maps)| (maps.albedo.is_some(), maps.relief.is_some()))
+    }
+
+    /// Bindings 11..=15 of a set: 11 the albedo of the globe it is for, 13
+    /// its relief, 15 Saturn's rings; 12 and 14 are unused.
+    fn write_set(&self, device: &Device, set: vk::DescriptorSet, body: Option<crate::body::Body>) {
+        let maps = body.and_then(|body| self.resident.iter().find(|(resident, _)| *resident == body)).map(|(_, maps)| maps);
+        let albedo = maps.and_then(|maps| maps.albedo.as_ref()).unwrap_or(&self.fallback);
+        let relief = maps.and_then(|maps| maps.relief.as_ref()).unwrap_or(&self.fallback);
+        let ring = self.ring.as_ref().unwrap_or(&self.fallback);
+        let infos = [albedo, &self.fallback, relief, &self.fallback, ring].map(|texture| {
             vk::DescriptorImageInfo::default()
                 .sampler(texture.sampler)
                 .image_view(texture.view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-        };
-        let not_earth = self.resident != crate::body::Body::Earth;
+        });
+        let writes: Vec<_> = infos.iter().enumerate().map(|(binding, info)| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(11 + binding as u32)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(std::slice::from_ref(info))
+        }).collect();
+        unsafe { device.update_descriptor_sets(&writes, &[]) };
+    }
+
+    fn sources(body: crate::body::Body, previews: &PlanetPreviews) -> [Option<arrival::Source<'_>>; 3] {
         [
-            info(if not_earth { &self.albedo } else { &self.fallback }),
-            info(&self.companion),
-            info(&self.relief),
-            info(&self.fallback),
-            info(&self.ring),
+            previews.get(body).map(|preview| (preview.texture(), STAR_PANORAMA_FORMAT, "planet albedo")),
+            previews.relief(body).map(|relief| (relief, LINEAR_PREVIEW_FORMAT, "planet relief")),
+            None,
         ]
     }
 
-    /// Make `body`'s albedo, its companion's and (when needed) Saturn's ring
-    /// resident, freeing the previous ones. The descriptor set is shared by
-    /// every output, so the GPU must be idle before the old textures are
-    /// destroyed; the one-off stall only happens on a body switch.
-    fn swap(
+    /// Brings the maps of `wanted` (the drawn body first, then the other
+    /// globes) into VRAM and lets go of the rest. The drawn body's are waited
+    /// for; the others' come when their files have been read, a piece a
+    /// frame. True: some still are on their way.
+    fn sync(
         &mut self,
         device: &Device,
-        descriptor_set: vk::DescriptorSet,
-        body: crate::body::Body,
-        planet_previews: &PlanetPreviews,
-        saturn_ring_preview: Option<&RingPreview>,
-    ) -> RendererResult<()> {
-        if body == self.resident {
-            return Ok(());
+        star_set: vk::DescriptorSet,
+        wanted: [Option<crate::body::Body>; 1 + MAX_GLOBES],
+        previews: &PlanetPreviews,
+    ) -> RendererResult<bool> {
+        use crate::body::Body;
+        let wanted = wanted.map(|body| body.filter(|body| *body != Body::Earth));
+        while let Some(index) = self.coming.iter().position(|(body, _)| !wanted.contains(&Some(*body))) {
+            self.coming.swap_remove(index).1.give_up(device, &self.resources);
         }
-        let new = Self::load(device, &self.resources, body, planet_previews, saturn_ring_preview)?;
-        if let Err(error) = unsafe { device.queue_wait_idle(self.resources.queue) } {
-            for texture in &new {
-                unsafe { texture.destroy(device) };
+        for (slot, body) in wanted.iter().enumerate() {
+            let Some(body) = *body else { continue };
+            if self.resident.iter().any(|(resident, _)| *resident == body) {
+                continue;
             }
-            return Err(error.into());
+            let index = self.coming.iter().position(|(coming, _)| *coming == body).unwrap_or_else(|| {
+                self.coming.push((body, arrival::Fetch::default()));
+                self.coming.len() - 1
+            });
+            let fetched = self.coming[index].1.step(device, &self.resources, &mut self.courier, Self::sources(body, previews), slot == 0)?;
+            if let Some([albedo, relief, _]) = fetched {
+                self.coming.swap_remove(index);
+                self.resident.push((body, GlobeMaps { albedo, relief }));
+            }
         }
-        for (slot, texture) in [&mut self.albedo, &mut self.companion, &mut self.relief, &mut self.ring].into_iter().zip(new) {
-            let old = std::mem::replace(slot, texture);
-            unsafe { old.destroy(device) };
+        let bound = wanted.map(|body| body.filter(|body| self.resident.iter().any(|(resident, _)| resident == body)));
+        if bound != self.bound {
+            // The sets are shared by every output's frames.
+            unsafe { device.queue_wait_idle(self.resources.queue)? };
+            for (slot, body) in bound.iter().enumerate() {
+                if *body != self.bound[slot] {
+                    self.write_set(device, if slot == 0 { star_set } else { self.globe_sets[slot - 1] }, *body);
+                }
+            }
+            self.bound = bound;
+            self.resident.retain(|(body, maps)| {
+                let shown = bound.contains(&Some(*body));
+                if !shown {
+                    unsafe { maps.destroy(device) };
+                }
+                shown
+            });
         }
-        self.resident = body;
-        self.albedo_is_map = planet_previews.get(body).is_some();
-        self.companion_is_map = body.companion().and_then(|companion| planet_previews.get(companion)).is_some();
-        self.relief_is_map = planet_previews.relief(body).is_some();
-        let infos = self.descriptor_infos();
-        let mut writes = Vec::with_capacity(infos.len());
-        for (binding, info) in infos.iter().enumerate() {
-            writes.push(
-                vk::WriteDescriptorSet::default()
-                    .dst_set(descriptor_set)
-                    .dst_binding(11 + binding as u32)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(std::slice::from_ref(info)),
-            );
-        }
-        unsafe { device.update_descriptor_sets(&writes, &[]) };
-        Ok(())
+        Ok(!self.coming.is_empty())
     }
 
-    unsafe fn destroy(&self, device: &Device) {
-        self.albedo.destroy(device);
-        self.companion.destroy(device);
-        self.relief.destroy(device);
-        self.ring.destroy(device);
+    unsafe fn destroy(&mut self, device: &Device) {
+        for (_, fetch) in self.coming.drain(..) {
+            fetch.give_up(device, &self.resources);
+        }
+        self.courier.destroy(device, &self.resources);
+        for (_, maps) in &self.resident {
+            maps.destroy(device);
+        }
+        if let Some(ring) = &self.ring {
+            ring.destroy(device);
+        }
         self.fallback.destroy(device);
+    }
+}
+
+impl GlobeMaps {
+    unsafe fn destroy(&self, device: &Device) {
+        for texture in [&self.albedo, &self.relief].into_iter().flatten() {
+            texture.destroy(device);
+        }
     }
 }
 
@@ -6795,18 +6806,45 @@ impl PinnedStarTexture {
     /// `None` off-Earth, `Thumbnail` (256x128 BC1 = 0.02 MiB, flat relief) on
     /// Earth orbit views where the Moon is ~0.5 deg (~20 px), and `Full` (8K +
     /// LOLA relief = 69.3 MiB) whenever the Moon exceeds ~1.15 deg apparent radius.
+    ///
+    /// In flight the full maps come a piece a frame, the thumbnail standing in
+    /// for them; else they are waited for. True: they are on their way.
     fn sync_moon(
         &mut self,
         device: &Device,
         want: MoonResidency,
+        in_flight: bool,
         moon_preview: Option<&MoonPreview>,
-    ) -> RendererResult<()> {
+    ) -> RendererResult<bool> {
+        if want != MoonResidency::Full {
+            if let Some(coming) = self.moon_coming.take() {
+                coming.give_up(device, &self.planets.resources);
+            }
+        }
         if want == self.moon_residency {
-            return Ok(());
+            return Ok(false);
+        }
+        let mut fetched = Default::default();
+        if let Some(preview) = moon_preview.filter(|_| want == MoonResidency::Full) {
+            let sources = [
+                Some((preview.texture(), STAR_PANORAMA_FORMAT, "moon albedo")),
+                preview.relief().map(|relief| (relief, LINEAR_PREVIEW_FORMAT, "moon relief")),
+                preview.height().map(|height| (height, LINEAR_PREVIEW_FORMAT, "moon heights")),
+            ];
+            let coming = self.moon_coming.get_or_insert_default();
+            match coming.step(device, &self.planets.resources, &mut self.planets.courier, sources, !in_flight)? {
+                Some(textures) => fetched = textures,
+                None => return Ok(true),
+            }
+            self.moon_coming = None;
         }
         let started = std::time::Instant::now();
-        let replacement = Self::upload_moon_albedo(device, &self.planets.resources, moon_preview, want)?;
-        let relief = match create_moon_relief(device, &self.planets.resources, moon_preview.filter(|_| want == MoonResidency::Full)) {
+        let [albedo, relief, height] = fetched;
+        let replacement = match albedo {
+            Some(albedo) => albedo,
+            None => Self::upload_moon_albedo(device, &self.planets.resources, moon_preview, want)?,
+        };
+        let relief = match moon_relief_or_flat(device, &self.planets.resources, [relief, height]) {
             Ok(relief) => relief,
             Err(error) => {
                 unsafe { replacement.destroy(device) };
@@ -6834,7 +6872,7 @@ impl PinnedStarTexture {
             .image_info(info)).collect();
         unsafe { device.update_descriptor_sets(&writes, &[]) };
         eprintln!("earth-native: moon residency -> {want:?} in {:?}", started.elapsed());
-        Ok(())
+        Ok(false)
     }
 
     fn create(
@@ -6843,7 +6881,6 @@ impl PinnedStarTexture {
         panorama: Option<&StarPanorama>,
         moon_preview: Option<&MoonPreview>,
         initial_body: crate::body::Body,
-        planet_previews: &PlanetPreviews,
         saturn_ring_preview: Option<&RingPreview>,
     ) -> RendererResult<Self> {
         let panorama_texture = match panorama {
@@ -6895,7 +6932,7 @@ impl PinnedStarTexture {
             MoonResidency::Thumbnail
         };
         let moon = Self::upload_moon_albedo(device, resources, moon_preview, initial_moon_residency)?;
-        let moon_relief = match create_moon_relief(device, resources, None) {
+        let moon_relief = match moon_relief_or_flat(device, resources, [None, None]) {
             Ok(relief) => relief,
             Err(error) => {
                 unsafe {
@@ -6905,13 +6942,7 @@ impl PinnedStarTexture {
                 return Err(error);
             }
         };
-        let planets = match PinnedPlanetTextures::create_for_body(
-            device,
-            resources,
-            initial_body,
-            planet_previews,
-            saturn_ring_preview,
-        ) {
+        let mut planets = match PinnedPlanetTextures::create(device, resources, saturn_ring_preview) {
             Ok(planets) => planets,
             Err(error) => {
                 unsafe {
@@ -6980,8 +7011,7 @@ impl PinnedStarTexture {
             .image_view(texture.view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)]);
 
-        let planet_infos = planets.descriptor_infos();
-        let mut writes = vec![
+        let writes = [
             vk::WriteDescriptorSet::default()
                 .dst_set(descriptor_set)
                 .dst_binding(16)
@@ -7009,16 +7039,8 @@ impl PinnedStarTexture {
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .image_info(&relief_infos[1]),
         ];
-        for (binding, info) in planet_infos.iter().enumerate() {
-            writes.push(
-                vk::WriteDescriptorSet::default()
-                    .dst_set(descriptor_set)
-                    .dst_binding(11 + binding as u32)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(std::slice::from_ref(info)),
-            );
-        }
         unsafe { device.update_descriptor_sets(&writes, &[]) };
+        planets.write_set(device, descriptor_set, None);
         Ok(Self {
             texture: panorama_texture,
             catalog,
@@ -7028,10 +7050,14 @@ impl PinnedStarTexture {
             planets,
             descriptor_set,
             moon_residency: initial_moon_residency,
+            moon_coming: None,
         })
     }
 
-    unsafe fn destroy(&self, device: &Device) {
+    unsafe fn destroy(&mut self, device: &Device) {
+        if let Some(coming) = self.moon_coming.take() {
+            coming.give_up(device, &self.planets.resources);
+        }
         self.texture.destroy(device);
         self.moon.destroy(device);
         for texture in &self.moon_relief {
@@ -7044,28 +7070,19 @@ impl PinnedStarTexture {
 
 /// The Moon's LOLA relief normals (binding 21) and heights (binding 22), or
 /// flat 1x1 stand-ins (a smooth sphere) when they are not installed or the
-/// Moon is not shown. A map that fails to upload is reported and replaced.
-fn create_moon_relief(
+/// Moon is not shown.
+fn moon_relief_or_flat(
     device: &Device,
     resources: &StarTextureResources,
-    preview: Option<&MoonPreview>,
+    [relief, height]: [Option<PinnedBgraTexture>; 2],
 ) -> RendererResult<[PinnedBgraTexture; 2]> {
-    let make = |texture: Option<&crate::day_color::PreviewTexture>, fallback: [u8; 4], label: &str| -> RendererResult<PinnedBgraTexture> {
-        if let Some(texture) = texture {
-            let uploaded = texture.map_payload().map_err(|error| -> Box<dyn std::error::Error> { error.into() }).and_then(|mapped| {
-                PinnedBgraTexture::create_from_preview(device, resources, LINEAR_PREVIEW_FORMAT,
-                    vk::SamplerAddressMode::CLAMP_TO_EDGE, texture, mapped.bytes(), label)
-            });
-            match uploaded {
-                Ok(uploaded) => return Ok(uploaded),
-                Err(error) => eprintln!("earth-native: {label} unavailable ({error}); the Moon stays smooth"),
-            }
-        }
-        PinnedBgraTexture::create(device, resources, LINEAR_PREVIEW_FORMAT, vk::SamplerAddressMode::CLAMP_TO_EDGE,
-            1, 1, &fallback, &format!("{label} fallback"))
+    let or_flat = |texture: Option<PinnedBgraTexture>, flat: [u8; 4], label: &str| match texture {
+        Some(texture) => Ok(texture),
+        None => PinnedBgraTexture::create(device, resources, LINEAR_PREVIEW_FORMAT, vk::SamplerAddressMode::CLAMP_TO_EDGE,
+            1, 1, &flat, &format!("{label} fallback")),
     };
-    let relief = make(preview.and_then(MoonPreview::relief), [128, 128, 128, 255], "moon relief")?;
-    match make(preview.and_then(MoonPreview::height), [0, 0, 0, 255], "moon heights") {
+    let relief = or_flat(relief, [128, 128, 128, 255], "moon relief")?;
+    match or_flat(height, [0, 0, 0, 255], "moon heights") {
         Ok(height) => Ok([relief, height]),
         Err(error) => {
             unsafe { relief.destroy(device) };
@@ -8883,7 +8900,7 @@ impl OutputTarget {
             slow_waits: SlowWaitTracker::default(),
             hdr: None,
             cloud: None,
-            bodies: None,
+            bodies: Vec::new(),
             last_meter: None,
             failure: None,
             surface_lost: false,
@@ -9008,7 +9025,7 @@ impl OutputTarget {
         self.in_flight = vk::Fence::null();
         self.hdr = None;
         self.cloud = None;
-        self.bodies = None;
+        self.bodies.clear();
         self.stills = None;
         self.still_commands.clear();
         self.shows.clear();
@@ -9099,8 +9116,8 @@ impl OutputTarget {
             }
             self.cloud = Some(CloudLayer::create(&device.device, device.memory_properties, &pipeline.cloud_shared, self.scene_extent)?);
         }
-        if self.bodies.is_none() {
-            self.bodies = Some(BodyPointsBuffer::create(&device.device, device.memory_properties, &pipeline.body_points_shared)?);
+        while self.bodies.len() < 1 + MAX_GLOBES {
+            self.bodies.push(BodyPointsBuffer::create(&device.device, device.memory_properties, &pipeline.body_points_shared)?);
         }
         if self.slow_waits.take_self_heal() {
             // A run of slow waits means the sync state behind this
@@ -9398,6 +9415,12 @@ impl OutputTarget {
             } else {
                 hdr.record_continue(&device.device, command_buffer);
             }
+            // (After this output's fence: the GPU is done with last frame's.)
+            if let Some(texture) = device.star_texture.as_ref() {
+                self.write_bodies(&texture.planets, &uniforms);
+            }
+            let globes = self.globe_draws(device, &uniforms, area, camera);
+            let hdr = self.hdr.as_mut().expect("HDR target created above");
             if let Some(strip) = strip {
                 // The opaque star pass overwrites every pixel of the scene target,
                 // so DONT_CARE skips a clear; when the opaque Earth disc fills 100%
@@ -9449,17 +9472,7 @@ impl OutputTarget {
                             &[texture.descriptor_set],
                             &[],
                         );
-                        // The other bodies in view (set 3), written after this
-                        // output's fence: the GPU is done with last frame's.
-                        if let Some(bodies) = self.bodies.as_ref() {
-                            // Which maps are resident only the renderer knows.
-                            let (mut drawn, mut companion) = (uniforms.drawn_body, uniforms.companion);
-                            drawn.look[0] = f32::from(u8::from(texture.planets.albedo_is_map));
-                            drawn.look[3] = f32::from(u8::from(texture.planets.relief_is_map));
-                            if texture.planets.companion_is_map {
-                                companion.colour[3] += 4.0;
-                            }
-                            bodies.write(&uniforms.body_points[..(uniforms.body_point_count as usize).min(MAX_BODY_POINTS)], drawn, companion);
+                        if let Some(bodies) = self.bodies.first() {
                             device.device.cmd_bind_descriptor_sets(
                                 command_buffer,
                                 vk::PipelineBindPoint::GRAPHICS,
@@ -9539,6 +9552,9 @@ impl OutputTarget {
                         query_base + 2,
                     );
                 }
+                // The other globes, the far ones first: each over what is
+                // behind it.
+                record_globes(&device.device, pipeline, command_buffer, &globes, false, &strip_within);
                 let mut meter_draw = None;
                 if let Some((output_scissor, earth_scissor)) = earth_scissor {
                     // Jupiter has no virtual-texture bundle and renders the
@@ -9561,9 +9577,20 @@ impl OutputTarget {
                         pipeline.earth_procedural
                     };
                     // earth.frag reads the bodies' block (set 3: the drawn
-                    // body's parameters); the catalogue stars' own layout
-                    // disturbed every set, so bind it again here.
-                    if let Some(bodies) = self.bodies.as_ref() {
+                    // body's parameters) and its maps (set 0); the catalogue
+                    // stars' own layout and the other globes left theirs.
+                    if let (None, Some(texture)) = (textured_sets, device.star_texture.as_ref()) {
+                        device.device.cmd_bind_descriptor_sets(
+                            command_buffer,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            pipeline.layout,
+                            0,
+                            &[texture.descriptor_set],
+                            &[],
+                        );
+                    }
+                    device.device.cmd_push_constants(command_buffer, pipeline.layout, vk::ShaderStageFlags::FRAGMENT, 0, bytes);
+                    if let Some(bodies) = self.bodies.first() {
                         device.device.cmd_bind_descriptor_sets(
                             command_buffer,
                             vk::PipelineBindPoint::GRAPHICS,
@@ -9589,6 +9616,7 @@ impl OutputTarget {
                     };
                     meter_draw = Some((meter_pipelines, output_scissor));
                 }
+                record_globes(&device.device, pipeline, command_buffer, &globes, true, &strip_within);
                 device.device.cmd_end_rendering(command_buffer);
                 // The meter sees the whole Earth, once per picture.
                 if run_meter && step + 1 == strips {
@@ -9598,6 +9626,13 @@ impl OutputTarget {
                     // Without the Earth in frame they leave the meter empty.
                     hdr.record_meter_begin(&device.device, command_buffer);
                     if let Some((meter_pipelines, output_scissor)) = meter_draw {
+                        // (A globe in front left its own sets bound.)
+                        if let (None, Some(texture), Some(bodies)) = (textured_sets, device.star_texture.as_ref(), self.bodies.first()) {
+                            for (set, bound) in [(0, texture.descriptor_set), (3, bodies.descriptor_set)] {
+                                device.device.cmd_bind_descriptor_sets(command_buffer, vk::PipelineBindPoint::GRAPHICS,
+                                    pipeline.layout, set, &[bound], &[]);
+                            }
+                        }
                         let meter_extent = hdr.meter_render_extent();
                         device.device.cmd_set_viewport(command_buffer, 0, &[vk::Viewport {
                             x: 0.0, y: 0.0,
@@ -10129,6 +10164,56 @@ impl OutputTarget {
 
     /// The part of the output the body and its air can be in; `area` is the
     /// part of the canvas the output shows.
+    /// This frame's blocks of set 3: the drawn body's, then each globe's.
+    fn write_bodies(&self, maps: &PinnedPlanetTextures, uniforms: &FrameUniforms) {
+        let points = &uniforms.body_points[..(uniforms.body_point_count as usize).min(MAX_BODY_POINTS)];
+        // Which maps are resident only the renderer knows.
+        let looks = |body: Option<crate::body::Body>, mut look: DrawnBody| {
+            let (albedo, relief) = body.map_or((false, false), |body| maps.has_maps(body));
+            look.look[0] = f32::from(u8::from(albedo));
+            look.look[3] = f32::from(u8::from(relief));
+            look
+        };
+        let Some((first, others)) = self.bodies.split_first() else { return };
+        first.write(points, looks(maps.bound[0], uniforms.drawn_body), 1.0);
+        for ((block, globe), bound) in others.iter().zip(&uniforms.globes).zip(&maps.bound[1..]) {
+            if globe.body().is_some() {
+                block.write(points, looks(*bound, globe.look), globe.units);
+            }
+        }
+    }
+
+    /// This frame's draws of the globes beside the drawn body, the farther
+    /// first.
+    fn globe_draws(&self, device: &DeviceState, uniforms: &FrameUniforms, area: LogicalRect, camera: &CameraSettings) -> Vec<GlobeDraw> {
+        let Some(texture) = device.star_texture.as_ref() else { return Vec::new() };
+        let mut globes: Vec<(usize, &Globe)> = uniforms.globes.iter().enumerate().filter(|(_, globe)| globe.body().is_some()).collect();
+        let distance = |globe: &Globe| globe.camera_position.iter().map(|c| c * c).sum::<f32>().sqrt() / globe.units.max(1.0e-12);
+        globes.sort_by(|(_, a), (_, b)| distance(b).total_cmp(&distance(a)));
+        globes.into_iter().filter_map(|(slot, globe)| {
+            let seen = FrameUniforms {
+                camera_position: globe.camera_position,
+                camera_distance: globe.camera_position.iter().map(|c| c * c).sum::<f32>().sqrt(),
+                sun_direction: globe.sun_direction,
+                sun_distance_earth_radii: globe.sun_distance_earth_radii,
+                moon_world_to_body: globe.world_to_fixed,
+                live_cloud_unreal: false,
+                ..*uniforms
+            };
+            let scissor = self.earth_scissor(seen, area, globe.id)?;
+            let mut frame = ShaderFrame::from_uniforms(seen, area, globe.id);
+            scale_scene_coordinates(&mut frame, self.extent, self.scene_extent);
+            frame.camera_position_distance[3] = camera.preexposure;
+            Some(GlobeDraw {
+                in_front: globe.in_front,
+                scissor: scaled_render_scissor(scissor, self.extent, self.scene_extent),
+                frame,
+                maps: texture.planets.globe_sets[slot],
+                bodies: self.bodies.get(1 + slot)?.descriptor_set,
+            })
+        }).collect()
+    }
+
     fn earth_scissor(&self, uniforms: FrameUniforms, area: LogicalRect, body_selector: f32) -> Option<vk::Rect2D> {
         // Saturn's ring extends beyond two equatorial radii.
         // the scissor is normally sized for. Use a ring-sized radius so the
@@ -10173,6 +10258,39 @@ impl OutputTarget {
                 height: local_bottom - local_top,
             },
         })
+    }
+}
+
+/// One globe beside the drawn body, ready to record (`OutputTarget::globe_draws`).
+struct GlobeDraw {
+    /// Over the drawn body, not behind it.
+    in_front: bool,
+    scissor: vk::Rect2D,
+    frame: ShaderFrame,
+    maps: vk::DescriptorSet,
+    bodies: vk::DescriptorSet,
+}
+
+/// Records the globes in front of the drawn body, or those behind it.
+unsafe fn record_globes(
+    device: &Device,
+    pipeline: &Pipeline,
+    command_buffer: vk::CommandBuffer,
+    globes: &[GlobeDraw],
+    in_front: bool,
+    scissors: &dyn Fn(vk::Rect2D) -> Vec<vk::Rect2D>,
+) {
+    for globe in globes.iter().filter(|globe| globe.in_front == in_front) {
+        for (set, bound) in [(0, globe.maps), (3, globe.bodies)] {
+            device.cmd_bind_descriptor_sets(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipeline.layout, set, &[bound], &[]);
+        }
+        let bytes = std::slice::from_raw_parts((&globe.frame as *const ShaderFrame).cast::<u8>(), size_of::<ShaderFrame>());
+        device.cmd_push_constants(command_buffer, pipeline.layout, vk::ShaderStageFlags::FRAGMENT, 0, bytes);
+        device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipeline.earth_procedural);
+        for rect in scissors(globe.scissor) {
+            device.cmd_set_scissor(command_buffer, 0, &[rect]);
+            device.cmd_draw(command_buffer, 3, 1, 0, 0);
+        }
     }
 }
 
@@ -10299,7 +10417,7 @@ impl OutputTarget {
         if let Some(cloud) = self.cloud.as_ref() {
             cloud.destroy(device);
         }
-        if let Some(bodies) = self.bodies.as_ref() {
+        for bodies in &self.bodies {
             bodies.destroy(device);
         }
         if let Some(stills) = self.stills.as_ref() {
@@ -11037,7 +11155,7 @@ mod tests {
         assert!(shader.contains("frame.celestial_distances.x"));
         assert!(shader.contains("frame.celestial_distances.y"));
         assert!(shader.contains("frame.celestial_distances.w"));
-        assert!(shader.contains("MoonHit moon = moon_hit(moon_centre - (moon_beyond_air ? sky_camera : camera), moon_radius, moon_ray,"));
+        assert!(shader.contains("MoonHit moon = moon_hit(moon_near || !moon_beyond_air ? moon_offset : moon_centre - sky_camera, moon_radius, moon_ray,"));
         assert!(shader.contains("sun_position"));
         assert!(shader.contains("moon_centre"));
         assert!(shader.contains("sun_from_moon"));
@@ -11176,7 +11294,7 @@ mod tests {
             slow_waits: SlowWaitTracker::default(),
             hdr: None,
             cloud: None,
-            bodies: None,
+            bodies: Vec::new(),
             last_meter: None,
             failure: None,
             surface_lost: false,

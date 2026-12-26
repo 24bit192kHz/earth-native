@@ -146,6 +146,8 @@ pub(super) struct Flight {
     pub to: PovTarget,
     pub start: Instant,
     pub seconds: f64,
+    /// The world's radius.
+    pub radius_km: f64,
 }
 
 /// A smooth turn of the globe camera (fixed orbit).
@@ -210,8 +212,8 @@ impl Flight {
             let (wa, wb) = (((1.0 - s) * omega).sin() / omega.sin(), (s * omega).sin() / omega.sin());
             lat_lon([ua[0] * wa + ub[0] * wb, ua[1] * wa + ub[1] * wb, ua[2] * wa + ub[2] * wb])
         };
-        let distance_km = omega * EARTH_EQUATORIAL_RADIUS_KM;
-        let climb = (0.4 * distance_km - a.alt_km.max(b.alt_km)).clamp(0.0, 6000.0);
+        let distance_km = omega * self.radius_km;
+        let climb = (0.4 * distance_km - a.alt_km.max(b.alt_km)).clamp(0.0, 6000.0 / EARTH_EQUATORIAL_RADIUS_KM * self.radius_km);
         let alt_km = a.alt_km + (b.alt_km - a.alt_km) * s + climb * (std::f64::consts::PI * s).sin();
         let heading = (a.heading + shortest_turn(a.heading, b.heading) * s).rem_euclid(360.0);
         let pose = PovTarget {
@@ -239,16 +241,17 @@ impl GlobeTurn {
 
 /// A free-camera view that frames (lat, lon) from `alt_km` at `pitch`
 /// degrees below the horizontal, looking toward compass `heading`: the
-/// camera stands back from the place against the heading.
-pub(super) fn frame_place(lat: f64, lon: f64, alt_km: f64, pitch: f64, heading: f64, fov: f64) -> PovTarget {
-    let alt_km = alt_km.clamp(150.0, 40_000.0);
+/// camera stands back from the place against the heading. `r`: the radius
+/// (km) of the world it is on.
+pub(super) fn frame_place(lat: f64, lon: f64, alt_km: f64, pitch: f64, heading: f64, fov: f64, r: f64) -> PovTarget {
+    let size = r / EARTH_EQUATORIAL_RADIUS_KM;
+    let alt_km = alt_km.clamp(150.0 * size, 40_000.0 * size);
     let pitch = pitch.clamp(5.0, 89.0);
     // On a sphere: the central angle at which a ray from altitude h, pitched
     // down by p, meets the ground. In the triangle centre-camera-ground the
     // camera's angle is 90 - p and the sine rule gives the ground's; the
     // centre's angle is what is left. (A ray too shallow to meet the Earth
     // is held at the horizon.)
-    let r = EARTH_EQUATORIAL_RADIUS_KM;
     let d = r + alt_km;
     let p = pitch.to_radians();
     let at_camera = std::f64::consts::FRAC_PI_2 - p;
@@ -910,42 +913,24 @@ impl NativeApp {
 
     // ----- camera
 
-    /// The free camera as it is now (from the ISS or the globe too).
-    fn current_pov(&mut self) -> PovTarget {
-        let fov = f64::from(self.pov_look.fov_degrees);
-        match self.view_mode {
-            ViewMode::Onboard if !self.fixed_camera => {
-                if self.leave_iss_here() {
-                    if let ViewMode::FixedPov { latitude, longitude, altitude_km } = self.view_mode {
-                        let pitch = f64::from(self.pov_look.pitch_degrees.unwrap_or(self.pov_auto_pitch));
-                        return PovTarget { lat: f64::from(latitude), lon: f64::from(longitude), alt_km: f64::from(altitude_km),
-                                           heading: f64::from(self.pov_look.heading_degrees), pitch, fov };
-                    }
-                }
-            }
-            ViewMode::FixedPov { latitude, longitude, altitude_km } => {
-                let pitch = f64::from(self.pov_look.pitch_degrees.unwrap_or(self.pov_auto_pitch));
-                return PovTarget { lat: f64::from(latitude), lon: f64::from(longitude), alt_km: f64::from(altitude_km),
-                                   heading: f64::from(self.pov_look.heading_degrees), pitch, fov };
-            }
-            _ => {}
+    /// The free camera as it is now, from a window; None from a globe.
+    fn current_pov(&mut self) -> Option<PovTarget> {
+        if !self.pov_active() || !self.stop_here() {
+            return None;
         }
-        // The globe (or an orbit camera): straight down from where it stands.
-        let pose = self.camera.pose();
-        let p = pose.position;
-        let r = p.length().max(1.0e-6);
-        let lat = f64::from((p.z / r).clamp(-1.0, 1.0).asin().to_degrees());
-        let lon = f64::from((-p.y).atan2(p.x).to_degrees());
-        let alt_km = (f64::from(r / SCENE_EARTH_RADIUS) - 1.0) * EARTH_EQUATORIAL_RADIUS_KM;
-        PovTarget { lat, lon, alt_km: alt_km.clamp(150.0, 40_000.0), heading: 0.0, pitch: 89.0, fov: 60.0 }
+        let ViewMode::FixedPov { latitude, longitude, altitude_km } = self.view_mode else { return None };
+        let pitch = f64::from(self.pov_look.pitch_degrees.unwrap_or(self.pov_auto_pitch));
+        Some(PovTarget { lat: f64::from(latitude), lon: f64::from(longitude), alt_km: f64::from(altitude_km),
+                         heading: f64::from(self.pov_look.heading_degrees), pitch, fov: f64::from(self.pov_look.fov_degrees) })
     }
 
     fn set_pov(&mut self, pose: PovTarget) {
+        let (low, high) = super::pov_altitudes(self.world);
         self.fixed_camera = false;
         self.view_mode = ViewMode::FixedPov {
             latitude: pose.lat.clamp(-89.9, 89.9) as f32,
             longitude: (((pose.lon + 540.0) % 360.0) - 180.0) as f32,
-            altitude_km: pose.alt_km.clamp(150.0, 40_000.0) as f32,
+            altitude_km: (pose.alt_km as f32).clamp(low, high),
         };
         self.pov_look = PovLook {
             heading_degrees: pose.heading.rem_euclid(360.0) as f32,
@@ -955,21 +940,31 @@ impl NativeApp {
         self.dirty = true;
     }
 
-    pub(super) fn fly_to(&mut self, to: PovTarget, seconds: f64) {
+    /// Goes to a view over a place of `world`: over the ground from a window
+    /// at the same world, else in a move from wherever the camera is.
+    pub(super) fn fly_to(&mut self, world: Body, to: PovTarget, seconds: f64) {
         self.globe_turn = None;
-        let from = self.current_pov();
-        if seconds <= 0.0 {
-            self.flight = None;
-            self.set_pov(to);
-        } else {
+        let here = self.world == world && self.glide.is_none();
+        let from = if here && seconds > 0.0 { self.current_pov() } else { None };
+        if let Some(from) = from {
             let hop = arc((from.lat, from.lon), (to.lat, to.lon)) * EARTH_EQUATORIAL_RADIUS_KM;
             // Short hops quick, a flight across the planet a little longer.
             let seconds = seconds * (0.6 + 0.4 * (hop / 5000.0).min(2.0));
-            self.flight = Some(Flight { from, to, start: Instant::now(), seconds });
+            let radius_km = world.equatorial_radius_km();
+            self.flight = Some(Flight { from, to, start: Instant::now(), seconds, radius_km });
+            self.low_orbit = None;
             self.set_pov(from);
+            self.renderer.snap_exposure();
+            self.mark_interactive();
+            return;
         }
-        self.renderer.snap_exposure();
-        self.mark_interactive();
+        let left = if seconds > 0.0 { self.leave() } else { None };
+        self.leave_artemis_time();
+        self.world = world;
+        self.low_orbit = None;
+        self.view_before_globe = None;
+        self.set_pov(to);
+        self.come_from(left);
     }
 
     /// Advances a flight or a globe turn; called every tick.
@@ -994,16 +989,36 @@ impl NativeApp {
         }
     }
 
-    /// Turns the globe so (lat, lon) faces the camera, keeping (or setting)
-    /// its distance in Earth radii.
-    fn look_at(&mut self, lat: f64, lon: f64, distance: Option<f64>) {
+    /// Turns the globe of `world` so (lat, lon) faces the camera, keeping (or
+    /// setting) its distance in the world's radii; from any other view, goes
+    /// there.
+    fn look_at(&mut self, world: Body, lat: f64, lon: f64, distance: Option<f64>) {
+        let clamp = |distance: f64| distance.clamp(f64::from(crate::camera::MIN_DISTANCE_SCALE), f64::from(crate::camera::MAX_DISTANCE_SCALE));
+        let globe = matches!(self.view_mode, ViewMode::Globe | ViewMode::Moon);
+        if world == Body::Earth && self.world == world && globe && self.glide.is_none() {
+            self.turn_earth(lat, lon, distance);
+            return;
+        }
+        let radii = clamp(distance.unwrap_or_else(|| match world {
+            _ if !globe || self.world != world => super::travel::arrival_radii(world),
+            Body::Moon => f64::from(self.moon_camera.distance_scale()),
+            _ => f64::from(self.camera.distance_scale()),
+        }));
+        let left = self.leave();
+        self.leave_artemis_time();
+        let direction = super::ground::Ground::of(&self.celestial_state, world).direction_j2000(lat, lon);
+        self.set_globe(world, direction, radii);
+        self.come_from(left);
+    }
+
+    /// The same on the Earth's globe, its north kept up.
+    fn turn_earth(&mut self, lat: f64, lon: f64, distance: Option<f64>) {
         self.flight = None;
         let from_distance = self.camera.distance() / SCENE_EARTH_RADIUS;
-        let from = if self.view_mode == ViewMode::Globe && self.fixed_camera {
+        let from = if self.fixed_camera {
             (self.camera.yaw_degrees(), self.camera.pitch_degrees(), from_distance)
         } else {
             // Entering the fixed globe: start from the current globe pose.
-            self.view_mode = ViewMode::Globe;
             let p = self.camera.pose().position;
             let r = p.length().max(1.0e-6);
             let clat = (p.z / r).clamp(-1.0, 1.0).asin().to_degrees();
@@ -1020,73 +1035,138 @@ impl NativeApp {
         self.mark_interactive();
     }
 
-    /// The fixed globe, straight away, centred on what is at the middle of
-    /// the view now (where `here` reads). False when that is empty sky.
-    pub(super) fn open_globe_on_view_centre(&mut self) -> bool {
-        let centre = self.cached_projection.as_ref().map(|c| c.focus).and_then(|focus| self.pick_global(focus));
-        let Some((lat, lon)) = centre else { return false };
-        self.look_at(lat, lon, None);
-        if let Some(turn) = self.globe_turn.take() {
-            self.camera.set_orbit_angles(turn.to.0, turn.to.1);
+    /// The world a request is about: the one it names, else the one on view.
+    fn requested_world(&self, request: &Value) -> Result<Body, Value> {
+        match request.get("body") {
+            None | Some(Value::Null) => Ok(self.world),
+            Some(Value::String(name)) => Body::parse(name).ok_or_else(|| fail(format!("no body is called {name:?}"))),
+            Some(_) => Err(fail("body must be a name")),
         }
-        true
     }
 
     fn json_goto(&mut self, request: &Value) -> Value {
+        let world = match self.requested_world(request) {
+            Ok(world) => world,
+            Err(error) => return error,
+        };
         let fly = num(request, "fly_s").unwrap_or(2.4);
         if let Some(name) = request.get("place").and_then(Value::as_str) {
-            let Some(gazetteer) = self.gazetteer.as_ref() else { return fail("no gazetteer installed (pipeline gazetteer.py)") };
-            let Some((_, place)) = gazetteer.search(name, 1).into_iter().next() else { return fail(format!("no place matches {name:?}")) };
-            let place = place.clone();
-            return self.goto_place(&place, fly, request);
+            let Some(found) = self.find_places(name, 1, world).into_iter().next() else { return fail(format!("no place matches {name:?}")) };
+            return self.goto_place(&found, fly, request);
         }
         let (Some(lat), Some(lon)) = (num(request, "lat"), num(request, "lon")) else { return fail("goto needs lat and lon, or place") };
         if !(-90.0..=90.0).contains(&lat) {
             return fail("lat must be in [-90, 90]");
         }
-        if self.view_mode == ViewMode::Globe && request.get("alt_km").is_none() && request.get("pitch").is_none() {
-            self.look_at(lat, lon, num(request, "distance_re"));
-            return json!({"ok": true, "view": "globe", "to": {"lat": lat, "lon": lon}});
+        let globe = matches!(self.view_mode, ViewMode::Globe | ViewMode::Moon);
+        if (globe || world == Body::Sun) && request.get("alt_km").is_none() && request.get("pitch").is_none() {
+            self.look_at(world, lat, lon, num(request, "distance_re"));
+            return json!({"ok": true, "view": "globe", "body": world.name(), "to": {"lat": lat, "lon": lon}});
         }
-        let alt = num(request, "alt_km").unwrap_or(420.0);
-        let pitch = num(request, "pitch").unwrap_or(if alt > 2500.0 { 85.0 } else { 50.0 });
+        // Heights are as on the Earth, for the world's size.
+        let earthly = super::ground::Ground::earthly(world);
+        let alt = num(request, "alt_km").unwrap_or(420.0 / earthly);
+        let pitch = num(request, "pitch").unwrap_or(if alt * earthly > 2500.0 { 85.0 } else { 50.0 });
         let heading = num(request, "heading").unwrap_or(0.0);
         let fov = num(request, "fov").unwrap_or(f64::from(self.pov_look.fov_degrees));
         let to = if request.get("camera_at").and_then(Value::as_bool).unwrap_or(false) {
             PovTarget { lat, lon, alt_km: alt, heading, pitch, fov }
         } else {
-            frame_place(lat, lon, alt, pitch, heading, fov)
+            frame_place(lat, lon, alt, pitch, heading, fov, world.equatorial_radius_km())
         };
-        self.fly_to(to, fly);
-        json!({"ok": true, "view": "pov", "to": {"lat": to.lat, "lon": to.lon, "alt_km": to.alt_km, "heading": to.heading, "pitch": to.pitch, "fov": to.fov}})
+        self.fly_to(world, to, fly);
+        json!({"ok": true, "view": "pov", "body": world.name(), "to": pov_json(&to)})
     }
 
-    fn goto_place(&mut self, place: &crate::places::Place, fly: f64, request: &Value) -> Value {
-        let (lat, lon) = (f64::from(place.lat), f64::from(place.lon));
-        if self.view_mode == ViewMode::Globe && request.get("alt_km").is_none() {
+    fn goto_place(&mut self, place: &FoundPlace, fly: f64, request: &Value) -> Value {
+        let earthly = super::ground::Ground::earthly(place.body);
+        let framed = f64::from(place.view_alt_km) * earthly;
+        if matches!(self.view_mode, ViewMode::Globe | ViewMode::Moon) && request.get("alt_km").is_none() {
             // On the globe a far place is a turn, a near one a zoom as well.
-            let distance = (1.0 + f64::from(place.view_alt_km).max(400.0) * 2.5 / EARTH_EQUATORIAL_RADIUS_KM).clamp(1.25, 6.0);
-            self.look_at(lat, lon, Some(distance));
-            return json!({"ok": true, "view": "globe", "place": place.name, "to": {"lat": lat, "lon": lon}});
+            let distance = (1.0 + framed.max(400.0) * 2.5 / EARTH_EQUATORIAL_RADIUS_KM).clamp(1.25, 6.0);
+            self.look_at(place.body, place.lat, place.lon, Some(distance));
+            return json!({"ok": true, "view": "globe", "body": place.body.name(), "place": place.name, "to": {"lat": place.lat, "lon": place.lon}});
         }
-        let alt = num(request, "alt_km").unwrap_or(f64::from(place.view_alt_km).clamp(250.0, 20_000.0));
-        let pitch = num(request, "pitch").unwrap_or(if alt > 2500.0 { 80.0 } else { 45.0 });
-        let fov = num(request, "fov").unwrap_or(if alt > 2500.0 { 60.0 } else { 40.0 });
-        let to = frame_place(lat, lon, alt, pitch, num(request, "heading").unwrap_or(0.0), fov);
-        self.fly_to(to, fly);
-        json!({"ok": true, "view": "pov", "place": place.name, "to": {"lat": to.lat, "lon": to.lon, "alt_km": to.alt_km, "heading": to.heading, "pitch": to.pitch, "fov": to.fov}})
+        let alt = num(request, "alt_km").unwrap_or(framed.clamp(250.0, 20_000.0) / earthly);
+        let high = alt * earthly > 2500.0;
+        let pitch = num(request, "pitch").unwrap_or(if high { 80.0 } else { 45.0 });
+        let fov = num(request, "fov").unwrap_or(if high { 60.0 } else { 40.0 });
+        let to = frame_place(place.lat, place.lon, alt, pitch, num(request, "heading").unwrap_or(0.0), fov, place.body.equatorial_radius_km());
+        self.fly_to(place.body, to, fly);
+        json!({"ok": true, "view": "pov", "body": place.body.name(), "place": place.name, "to": pov_json(&to)})
+    }
+
+    /// The places called something like `query`: those of the world one is
+    /// at first (when they match as well), then the Earth's and the others'.
+    fn find_places(&self, query: &str, limit: usize, here: Body) -> Vec<FoundPlace> {
+        let mut found: Vec<FoundPlace> = Vec::new();
+        if let Some(gazetteer) = self.gazetteer.as_ref() {
+            found.extend(gazetteer.search(query, limit).into_iter().map(|(score, place)| FoundPlace {
+                body: Body::Earth, name: place.name.clone(), kind: place.kind.clone(), lat: place.lat, lon: place.lon, view_alt_km: place.view_alt_km,
+                pop: place.pop, cc: place.cc.clone(), country: place.country.clone(), admin1: place.admin1.clone(), score, sun_elev: None,
+            }));
+        }
+        found.extend(crate::landmarks::search(query, limit, here).into_iter().map(|(score, place)| self.found(place, score)));
+        for place in found.iter_mut().filter(|place| place.body == here) {
+            place.score += 1.5;
+        }
+        found.sort_by(|a, b| b.score.total_cmp(&a.score));
+        found.truncate(limit);
+        found
+    }
+
+    fn found(&self, place: &crate::landmarks::Landmark, score: f32) -> FoundPlace {
+        // A cloud belt is where one stands, else where the Sun is.
+        let lon = if place.around { self.longitude_to_visit(place.body) } else { place.lon };
+        FoundPlace {
+            body: place.body, name: place.name.to_owned(), kind: place.kind.to_owned(), lat: place.lat, lon, view_alt_km: place.view_alt_km(),
+            pop: 0, cc: String::new(), country: String::new(), admin1: String::new(), score,
+            sun_elev: Some(self.sun_height(place.body, place.lat, lon)),
+        }
+    }
+
+    /// Below the camera if it is day there, else where it is noon.
+    fn longitude_to_visit(&self, world: Body) -> f64 {
+        let noon = self.sun_over(world).1;
+        self.presented_view.filter(|_| world == self.world)
+            .map(|view| super::ground::Ground::of(&self.celestial_state, world).below(view.pose.position).1)
+            .filter(|here| ((here - noon + 540.0).rem_euclid(360.0) - 180.0).abs() < 70.0).unwrap_or(noon)
+    }
+
+    /// Where the Sun stands overhead on a world (degrees).
+    fn sun_over(&self, world: Body) -> (f64, f64) {
+        super::ground::Ground::of(&self.celestial_state, world).place_of(super::travel::sun_direction_j2000(&self.celestial_state, world))
+    }
+
+    /// How fast that place wanders east (degrees an hour): the length and
+    /// sense of the world's day.
+    fn sun_drift(&self, world: Body, sun_lon: f64) -> Option<f64> {
+        const SECONDS: i64 = 300;
+        let later = crate::astronomy::celestial_state(self.celestial_state.unix_seconds + SECONDS).ok()?;
+        let (_, then) = super::ground::Ground::of(&later, world).place_of(super::travel::sun_direction_j2000(&later, world));
+        Some(((then - sun_lon + 540.0).rem_euclid(360.0) - 180.0) * 3600.0 / SECONDS as f64)
+    }
+
+    /// The Sun's height over a place, in degrees.
+    fn sun_height(&self, world: Body, lat: f64, lon: f64) -> f64 {
+        let (sun_lat, sun_lon) = self.sun_over(world);
+        let (a, b, turn) = (lat.to_radians(), sun_lat.to_radians(), (lon - sun_lon).to_radians());
+        (a.sin() * b.sin() + a.cos() * b.cos() * turn.cos()).clamp(-1.0, 1.0).asin().to_degrees()
     }
 
     // ----- picking
 
-    /// The ground point under a global (canvas, logical px) point of the
-    /// frame on screen, if it hits the Earth.
-    fn pick_global(&self, global: Vec2) -> Option<(f64, f64)> {
+    /// The place (latitude, longitude) of the world on view under a global
+    /// (canvas, logical px) point of the frame on screen, if it hits it.
+    pub(super) fn pick_global(&self, global: Vec2) -> Option<(f64, f64)> {
         let view = self.presented_view?;
         let cached = self.cached_projection.as_ref()?;
         let size = cached.bounds.size;
         let ndc = Vec2::new(2.0 * (global.x - cached.focus.x) / size.x, 2.0 * (cached.focus.y - global.y) / size.y);
         let ray = (view.pose.forward + view.pose.right * (ndc.x * view.tan_half_fov_x) + view.pose.up * (ndc.y * view.tan_half_fov_y)).normalized();
+        if self.world != Body::Earth {
+            return super::ground::Ground::of(&self.celestial_state, self.world).hit(view.pose.position, ray);
+        }
         let origin = view.pose.position;
         let b = origin.dot(ray);
         let c = origin.length_squared() - SCENE_EARTH_RADIUS * SCENE_EARTH_RADIUS;
@@ -1108,30 +1188,39 @@ impl NativeApp {
     }
 
     fn view_km(&self) -> f32 {
-        self.presented_view.map_or(1000.0, |v| ((v.pose.position.length() / SCENE_EARTH_RADIUS - 1.0) * EARTH_EQUATORIAL_RADIUS_KM as f32).max(1.0))
+        self.presented_view.map_or(1000.0, |v| ((v.pose.position.length() / SCENE_EARTH_RADIUS - 1.0) * self.world.equatorial_radius_km() as f32)
+            .max(self.world.equatorial_radius_km() as f32 / EARTH_EQUATORIAL_RADIUS_KM as f32))
     }
 
     fn here_json(&mut self, lat: f64, lon: f64) -> Value {
         // Everything below (places, zones, weather) is about the Earth.
-        let body = self.renderer.body();
-        if body != crate::body::Body::Earth {
+        let body = self.world;
+        if body != Body::Earth {
             let info = body.info();
-            let mut here = json!({"body": body.name(), "place": info.display, "kind": format!("{:?}", body.kind()).to_lowercase()});
+            let mut here = json!({"body": body.name(), "display": info.display, "place": info.display, "kind": format!("{:?}", body.kind()).to_lowercase(),
+                "description": body.description(), "lat": lat, "lon": lon});
+            // What is in the middle of the view, by name.
+            let view_km = f64::from(self.view_km());
+            if let Some((place, away_km)) = crate::landmarks::near(body, lat, lon, view_km.min(0.35 * body.equatorial_radius_km())) {
+                here["feature"] = json!({"name": place.name, "kind": place.kind, "away_km": away_km, "inside": away_km <= 0.5 * place.size_km});
+            }
+            here["shadow_of"] = json!(super::travel::shaded_by(&self.celestial_state, body).map(Body::display_name));
             // Where it is: its distance from the Sun and the Earth, the
             // sunlight there, and where the Sun stands overhead (its season).
             if let Some(state) = crate::solar_system::state(&self.celestial_state, body) {
                 let au = crate::astronomy::ASTRONOMICAL_UNIT_KM;
                 let sun_km = f64::from(state.sun_distance_earth_radii) * EARTH_EQUATORIAL_RADIUS_KM;
                 let earth_km = state.position_km.iter().map(|c| c * c).sum::<f64>().sqrt();
-                let s = state.sun_direction.map(f64::from);
-                let row = |i: usize| state.world_to_fixed[i].map(f64::from);
-                let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
                 if let Some(object) = here.as_object_mut() {
                     object.insert("sun_au".into(), json!(sun_km / au));
                     object.insert("earth_au".into(), json!(earth_km / au));
                     object.insert("sunlight".into(), json!((au / sun_km).powi(2)));
                     object.insert("light_hours".into(), json!(sun_km / 299_792.458 / 3600.0));
-                    object.insert("sun_lat".into(), json!(dot(s, row(2)).clamp(-1.0, 1.0).asin().to_degrees()));
+                    object.insert("sun_elev".into(), json!(self.sun_height(body, lat, lon)));
+                    let (sun_lat, sun_lon) = self.sun_over(body);
+                    object.insert("sun_lat".into(), json!(sun_lat));
+                    object.insert("sun_lon".into(), json!(sun_lon));
+                    object.insert("sun_drift_deg_h".into(), json!(self.sun_drift(body, sun_lon)));
                     object.insert("radius_km".into(), json!(body.equatorial_radius_km()));
                 }
             }
@@ -1180,6 +1269,11 @@ impl NativeApp {
         self.weather_sample.as_ref()
     }
 
+    /// The best-known places of a world, for a list to choose from.
+    fn known_places(&self, world: Body, limit: usize) -> Vec<Value> {
+        crate::landmarks::best(world, limit).into_iter().map(|place| self.found(place, 0.0).json()).collect()
+    }
+
     fn json_pick(&mut self, request: &Value) -> Value {
         let Some(rect) = self.panel_output_rect() else { return fail("no output") };
         let global = match (num(request, "x"), num(request, "y")) {
@@ -1209,8 +1303,12 @@ impl NativeApp {
         let pitch = -(f.dot(up)).clamp(-1.0, 1.0).asin().to_degrees();
         let focus_w = self.cached_projection.as_ref().map_or(1.0, |c| c.focus_size.x / c.bounds.size.x);
         let fov = 2.0 * (view.tan_half_fov_x * focus_w).atan().to_degrees();
-        let radius_km = self.renderer.body().info().radii_km[0] as f32;
-        json!({"lat": lat, "lon": lon, "alt_km": (r / SCENE_EARTH_RADIUS - 1.0) * radius_km,
+        let alt_km = if self.world == Body::Earth {
+            f64::from((r / SCENE_EARTH_RADIUS - 1.0) * EARTH_EQUATORIAL_RADIUS_KM as f32)
+        } else {
+            super::ground::Ground::of(&self.celestial_state, self.world).below(p).2
+        };
+        json!({"lat": lat, "lon": lon, "alt_km": alt_km,
                "heading": heading, "pitch": pitch, "fov": fov, "distance_re": r / SCENE_EARTH_RADIUS})
     }
 
@@ -1282,6 +1380,21 @@ impl NativeApp {
         event.unwrap_or(Value::Null)
     }
 
+    /// The world one is at: its names, the planet it goes round and the
+    /// worlds that go round it (the panel's "here" list), and the orbit.
+    fn world_json(&self) -> Value {
+        let world = self.world;
+        let name = |body: Body| json!({"name": body.name(), "display": body.display_name()});
+        let centre = world.parent().unwrap_or(world);
+        let mut family: Vec<Value> = Body::tour().iter().copied().filter(|body| body.parent() == Some(centre)).map(name).collect();
+        if !family.is_empty() {
+            family.insert(0, name(centre));
+        }
+        let orbit = self.low_orbit.filter(|_| self.view_mode == ViewMode::LowOrbit)
+            .map(|orbit| json!({"height_km": orbit.height_km(), "speed_km_s": orbit.speed_km_s(), "minutes": orbit.period_s() / 60.0}));
+        json!({"name": world.name(), "display": world.display_name(), "parent": world.parent().map(name), "family": family, "orbit": orbit})
+    }
+
     pub(super) fn state_json(&mut self) -> Value {
         self.poll_gazetteer();
         let scene = self.scene_unix();
@@ -1289,10 +1402,12 @@ impl NativeApp {
             _ if self.debug_mode => "debug",
             ViewMode::Onboard if self.fixed_camera => "fixed",
             ViewMode::Onboard => "iss",
-            ViewMode::Globe if self.fixed_camera => "fixed",
-            ViewMode::Globe => "globe",
+            // The Earth's globe stands still or keeps under the ISS; any
+            // other world has the one.
+            ViewMode::Globe if self.fixed_camera && self.world == Body::Earth => "fixed",
+            ViewMode::Globe | ViewMode::Moon => "globe",
+            ViewMode::LowOrbit => "orbit",
             ViewMode::FixedPov { .. } => "pov",
-            ViewMode::Moon => "moon",
             ViewMode::Artemis => "artemis",
         };
         let control = self.controlled_output.and_then(|id| self.outputs.get(&id)).and_then(|o| o.name.clone()).unwrap_or_else(|| "none".into());
@@ -1307,9 +1422,7 @@ impl NativeApp {
                 match (camera["lat"].as_f64(), camera["lon"].as_f64()) {
                     (Some(lat), Some(lon)) => {
                         let mut here = self.here_json(lat, lon);
-                        if self.renderer.body() == crate::body::Body::Earth {
-                            here["under_camera"] = json!(true);
-                        }
+                        here["under_camera"] = json!(true);
                         here
                     }
                     _ => Value::Null,
@@ -1343,7 +1456,9 @@ impl NativeApp {
             "time": self.time_json(),
             "control": control,
             "view": view,
-            "body": self.renderer.body().name(),
+            "body": self.world.name(),
+            "world": self.world_json(),
+            "moving": self.glide.as_ref().map(|gliding| gliding.to().name()),
             "camera": self.camera_json(),
             "iss": iss,
             "sun": {"lat": f64::from(sun[2].clamp(-1.0, 1.0)).asin().to_degrees(), "lon": f64::from(sun[1]).atan2(f64::from(sun[0])).to_degrees()},
@@ -1385,12 +1500,20 @@ impl NativeApp {
             "time" => self.json_time(request),
             "clouds" => self.json_clouds(request),
             "goto" => self.json_goto(request),
-            "look_at" => match (num(request, "lat"), num(request, "lon")) {
-                (Some(lat), Some(lon)) => {
-                    self.look_at(lat, lon, num(request, "distance_re"));
+            "look_at" => match (num(request, "lat"), num(request, "lon"), self.requested_world(request)) {
+                (Some(lat), Some(lon), Ok(world)) => {
+                    self.look_at(world, lat, lon, num(request, "distance_re"));
                     json!({"ok": true})
                 }
+                (_, _, Err(error)) => error,
                 _ => fail("look_at needs lat and lon"),
+            },
+            "places" => match self.requested_world(request) {
+                Ok(world) => {
+                    let limit = num(request, "limit").unwrap_or(12.0).clamp(1.0, 100.0) as usize;
+                    json!({"ok": true, "body": world.name(), "display": world.display_name(), "results": self.known_places(world, limit)})
+                }
+                Err(error) => error,
             },
             "search" => {
                 let q = request.get("q").and_then(Value::as_str).unwrap_or("");
@@ -1402,11 +1525,12 @@ impl NativeApp {
                     .map(|body| json!({"name": body.name(), "display": body.display_name(), "kind": body.description(),
                         "radius_km": body.equatorial_radius_km()}))
                     .collect();
-                match self.gazetteer.as_ref() {
-                    Some(g) => json!({"ok": true, "results": g.search(q, limit).into_iter().map(|(score, p)| place_json(p, score)).collect::<Vec<_>>(), "bodies": bodies}),
-                    None if !bodies.is_empty() => json!({"ok": true, "results": [], "bodies": bodies}),
-                    None => fail("no gazetteer installed (pipeline gazetteer.py)"),
-                }
+                let world = match self.requested_world(request) {
+                    Ok(world) => world,
+                    Err(error) => return error,
+                };
+                let results: Vec<Value> = self.find_places(q, limit, world).iter().map(FoundPlace::json).collect();
+                json!({"ok": true, "results": results, "bodies": bodies})
             }
             "pick" => self.json_pick(request),
             "events" => self.json_events(request),
@@ -1546,10 +1670,7 @@ impl NativeApp {
                 self.time.jump_to(unix - 3600.0, now);
                 self.time.set_rate(120.0, now, wall);
                 if let (Some(lat), Some(lon)) = (event.get("lat").and_then(Value::as_f64), event.get("lon").and_then(Value::as_f64)) {
-                    if self.view_mode != ViewMode::Globe {
-                        self.view_mode = ViewMode::Globe;
-                    }
-                    self.look_at(lat, lon, Some(3.2));
+                    self.look_at(Body::Earth, lat, lon, Some(3.2));
                 }
             }
             "lunar_eclipse" => {
@@ -1582,7 +1703,7 @@ impl NativeApp {
                 let name = request.get("name").and_then(Value::as_str).unwrap_or("Bookmark").to_owned();
                 let slot = slot.unwrap_or_else(|| (1..=9).find(|s| !list.iter().any(|b| b["slot"].as_i64() == Some(*s))).unwrap_or(9));
                 let pov = self.current_pov_readonly();
-                let entry = json!({"slot": slot, "name": name, "view": pov.0, "lat": pov.1.lat, "lon": pov.1.lon, "alt_km": pov.1.alt_km,
+                let entry = json!({"slot": slot, "name": name, "body": self.world.name(), "view": pov.0, "lat": pov.1.lat, "lon": pov.1.lon, "alt_km": pov.1.alt_km,
                                    "heading": pov.1.heading, "pitch": pov.1.pitch, "fov": pov.1.fov,
                                    "time": if request.get("with_time").and_then(Value::as_bool).unwrap_or(false) { json!(self.scene_unix()) } else { Value::Null }});
                 list.retain(|b| b["slot"].as_i64() != Some(slot));
@@ -1605,7 +1726,8 @@ impl NativeApp {
                     alt_km: entry["alt_km"].as_f64().unwrap_or(420.0), heading: entry["heading"].as_f64().unwrap_or(0.0),
                     pitch: entry["pitch"].as_f64().unwrap_or(45.0), fov: entry["fov"].as_f64().unwrap_or(60.0),
                 };
-                self.fly_to(to, num(request, "fly_s").unwrap_or(2.4));
+                let world = entry["body"].as_str().and_then(Body::parse).unwrap_or(Body::Earth);
+                self.fly_to(world, to, num(request, "fly_s").unwrap_or(2.4));
                 json!({"ok": true, "bookmark": entry})
             }
             "delete" => {
@@ -1628,10 +1750,12 @@ impl NativeApp {
             ViewMode::Globe => "globe",
             ViewMode::Onboard => "iss",
             ViewMode::FixedPov { .. } => "pov",
+            ViewMode::LowOrbit => "orbit",
             ViewMode::Moon => "moon",
             ViewMode::Artemis => "artemis",
         };
-        (view, PovTarget { lat: get("lat"), lon: get("lon"), alt_km: get("alt_km").clamp(150.0, 40_000.0), heading: get("heading"),
+        let (low, high) = super::pov_altitudes(self.world);
+        (view, PovTarget { lat: get("lat"), lon: get("lon"), alt_km: get("alt_km").clamp(f64::from(low), f64::from(high)), heading: get("heading"),
                            pitch: get("pitch").clamp(-89.0, 89.0), fov: get("fov").clamp(8.0, 120.0) })
     }
 
@@ -1715,9 +1839,36 @@ fn iss_sunlit(position: Vec3, sun: Vec3) -> bool {
     along > 0.0 || (position - sun * along).length() > SCENE_EARTH_RADIUS
 }
 
-fn place_json(p: &crate::places::Place, score: f32) -> Value {
-    json!({"name": p.name, "kind": p.kind, "lat": p.lat, "lon": p.lon, "pop": p.pop, "cc": p.cc, "country": p.country,
-           "admin1": p.admin1, "view_alt_km": p.view_alt_km, "score": score})
+fn pov_json(to: &PovTarget) -> Value {
+    json!({"lat": to.lat, "lon": to.lon, "alt_km": to.alt_km, "heading": to.heading, "pitch": to.pitch, "fov": to.fov})
+}
+
+/// A named place on some world.
+#[derive(Clone, Debug)]
+struct FoundPlace {
+    body: Body,
+    name: String,
+    kind: String,
+    lat: f64,
+    lon: f64,
+    /// From how high up it fills a view well.
+    view_alt_km: f32,
+    /// On the Earth: its people, its country's code and name, its province.
+    pop: u64,
+    cc: String,
+    country: String,
+    admin1: String,
+    /// How well it answers a search.
+    score: f32,
+    /// The Sun's height there (degrees); not worked out on the Earth.
+    sun_elev: Option<f64>,
+}
+
+impl FoundPlace {
+    fn json(&self) -> Value {
+        json!({"name": self.name, "kind": self.kind, "body": self.body.name(), "on": self.body.display_name(), "lat": self.lat, "lon": self.lon,
+               "pop": self.pop, "cc": self.cc, "country": self.country, "admin1": self.admin1, "view_alt_km": self.view_alt_km, "score": self.score, "sun_elev": self.sun_elev})
+    }
 }
 
 fn moon_phase_name(unix: f64) -> &'static str {
@@ -1882,12 +2033,12 @@ mod tests {
     fn framing_puts_the_place_at_the_view_centre() {
         // From 420 km at 45 degrees down, looking north: the camera stands
         // south of the place, and the line of sight meets the ground there.
-        let view = frame_place(21.5, 39.2, 420.0, 45.0, 0.0, 40.0);
+        let view = frame_place(21.5, 39.2, 420.0, 45.0, 0.0, 40.0, EARTH_EQUATORIAL_RADIUS_KM);
         assert!(view.lat < 21.5 && (view.lon - 39.2).abs() < 1.0e-6);
         let back_km = arc((view.lat, view.lon), (21.5, 39.2)) * EARTH_EQUATORIAL_RADIUS_KM;
         assert!(back_km > 350.0 && back_km < 460.0, "{back_km}");
         // Straight down: no offset.
-        let down = frame_place(10.0, 20.0, 420.0, 89.0, 0.0, 40.0);
+        let down = frame_place(10.0, 20.0, 420.0, 89.0, 0.0, 40.0, EARTH_EQUATORIAL_RADIUS_KM);
         assert!(arc((down.lat, down.lon), (10.0, 20.0)) * EARTH_EQUATORIAL_RADIUS_KM < 10.0);
     }
 
@@ -1896,7 +2047,7 @@ mod tests {
         let from = PovTarget { lat: 51.5, lon: -0.1, alt_km: 420.0, heading: 0.0, pitch: 45.0, fov: 40.0 };
         let to = PovTarget { lat: 21.5, lon: 39.2, alt_km: 420.0, heading: 90.0, pitch: 45.0, fov: 40.0 };
         let start = Instant::now();
-        let flight = Flight { from, to, start, seconds: 2.0 };
+        let flight = Flight { from, to, start, seconds: 2.0, radius_km: EARTH_EQUATORIAL_RADIUS_KM };
         let (mid, done) = flight.at(start + Duration::from_secs(1));
         assert!(!done && mid.alt_km > 420.0);
         let (end, done) = flight.at(start + Duration::from_secs(3));
@@ -1928,7 +2079,7 @@ mod tests {
                 commands.push(name);
             }
         }
-        assert_eq!(commands.len(), 13, "the dispatcher's commands changed: {commands:?}");
+        assert_eq!(commands.len(), 14, "the dispatcher's commands changed: {commands:?}");
         for name in commands {
             assert!(reference.contains(&format!("### `{name}`")), "docs/CONTROL.md has no section for `{name}`");
         }

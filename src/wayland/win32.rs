@@ -393,9 +393,10 @@ unsafe fn tray_icon(watcher: HWND, message: u32) {
 }
 
 /// The tray menu: what it says, and the line it stands for.
-const VIEWS: [(&str, &str); 4] = [
+const VIEWS: [(&str, &str); 5] = [
     ("From the ISS window", "camera live"),
-    ("The whole Earth", "camera globe"),
+    ("Low over this world", "camera orbit"),
+    ("All of this world", "camera globe"),
     ("The aurora", "camera aurora"),
     ("Aboard Artemis II", "camera artemis"),
 ];

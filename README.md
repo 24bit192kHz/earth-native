@@ -140,6 +140,13 @@ The Windows program is built on Linux, with MinGW-w64: `tools/package-release wi
 | ![Io](docs/previews/io.jpg) | ![Europa](docs/previews/europa.jpg) | ![Enceladus](docs/previews/enceladus.jpg) | ![Pluto](docs/previews/pluto.jpg) |
 | Io | Europa | Enceladus | Pluto |
 
+**Low over another world, as the ISS is over the Earth**
+
+| | |
+|:-:|:-:|
+| ![Jupiter's cloud belts from low orbit](docs/previews/jupiter-orbit.jpg) | ![Mars from low orbit](docs/previews/mars-orbit.jpg) |
+| Jupiter | Mars |
+
 These are the renderer's own pictures (`earth-native capture_frame`), in the max-realism look with the full
 texture set that the installer fetches. Nothing was retouched.
 
@@ -150,15 +157,16 @@ earth-native control                 # take the monitor under the mouse: drag, s
 earth-native body saturn             # fly to a world: planets, moons, dwarf planets, asteroids, the Sun
 earth-native clouds toggle           # today's clouds, or the max-realism look
 earth-native time unix 1712600280    # another moment (here the 2024 eclipse); `time live` comes back
-earth-native camera globe            # the whole Earth; `camera live` returns to the ISS
+earth-native camera orbit            # low over the world you are at, as the ISS is over the Earth
+earth-native camera globe            # all of it; `camera live` returns to the ISS
 earth-native status                  # what it is doing, in one line
 earth-native stop                    # `start` and `restart` too
 earth-native --help                  # everything else
 ```
 
 In control mode drag or use the arrow keys to look around, scroll or **Q**/**E** to zoom, **W A S D** to fly (**Shift** for
-four times the speed), **C** to change between the close view and the globe, **R** to look ahead again,
-**Ctrl+←/→** for the next world, and **Esc** to have your desktop back.
+four times the speed), **C** to change between low orbit and the whole globe, at any world, **R** to look ahead again,
+**H** to come home to the ISS, **Ctrl+←/→** for the next world, and **Esc** to have your desktop back.
 
 ### The panel
 
@@ -166,7 +174,8 @@ four times the speed), **C** to change between the close view and the globe, **R
 
 An optional control panel for [Quickshell](https://quickshell.org) (`install.sh --panel`). It names what lies below you, and
 the ribbon along the bottom is the light of two days at that spot, from night through dawn to noon: drag it to
-move through time. Search finds 39 000 places, 480 worlds, eclipses and dates. [More about it](tools/earth-control/README.md).
+move through time. Search finds 39 000 places on the Earth, 8 800 on other worlds, 480 worlds, eclipses and dates; at Jupiter
+it starts with Jupiter's storms and moons. [More about it](tools/earth-control/README.md).
 
 <details>
 <summary>More cameras</summary>
@@ -181,7 +190,7 @@ earth-native camera moon             # Artemis II's pass behind the Moon, the Ea
 earth-native camera moon 180 0 4     # around the Moon: yaw, pitch, distance in lunar radii
 earth-native camera artemis          # aboard Orion on its flown path (moves the clock to 2026-04-06 22:41 UTC)
 earth-native camera artemis earth 0 0 5.2   # look at the Earth instead: heading, pitch, lens
-earth-native camera next             # change between the ISS window and the globe
+earth-native camera next             # change between low orbit and the globe
 earth-native capture_frame           # write each monitor's picture as JPEG, with its numbers as JSON
 ```
 

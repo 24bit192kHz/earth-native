@@ -17,6 +17,12 @@ Rectangle {
     radius: Theme.s(6)
     color: Theme.sheet
 
+    // A press on the sheet is not a press beside it.
+    MouseArea {
+        anchors.fill: parent
+        acceptedButtons: Qt.AllButtons
+    }
+
     Column {
         id: holder
         x: sheet.pad

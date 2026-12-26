@@ -14,7 +14,7 @@ Column {
 
     Text {
         width: parent.width
-        text: Fmt.placeTitle(root.here, root.st.body)
+        text: Fmt.placeTitle(root.here, root.st.body, root.st.view)
         color: Theme.ink
         font.family: Theme.face
         font.bold: true
@@ -23,7 +23,7 @@ Column {
     }
     Text {
         width: parent.width
-        text: root.elsewhere ? Fmt.worldSentence(root.here) : Fmt.placeSentence(root.here, root.still)
+        text: root.elsewhere ? Fmt.worldSentence(root.here, root.st.view) : Fmt.placeSentence(root.here, root.still)
         visible: text !== ""
         color: Theme.ink
         font.family: Theme.face

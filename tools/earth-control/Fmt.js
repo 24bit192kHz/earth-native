@@ -114,7 +114,20 @@ function grouped(v, digits) {
     return text.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 }
 
-function placeTitle(here, body) {
+// A world's name inside a sentence.
+function inText(display) {
+    return display === "Moon" || display === "Sun" ? "the " + display : display;
+}
+
+function isClose(view) {
+    return view === "orbit" || view === "pov";
+}
+
+function placeTitle(here, body, view) {
+    if (here.body && here.feature && isClose(view))
+        return (here.feature.inside ? "" : "Near ") + here.feature.name;
+    if (here.body === "moon" || here.body === "sun")
+        return "The " + here.display;
     if (here.place)
         return here.place;
     if (here.kind !== "sea" && here.near)
@@ -144,21 +157,57 @@ function placeSentence(here, still) {
     return out.join(" ");
 }
 
-function worldSentence(here) {
+// Down at a world: what the place is and its light. Seen whole: the world.
+function worldSentence(here, view) {
+    if (here.shadow_of)
+        return "In " + here.shadow_of + "'s shadow: the Sun is hidden for now.";
+    if (isClose(view))
+        return groundSentence(here);
     if (!isNum(here.sun_au))
         return "";
-    var kinds = {"dwarfplanet": "Dwarf planet", "planet": "Planet", "moon": "Moon", "asteroid": "Asteroid"};
-    var out = (kinds[here.kind] || "World") + (isNum(here.radius_km) ? ", " + grouped(2 * here.radius_km) + " km across, " : ", ")
-        + num(here.sun_au, here.sun_au < 10 ? 2 : 1) + " AU from the Sun.";
-    if (isNum(here.sunlight) && isNum(here.light_hours)) {
+    var out = (here.description || "World") + (isNum(here.radius_km) ? ", " + grouped(2 * here.radius_km) + " km across" : "")
+        + (here.sun_au > 0.01 ? ", " + num(here.sun_au, here.sun_au < 10 ? 2 : 1) + " AU from the Sun." : ".");
+    if (here.body !== "sun" && isNum(here.sunlight) && isNum(here.light_hours)) {
         var share = here.sunlight >= 0.995 ? grouped(here.sunlight, 1) + " times Earth's"
             : (here.sunlight >= 0.1 ? Math.round(here.sunlight * 100) + " % of Earth's" : "1/" + grouped(1 / here.sunlight) + " of Earth's");
         out += " Sunlight there is " + share + " and takes "
             + (here.light_hours >= 1 ? num(here.light_hours, 1) + " hours" : num(here.light_hours * 60, 0) + " minutes") + " to arrive.";
     }
-    if (isNum(here.sun_lat))
-        out += " The Sun stands overhead at " + Math.round(Math.abs(here.sun_lat)) + "° " + (here.sun_lat >= 0 ? "north." : "south.");
+    if (isNum(here.sun_drift_deg_h) && Math.abs(here.sun_drift_deg_h) > 0.01) {
+        var hours = 360 / Math.abs(here.sun_drift_deg_h);
+        out += " A day lasts " + (hours < 48 ? num(hours, 1) + " hours." : grouped(hours / 24, hours < 240 ? 1 : 0) + " days.");
+    }
     return out;
+}
+
+// "Crater on the Moon. The Sun is 41° up; it sets in 9 hours."
+function groundSentence(here) {
+    var out = [];
+    var f = here.feature;
+    out.push(f && f.inside ? capitalise(f.kind) + " on " + inText(here.display) + "."
+        : (f ? grouped(f.away_km) + " km away, on " + inText(here.display) + "." : "On " + inText(here.display) + "."));
+    if (isNum(here.sun_elev)) {
+        var h = Math.round(Math.abs(here.sun_elev));
+        var up = here.sun_elev > 0;
+        var left = sunCrossing(here);
+        out.push("The Sun is " + (h === 0 ? "on the horizon" : h + "° " + (up ? "up" : "below the horizon"))
+            + (left > 0 ? "; it " + (up ? "sets" : "rises") + " in " + span(left) + "." : "."));
+    }
+    if (here.under_camera)
+        out.push("This is below the camera; the view's middle is sky.");
+    return out.join(" ");
+}
+
+// Seconds until the Sun crosses the horizon of a place on another world, or
+// 0 when it does not within the next day of that world.
+function sunCrossing(here) {
+    if (!isNum(here.sun_drift_deg_h) || Math.abs(here.sun_drift_deg_h) < 0.001)
+        return 0;
+    var day = 360 / Math.abs(here.sun_drift_deg_h) * 3600;
+    for (var i = 1; i <= 180; i++)
+        if ((lightHeight(here, i / 180 * day, 0) > 0) !== (here.sun_elev > 0))
+            return i / 180 * day;
+    return 0;
 }
 
 function compass(heading) {
@@ -171,9 +220,13 @@ function cameraSentence(st) {
     if (!cam || !isNum(cam.alt_km))
         return "";
     var up = grouped(cam.alt_km) + " km up";
-    if (st.view !== "iss" && st.view !== "pov")
+    if (st.moving && st.world && st.moving === st.world.name && cam.alt_km > 100 * (st.here && st.here.radius_km || 6378))
+        return "On the way.";
+    if (st.view !== "iss" && st.view !== "orbit" && st.view !== "pov")
         return st.view === "artemis" ? "From Orion, " + up + "." : "Seen from " + up + ".";
-    return (st.view === "iss" ? "From the ISS, " + up : "From " + up)
+    var orbit = st.view === "orbit" && st.world ? st.world.orbit : null;
+    return (st.view === "iss" ? "From the ISS, " + up : (orbit ? "In low orbit, " + up + " at " + num(orbit.speed_km_s, orbit.speed_km_s < 10 ? 2 : 0)
+        + " km/s, once round in " + span(orbit.minutes * 60) : "From " + up))
         + (isNum(cam.heading) ? ", looking " + compass(((cam.heading % 360) + 360) % 360) : "")
         + (isNum(cam.fov) ? " through a " + Math.round(cam.fov) + "° lens." : ".");
 }
@@ -241,12 +294,13 @@ function nextEvent(st) {
     return title + " on " + d.getDate() + " " + MONTH_NAMES[d.getMonth()] + year + ", in " + span(e.unix - st.unix);
 }
 
-// "Saturday 26, 18:40 (15:40 UTC), the Sun 12° up": the moment under the pointer.
-function momentSentence(unix, here) {
+// "Saturday 26, 18:40 (15:40 UTC), the Sun 12° up": the moment under the
+// pointer. `now` is the moment `here` was described at.
+function momentSentence(unix, here, now) {
     var text = localDay(unix) + ", " + clockHM(unix) + " (" + localHM(unix, 0) + " UTC)";
     if (!here)
         return text;
-    var h = Math.round(sunHeight(unix, here.lat, here.lon));
+    var h = Math.round(lightHeight(here, unix, now));
     return text + ", the Sun " + (h === 0 ? "on the horizon" : Math.abs(h) + "° " + (h > 0 ? "up" : "down"));
 }
 
@@ -264,6 +318,17 @@ function sunHeight(unix, lat, lon) {
     var ra = Math.atan2(Math.cos(tilt) * Math.sin(along), Math.cos(along));
     var hour = (18.697374558 + 24.06570982441908 * n) * 15 * r + lon * r - ra;
     return Math.asin(Math.sin(lat * r) * Math.sin(dec) + Math.cos(lat * r) * Math.cos(dec) * Math.cos(hour)) / r;
+}
+
+// The Sun's height over the place in view, on any world: elsewhere from where
+// the Sun stood over that world at `now` and how fast it wanders.
+function lightHeight(here, unix, now) {
+    if (!here.body)
+        return sunHeight(unix, here.lat, here.lon);
+    var r = Math.PI / 180;
+    var turn = here.lon - here.sun_lon - here.sun_drift_deg_h * (unix - now) / 3600;
+    return Math.asin(Math.max(-1, Math.min(1, Math.sin(here.lat * r) * Math.sin(here.sun_lat * r)
+        + Math.cos(here.lat * r) * Math.cos(here.sun_lat * r) * Math.cos(turn * r)))) / r;
 }
 
 // The colour of the light by the Sun's height: night, the three twilights,

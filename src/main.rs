@@ -29,6 +29,7 @@ mod events;
 mod ground_today;
 mod earthvt;
 mod ipc;
+mod landmarks;
 mod orbit;
 mod packed_file;
 mod packs;
@@ -130,7 +131,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "camera" => {
             let rest = args.collect::<Vec<_>>();
             if rest.is_empty() {
-                return Err("usage: earth-native camera {live|globe|next|aurora|zoom in|zoom out|reset|iss HEADING PITCH|auto FOV|pov LAT LON ALT_KM HEADING PITCH|auto [FOV]|moon [YAW PITCH MOON_RADII]|artemis [earth] [HEADING PITCH FOV]|YAW PITCH DISTANCE}".into());
+                return Err("usage: earth-native camera {live|orbit|globe|next|aurora|zoom in|zoom out|reset|iss HEADING PITCH|auto FOV|pov LAT LON ALT_KM HEADING PITCH|auto [FOV]|moon [YAW PITCH MOON_RADII]|artemis [earth] [HEADING PITCH FOV]|YAW PITCH DISTANCE}".into());
             }
             let mut fields = rest.clone();
             // The field of view is optional on the command line.
@@ -274,7 +275,8 @@ earth-native: the live Earth, and every other world, as the desktop background
   status                       what is shown, frame rate, age of the data
   control [MONITOR]            take a monitor: drag, scroll, W/A/S/D, C, Esc to leave
   body NAME [instant]          fly to a planet, moon, dwarf planet or the Sun
-  camera live | globe | next   the ISS window, the whole globe, or the other one
+  camera live                  the ISS window at the Earth, from any world
+  camera orbit | globe | next  low over the world shown, all of it, or the other one
   camera aurora | moon | artemis | reset | zoom in | zoom out
   camera iss HEADING PITCH|auto [FOV]
   camera pov LAT LON ALT_KM HEADING PITCH|auto [FOV]

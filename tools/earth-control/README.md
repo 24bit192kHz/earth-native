@@ -6,15 +6,15 @@ The control panel of earth-native, for [Quickshell](https://quickshell.org) on a
 
 It is written on the picture and has no windows or cards. What it says:
 
-- **Where** (left): the place below you, its time of day and the Sun's height, and how you are looking. Away
-  from the Earth: the world, its distance and its sunlight.
+- **Where** (left): the place below you, on whatever world, its time of day and the Sun's height, and how you are looking.
 - **When** (middle): the moment shown. Pick a date, go an hour back or ahead, let time run, or go back to now.
-- **Where else** (right): the worlds in their order from the Sun, each in the colour measured of it; the view; the
-  look; and the next eclipse worth watching.
+- **Where else** (right): the worlds in their order from the Sun, each in the colour measured of it; the moons of the
+  one you are at; its views, from low orbit or whole; the look; and the next eclipse worth watching.
 - **The ribbon** (bottom): two days of light at this place, from the Sun's height there: night, dawn, day, dusk. Drag it to
   move through time, scroll for an hour, click a mark to watch that eclipse.
 
-**Search** finds places, worlds, eclipses and dates. **Keys** lists every key and gesture.
+**Search** begins with the world you are at: its views, its places, its moons. It finds places on every world, worlds,
+eclipses and dates. **Keys** lists every key and gesture.
 
 ## Install
 

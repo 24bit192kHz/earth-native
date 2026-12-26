@@ -65,7 +65,7 @@ if ! "$python" -c 'import numpy' >/dev/null 2>&1; then
 else
   (cd pipeline && "$python" -B -m unittest test_data_pipeline test_body_maps test_ephemeris_kit \
     test_moon_kit test_saturn_rings test_fetch_bounds test_vegetation_climatology test_surface_state test_unreal_pack \
-    test_planet_kit test_tileable_clouds)
+    test_planet_kit test_tileable_clouds test_landmarks)
 fi
 
 echo "check: all passed"

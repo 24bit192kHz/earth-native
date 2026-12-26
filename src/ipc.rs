@@ -28,10 +28,15 @@ pub enum Request {
     /// Query or switch Earth realism mode (`live`, `unreal`/`max`, `toggle`).
     Clouds { look: Option<String> },
     Camera { yaw: String, pitch: String, distance: String },
-    CameraLive,
-    /// The far globe view centred under the ISS.
-    CameraGlobe,
-    /// Switch between the ISS window view and the globe view.
+    /// The Earth from the ISS. (`instant`: at once, for scripts and tests; the
+    /// camera flies to a view otherwise.)
+    CameraLive { instant: bool },
+    /// The view the ISS has, at the world the wallpaper is at: from a low
+    /// orbit of it (at the Earth, from the ISS).
+    CameraOrbit { instant: bool },
+    /// The whole globe of that world (the Earth's stays under the ISS).
+    CameraGlobe { instant: bool },
+    /// Switch between those two.
     CameraNext,
     /// Zoom in (positive) or out by lens/orbit steps.
     CameraZoom { steps: i32 },
@@ -47,8 +52,8 @@ pub enum Request {
     CameraPov { latitude: String, longitude: String, altitude: String, heading: String, pitch: String, fov: String },
     /// Orbit the Moon: none for the Artemis II closest-approach view, or
     /// yaw and pitch (degrees, yaw 0 on the far side facing the Earth) and
-    /// the distance from its centre in lunar radii.
-    CameraMoon { pose: Option<[String; 3]> },
+    /// the distance from its centre in lunar radii (at once).
+    CameraMoon { pose: Option<[String; 3]>, instant: bool },
     /// Aboard Orion on Artemis II's flown path, looking at the Moon (or,
     /// `earth`, at the Earth): optionally heading and pitch from it and the
     /// horizontal field of view.
@@ -67,6 +72,10 @@ pub enum Request {
     TimeLive,
 }
 
+fn at_once(instant: bool) -> &'static str {
+    if instant { " instant" } else { "" }
+}
+
 impl Request {
     pub fn encode(&self) -> String {
         match self {
@@ -77,8 +86,9 @@ impl Request {
             Self::Clouds { look: None } => "clouds\n".to_owned(),
             Self::Clouds { look: Some(look) } => format!("clouds {look}\n"),
             Self::Camera { yaw, pitch, distance } => format!("camera {yaw} {pitch} {distance}\n"),
-            Self::CameraLive => "camera live\n".to_owned(),
-            Self::CameraGlobe => "camera globe\n".to_owned(),
+            Self::CameraLive { instant } => format!("camera live{}\n", at_once(*instant)),
+            Self::CameraOrbit { instant } => format!("camera orbit{}\n", at_once(*instant)),
+            Self::CameraGlobe { instant } => format!("camera globe{}\n", at_once(*instant)),
             Self::CameraNext => "camera next\n".to_owned(),
             Self::CameraZoom { steps } => format!("camera zoom {}\n", if *steps > 0 { "in" } else { "out" }),
             Self::CameraReset => "camera reset\n".to_owned(),
@@ -86,13 +96,13 @@ impl Request {
             Self::CameraIss { heading, pitch, fov } => format!("camera iss {heading} {pitch} {fov}\n"),
             Self::CameraPov { latitude, longitude, altitude, heading, pitch, fov } =>
                 format!("camera pov {latitude} {longitude} {altitude} {heading} {pitch} {fov}\n"),
-            Self::CameraMoon { pose: None } => "camera moon\n".to_owned(),
-            Self::CameraMoon { pose: Some([yaw, pitch, distance]) } => format!("camera moon {yaw} {pitch} {distance}\n"),
+            Self::CameraMoon { pose: None, instant } => format!("camera moon{}\n", at_once(*instant)),
+            Self::CameraMoon { pose: Some([yaw, pitch, distance]), .. } => format!("camera moon {yaw} {pitch} {distance}\n"),
             Self::CameraArtemis { earth, look } => format!("camera artemis{}{}\n", if *earth { " earth" } else { "" },
                 look.as_ref().map_or_else(String::new, |[heading, pitch, fov]| format!(" {heading} {pitch} {fov}"))),
             Self::Stop => "stop\n".to_owned(),
             Self::Control { monitor } => format!("control {monitor}\n"),
-            Self::Body { body, instant } => format!("body {body}{}\n", if *instant { " instant" } else { "" }),
+            Self::Body { body, instant } => format!("body {body}{}\n", at_once(*instant)),
             Self::CelestialShow => "celestial show\n".to_owned(),
             Self::CelestialFreeze => "celestial freeze\n".to_owned(),
             Self::CelestialSun { yaw, pitch } => format!("celestial sun {yaw} {pitch}\n"),
@@ -115,8 +125,12 @@ impl Request {
             ["weather", "reload"] => Ok(Self::WeatherReload),
             ["clouds"] => Ok(Self::Clouds { look: None }),
             ["clouds", look] if !look.is_empty() => Ok(Self::Clouds { look: Some((*look).to_owned()) }),
-            ["camera", "live"] => Ok(Self::CameraLive),
-            ["camera", "globe"] => Ok(Self::CameraGlobe),
+            ["camera", "live"] => Ok(Self::CameraLive { instant: false }),
+            ["camera", "live", "instant"] => Ok(Self::CameraLive { instant: true }),
+            ["camera", "orbit"] => Ok(Self::CameraOrbit { instant: false }),
+            ["camera", "orbit", "instant"] => Ok(Self::CameraOrbit { instant: true }),
+            ["camera", "globe"] => Ok(Self::CameraGlobe { instant: false }),
+            ["camera", "globe", "instant"] => Ok(Self::CameraGlobe { instant: true }),
             ["camera", "next"] => Ok(Self::CameraNext),
             ["camera", "zoom", "in"] => Ok(Self::CameraZoom { steps: 1 }),
             ["camera", "zoom", "out"] => Ok(Self::CameraZoom { steps: -1 }),
@@ -129,9 +143,11 @@ impl Request {
                 latitude: (*latitude).to_owned(), longitude: (*longitude).to_owned(), altitude: (*altitude).to_owned(),
                 heading: (*heading).to_owned(), pitch: (*pitch).to_owned(), fov: (*fov).to_owned(),
             }),
-            ["camera", "moon"] => Ok(Self::CameraMoon { pose: None }),
+            ["camera", "moon"] => Ok(Self::CameraMoon { pose: None, instant: false }),
+            ["camera", "moon", "instant"] => Ok(Self::CameraMoon { pose: None, instant: true }),
             ["camera", "moon", yaw, pitch, distance] => Ok(Self::CameraMoon {
                 pose: Some([(*yaw).to_owned(), (*pitch).to_owned(), (*distance).to_owned()]),
+                instant: true,
             }),
             ["camera", "artemis"] => Ok(Self::CameraArtemis { earth: false, look: None }),
             ["camera", "artemis", "earth"] => Ok(Self::CameraArtemis { earth: true, look: None }),
@@ -174,7 +190,7 @@ impl Request {
                 seconds: seconds.parse().map_err(|_| "Unix seconds must be an i64")?,
             }),
             ["time", "live"] => Ok(Self::TimeLive),
-            _ => Err("expected: status | stop | capture_frame | clouds [live|unreal|max|toggle] | camera {live|globe|next|aurora|zoom in|zoom out|reset|iss HEADING PITCH FOV|pov LAT LON ALT_KM HEADING PITCH FOV|moon [YAW PITCH MOON_RADII]|artemis [earth] [HEADING PITCH FOV]|YAW PITCH DISTANCE} | control <monitor> | body {earth|moon|mercury|venus|mars|jupiter|saturn|uranus|neptune} [instant] | celestial {show|freeze|sun|moon|live} | time {show|unix SECONDS|live}"),
+            _ => Err("expected: status | stop | capture_frame | clouds [live|unreal|max|toggle] | camera {live [instant]|orbit [instant]|globe [instant]|next|aurora|zoom in|zoom out|reset|iss HEADING PITCH FOV|pov LAT LON ALT_KM HEADING PITCH FOV|moon [instant]|moon YAW PITCH MOON_RADII|artemis [earth] [HEADING PITCH FOV]|YAW PITCH DISTANCE} | control <monitor> | body NAME [instant] | celestial {show|freeze|sun|moon|live} | time {show|unix SECONDS|live}"),
         }
     }
 }

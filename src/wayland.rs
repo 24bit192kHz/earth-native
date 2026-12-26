@@ -34,6 +34,7 @@ use crate::{
     },
     debug_scenes::{self, DebugScene},
     ipc,
+    body::Body,
     orbit::{unix_utc_timestamp, IssTracker},
     vulkan::{FrameUniforms, LogicalRect, OutputView, Renderer, RendererResult},
 };
@@ -43,13 +44,18 @@ pub mod win32;
 #[cfg(unix)]
 pub mod x11;
 mod control;
+mod glide;
+mod ground;
 #[cfg_attr(windows, path = "wayland/hypr_ipc_none.rs")]
 mod hypr_ipc;
 mod layer_fade;
+mod low_orbit;
+mod moves;
 mod pace;
 #[cfg(unix)]
 mod shell;
 mod smooth;
+mod space;
 mod travel;
 mod visibility;
 
@@ -83,6 +89,13 @@ const FLY_BOOST: f32 = 4.0;
 const FLY_ORBIT_AXIS: f32 = 2.5;
 const INTERACTIVE_FRAME_RATE: u32 = 30;
 const DEBUG_FRAME_RATE: u32 = 10;
+/// A move of the camera has this much of the GPU's time while it lasts.
+const GLIDE_GPU_SHARE: f32 = 0.9;
+/// In a low orbit of another world the ground moves on by at most this much
+/// a frame (px), at up to this rate, in at most this much of the GPU's time.
+const LOW_ORBIT_STEP_PX: f32 = 0.67;
+const LOW_ORBIT_MAX_FRAME_RATE: f32 = 40.0;
+const LOW_ORBIT_GPU_SHARE: f32 = 0.35;
 const INTERACTIVE_GRACE: Duration = Duration::from_secs(2);
 // Motion-adaptive idle (knob 5): skip presents while the accumulated
 // projected drift since the last present stays sub-pixel. Structural changes
@@ -157,6 +170,9 @@ struct ViewSample {
     pose: CameraPose,
     tan_half_fov_x: f32,
     tan_half_fov_y: f32,
+    /// From the camera to the Moon's centre (scene units) where that is
+    /// known better than from its place about the Earth: near the Moon.
+    to_moon: Option<Vec3>,
 }
 
 /// Where the point view `a` shows at canvas NDC `ndc` (y up) appears in view
@@ -327,8 +343,11 @@ pub enum ViewMode {
     Onboard,
     /// The whole globe from far away, centred under the ISS.
     Globe,
-    /// A fixed onboard-style viewpoint (tests and aimed captures).
+    /// A fixed onboard-style viewpoint over a place of the world
+    /// (`NativeApp::world`) one is at.
     FixedPov { latitude: f32, longitude: f32, altitude_km: f32 },
+    /// The view the ISS has, at another world: from a low orbit of it.
+    LowOrbit,
     /// Orbiting the Moon (drag, zoom), in a frame that keeps the Earth where
     /// it is: by default on the far side 8 282 km from its centre, the Earth
     /// setting behind its limb, as Artemis II saw it.
@@ -443,8 +462,13 @@ pub struct NativeApp {
     /// returns to live time.
     artemis_moved_time: bool,
     fixed_camera: bool,
+    /// The world the view is of. (The renderer draws its scene: the Earth's
+    /// for the Moon too, and during a flight that of the nearer world.)
+    world: Body,
     /// What the live view shows; `camera` over IPC switches it.
     view_mode: ViewMode,
+    /// The orbit of `ViewMode::LowOrbit`.
+    low_orbit: Option<low_orbit::LowOrbit>,
     /// The close view C left for the wide one, which C returns to.
     view_before_globe: Option<ViewMode>,
     pov_look: PovLook,
@@ -471,10 +495,11 @@ pub struct NativeApp {
     /// A camera flight or a globe turn in progress (control.rs).
     flight: Option<control::Flight>,
     globe_turn: Option<control::GlobeTurn>,
-    /// A flight from one body to another (travel.rs).
-    body_flight: Option<travel::BodyFlight>,
-    /// The last frame's camera pose (scene frame of the drawn body).
-    last_pose: Option<CameraPose>,
+    /// The move to the view set up, while it lasts (moves.rs).
+    glide: Option<moves::Gliding>,
+    /// The sky at the second going on and the next, where it is followed
+    /// between them (`follow_sky`).
+    sky: Option<(CelestialState, CelestialState)>,
     /// Place names for search, fly-to and "what is here" (places.rs).
     gazetteer: Option<crate::places::Gazetteer>,
     /// The gazetteer while it loads on its own thread (0.3 s at start).
@@ -500,6 +525,7 @@ pub struct NativeApp {
     // frame the skip threshold measures against. `idle_interval` arms the
     // event-loop timer to the predicted threshold crossing so wakeups also
     // drop with presents.
+    // Both views as over the world's own ground (ground.rs).
     presented_view: Option<ViewSample>,
     presented_sun: [f32; 3],
     presented_moon: [f32; 3],
@@ -602,7 +628,9 @@ impl NativeApp {
             artemis_at_earth: false,
             artemis_moved_time: false,
             fixed_camera: false,
+            world: Body::Earth,
             view_mode: ViewMode::Onboard,
+            low_orbit: None,
             view_before_globe: None,
             pov_look: PovLook::default(),
             pov_auto_pitch: 0.0,
@@ -634,8 +662,8 @@ impl NativeApp {
             time: control::TimeControl::live(),
             flight: None,
             globe_turn: None,
-            body_flight: None,
-            last_pose: None,
+            glide: None,
+            sky: None,
             gazetteer: None,
             gazetteer_loading: Some(control::load_gazetteer_in_background()),
             weather_sample: None,
@@ -755,13 +783,15 @@ impl NativeApp {
             return wait.clamp(Duration::from_millis(5), visibility::REFRESH);
         } else if self.debug_mode {
             return frame_interval(DEBUG_FRAME_RATE);
+        } else if self.glide.is_some() {
+            return frame_interval(motion_frame_rate(f32::MAX, self.affordable_rate(GLIDE_GPU_SHARE)).max(INTERACTIVE_FRAME_RATE));
         } else if self.is_interactive(now) {
             // (Before `smooth`: what is steered is drawn in full, and under
             // cover it draws nothing, so its schedule would stand still.)
             frame_interval(INTERACTIVE_FRAME_RATE)
         } else if let Some(wait) = self.smooth.wait(now) {
             return wait;
-        } else if self.riding_iss() {
+        } else if self.riding() {
             frame_interval(ONBOARD_FRAME_RATE)
         } else if self.time.is_running() {
             frame_interval(INTERACTIVE_FRAME_RATE)
@@ -801,24 +831,38 @@ impl NativeApp {
     /// The cadence the picture's own motion asks for (0: the mode's rate
     /// suffices), within MOTION_GPU_SHARE of the last frame's GPU time.
     fn motion_frame_rate(&self) -> u32 {
+        if self.view_mode == ViewMode::LowOrbit {
+            // As smooth as the ground goes by: finer steps than elsewhere.
+            let affordable = self.affordable_rate(LOW_ORBIT_GPU_SHARE).min(LOW_ORBIT_MAX_FRAME_RATE);
+            return held_motion_frame_rate(self.motion_rung, self.motion_rate_px_per_s * (MOTION_STEP_PX / LOW_ORBIT_STEP_PX), affordable);
+        }
+        held_motion_frame_rate(self.motion_rung, self.motion_rate_px_per_s, self.affordable_rate(MOTION_GPU_SHARE))
+    }
+
+    /// The frames a second that take `share` of the GPU's time.
+    fn affordable_rate(&self, share: f32) -> f32 {
         let gpu_ms = self.renderer.last_gpu_ms();
-        let affordable = if gpu_ms > 0.0 { MOTION_GPU_SHARE * 1000.0 / gpu_ms } else { f32::INFINITY };
-        held_motion_frame_rate(self.motion_rung, self.motion_rate_px_per_s, affordable)
+        if gpu_ms > 0.0 { share * 1000.0 / gpu_ms } else { f32::INFINITY }
     }
 
     fn riding_iss(&self) -> bool {
-        !self.debug_mode && !self.fixed_camera && self.view_mode == ViewMode::Onboard
-            && self.renderer.body() == crate::body::Body::Earth
+        !self.debug_mode && !self.fixed_camera && self.view_mode == ViewMode::Onboard && self.world == Body::Earth
     }
 
+    /// Aboard something that flies on by itself, here or at another world.
+    fn riding(&self) -> bool {
+        self.riding_iss() || (self.view_mode == ViewMode::LowOrbit && self.pov_active())
+    }
+
+    /// Looking out of a window: turning looks around, WASD flies.
     fn pov_active(&self) -> bool {
-        !self.debug_mode && !self.fixed_camera && self.renderer.body() == crate::body::Body::Earth
-            && matches!(self.view_mode, ViewMode::Onboard | ViewMode::FixedPov { .. })
+        !self.debug_mode && !self.fixed_camera && self.pov_active_view()
     }
 
-    /// The onboard pose for this instant, or None to use the orbit camera.
+    /// The pose over the Earth for this instant (aboard the ISS or over a
+    /// place), or None in every other view.
     fn onboard_pose(&mut self, seconds: i64, microseconds: i32, projection: &CachedProjection) -> Option<(CameraPose, f32)> {
-        if !self.pov_active() {
+        if !self.pov_active() || self.world != Body::Earth {
             return None;
         }
         let (position, reference, altitude_km) = match self.view_mode {
@@ -839,10 +883,17 @@ impl NativeApp {
                 );
                 (position, north, f64::from(altitude_km))
             }
-            ViewMode::Globe | ViewMode::Moon | ViewMode::Artemis => return None,
+            ViewMode::Globe | ViewMode::LowOrbit | ViewMode::Moon | ViewMode::Artemis => return None,
         };
         let zoom = self.pov_zoom(projection);
-        let pitch = match self.pov_look.pitch_degrees {
+        let pitch = self.pov_pitch(altitude_km, zoom, projection);
+        Some((pov_pose(position, reference, self.pov_look.heading_degrees, pitch), zoom))
+    }
+
+    /// How far down the window view looks; framing the horizon by itself
+    /// ("auto"), from `altitude_km` over the Earth (or as high for its size).
+    fn pov_pitch(&mut self, altitude_km: f64, zoom: f32, projection: &CachedProjection) -> f32 {
+        match self.pov_look.pitch_degrees {
             Some(pitch) => pitch,
             None => {
                 // Horizon ~20 % below the top of the focus monitor.
@@ -850,8 +901,7 @@ impl NativeApp {
                 self.pov_auto_pitch = horizon_dip_degrees(altitude_km) + (0.6 * tan_half_y).atan().to_degrees();
                 self.pov_auto_pitch
             }
-        };
-        Some((pov_pose(position, reference, self.pov_look.heading_degrees, pitch), zoom))
+        }
     }
 
     /// The Moon's centre (scene units) and the frame the Moon view orbits
@@ -871,9 +921,10 @@ impl NativeApp {
         (centre, [x, z.cross(x), z])
     }
 
-    /// The pose of the Moon and Artemis views, None in every other view.
-    fn space_pose(&mut self, seconds: i64, microseconds: i32, projection: &CachedProjection) -> Option<(CameraPose, f32)> {
-        if self.debug_mode || self.fixed_camera || self.renderer.body() != crate::body::Body::Earth {
+    /// The pose of the Moon and Artemis views (and the Moon's place from the
+    /// camera), None in every other view.
+    fn space_pose(&mut self, seconds: i64, microseconds: i32, projection: &CachedProjection) -> Option<(CameraPose, f32, Option<Vec3>)> {
+        if self.debug_mode || self.fixed_camera {
             return None;
         }
         match self.view_mode {
@@ -881,12 +932,13 @@ impl NativeApp {
                 let (centre, [x, y, z]) = self.moon_frame();
                 let local = self.moon_camera.pose();
                 let to_world = |v: Vec3| x * v.x + y * v.y + z * v.z;
+                let from_centre = to_world(local.position);
                 Some((CameraPose {
-                    position: centre + to_world(local.position),
+                    position: centre + from_centre,
                     forward: to_world(local.forward),
                     right: to_world(local.right),
                     up: to_world(local.up),
-                }, 1.0))
+                }, 1.0, Some(from_centre * -1.0)))
             }
             ViewMode::Artemis => {
                 let unix = seconds as f64 + f64::from(microseconds) * 1.0e-6;
@@ -914,41 +966,33 @@ impl NativeApp {
                 let focus_fraction = (projection.focus_size.x / projection.bounds.size.x).max(1.0e-3);
                 let wanted = (self.artemis_look.fov_degrees.clamp(ARTEMIS_MIN_FOV_DEGREES, POV_MAX_FOV_DEGREES).to_radians() * 0.5).tan();
                 let zoom = wanted / (projection.params.tan_half_fov_x * focus_fraction).max(1.0e-6);
-                Some((CameraPose { position, forward, right, up }, zoom))
+                Some((CameraPose { position, forward, right, up }, zoom, None))
             }
             _ => None,
         }
     }
 
     /// Switch to the Moon view; `pose` is (yaw, pitch, distance in lunar
-    /// radii), None for the Artemis closest-approach default.
-    fn enter_moon_view(&mut self, pose: Option<[f32; 3]>) {
+    /// radii; at once), None for the Artemis closest-approach default.
+    fn enter_moon_view(&mut self, pose: Option<[f32; 3]>, instant: bool) {
+        let left = if instant || pose.is_some() { None } else { self.leave() };
         self.leave_artemis_time();
-        if self.renderer.body() != crate::body::Body::Earth {
-            self.renderer.set_body(crate::body::Body::Earth);
-        }
+        self.world = Body::Moon;
+        self.low_orbit = None;
+        self.view_before_globe = None;
         self.fixed_camera = false;
-        self.flight = None;
-        self.globe_turn = None;
         self.view_mode = ViewMode::Moon;
-        match pose {
-            Some([yaw, pitch, distance]) => {
-                self.moon_camera.set_orbit_angles(yaw, pitch);
-                self.moon_camera.set_distance_scale_immediate(distance);
-            }
-            None => self.moon_camera = moon_orbit_camera(),
+        self.moon_camera = moon_orbit_camera();
+        if let Some([yaw, pitch, distance]) = pose {
+            self.moon_camera.set_orbit_angles(yaw, pitch);
+            self.moon_camera.set_distance_scale_immediate(distance);
         }
-        self.renderer.snap_exposure();
-        self.mark_interactive();
-        self.dirty = true;
+        self.come_from(left);
     }
 
     /// Switch to the Artemis view. Outside the flown span the clock jumps to
     /// the Earthset photograph (22:41 UTC, 6 April 2026) and runs from there.
     fn enter_artemis_view(&mut self, at_earth: bool, look: Option<PovLook>) -> String {
-        if self.renderer.body() != crate::body::Body::Earth {
-            self.renderer.set_body(crate::body::Body::Earth);
-        }
         let now = Instant::now();
         let wall = unix_utc_timestamp(SystemTime::now()).unwrap_or((0, 0));
         let (seconds, microseconds) = self.time.timestamp(now, wall);
@@ -959,15 +1003,15 @@ impl NativeApp {
             self.update_celestial_state(crate::artemis::EARTHSET_UNIX);
             self.artemis_moved_time = true;
         }
+        self.world = Body::Moon;
+        self.low_orbit = None;
+        self.view_before_globe = None;
         self.fixed_camera = false;
-        self.flight = None;
-        self.globe_turn = None;
         self.view_mode = ViewMode::Artemis;
         self.artemis_look = look.unwrap_or_else(artemis_default_look);
         self.artemis_at_earth = at_earth;
-        self.renderer.snap_exposure();
-        self.mark_interactive();
-        self.dirty = true;
+        // Another day than the one on screen: a cut.
+        self.come_from(None);
         "ok camera=artemis".into()
     }
 
@@ -1162,8 +1206,7 @@ impl NativeApp {
             self.turn_artemis(self.keyboard_yaw * degrees, self.keyboard_pitch * degrees);
         }
 
-        if !self.debug_mode && !self.fixed_camera && self.view_mode == ViewMode::Globe
-            && self.renderer.body() == crate::body::Body::Earth {
+        if !self.debug_mode && !self.fixed_camera && self.view_mode == ViewMode::Globe && self.world == Body::Earth {
             if let Some(direction) = self
                 .iss
                 .update_unix_utc(active_seconds, active_microseconds)
@@ -1194,36 +1237,6 @@ impl NativeApp {
         self.cached_projection.clone()
     }
 
-    /// Where the camera is at a moment of the scene's time, and its lens.
-    fn view_at(&mut self, now: Instant, seconds: i64, microseconds: i32, cached: &CachedProjection) -> ViewSample {
-        let pose = match self.advance_body_flight(now) {
-            Some(pose) => Some((pose, 1.0)),
-            None => match self.space_pose(seconds, microseconds, cached) {
-                Some(pose) => Some(pose),
-                None => self.onboard_pose(seconds, microseconds, cached),
-            },
-        };
-        let orbit_pose = if self.renderer.body() == crate::body::Body::Earth || self.debug_mode {
-            self.camera.pose()
-        } else {
-            self.planet_pose(self.camera.pose())
-        };
-        let view = match pose {
-            Some((pose, zoom)) => ViewSample {
-                pose,
-                tan_half_fov_x: cached.params.tan_half_fov_x * zoom,
-                tan_half_fov_y: cached.params.tan_half_fov_y * zoom,
-            },
-            None => ViewSample {
-                pose: orbit_pose,
-                tan_half_fov_x: cached.params.tan_half_fov_x,
-                tan_half_fov_y: cached.params.tan_half_fov_y,
-            },
-        };
-        self.last_pose = Some(view.pose);
-        view
-    }
-
     /// Draws the scene as it is now on every output and shows it at once: the
     /// way of every view that is steered, flown, on another body or not in
     /// step with the clock.
@@ -1235,8 +1248,9 @@ impl NativeApp {
         microseconds: i32,
         cached: &CachedProjection,
     ) -> RendererResult<()> {
-        self.update_celestial_state(seconds);
+        self.follow_sky(seconds, microseconds);
         let view = self.view_at(now, seconds, microseconds, cached);
+        let over_ground = ground::Ground::of(&self.celestial_state, self.world).from_scene(&self.celestial_state, self.renderer.body(), &view);
         let uncovered = std::mem::take(&mut self.uncovered);
 
         // Motion-adaptive idle: continuous drift (easing, ISS, celestial) no
@@ -1251,11 +1265,11 @@ impl NativeApp {
                 return Ok(());
             }
         } else {
-            let motion_px = self.sample_motion(now, &view, cached);
+            let motion_px = self.sample_motion(now, &over_ground, cached);
             self.motion_rung = self.motion_frame_rate();
             if !self.dirty
                 && !uncovered
-                && !self.riding_iss()
+                && !self.riding()
                 && !(self.time.is_live() && self.renderer.has_weather_animation())
                 && !self.time.is_running()
                 && !self.is_interactive(now)
@@ -1300,11 +1314,11 @@ impl NativeApp {
         self.renderer_clean = !still_dirty;
         // The frame on screen now matches the current vectors: rebase the
         // motion gate here (and only here) so skipped drift never compounds.
-        self.presented_view = Some(view);
+        self.presented_view = Some(over_ground);
         let (sun_now, moon_now) = self.effective_celestial();
         self.presented_sun = sun_now;
         self.presented_moon = moon_now;
-        self.prev_view = Some(view);
+        self.prev_view = Some(over_ground);
         self.prev_sun = sun_now;
         self.prev_moon = moon_now;
         self.prev_sample_at = Some(render_started);
@@ -1377,6 +1391,11 @@ impl NativeApp {
             )
         };
         let pose = view.pose;
+        let camera_km = travel::camera_j2000_km(&celestial, body, pose.position);
+        // In a flight, the world it goes to (its map is read on the way) and
+        // the one left.
+        let near = self.glide.as_ref().map(|gliding| gliding.worlds());
+        let globes = travel::globes(&celestial, body, near.as_ref().map_or(&[], |near| near), self.glide.as_ref().map(|gliding| gliding.to()), camera_km);
         // The other planets (and away from the Earth, the Earth and the
         // Moon) where the camera sees them.
         let (body_points, body_point_count) = if self.debug_mode {
@@ -1384,7 +1403,9 @@ impl NativeApp {
         } else {
             let forward_f32 = [pose.forward.x, pose.forward.y, pose.forward.z];
             let pixel_angle = 2.0 * f64::from(view.tan_half_fov_x) / f64::from(bounds.size.x.max(1.0));
-            let hit = self.cached_body_points.as_ref().filter(|c| {
+            // (Kept for a second over the Earth, which the others hardly
+            // move for; about another world its moons go by.)
+            let hit = self.cached_body_points.as_ref().filter(|c| self.sky.is_none() && {
                 c.unix_seconds == celestial.unix_seconds
                     && c.body == body
                     && (c.forward[0] * forward_f32[0] + c.forward[1] * forward_f32[1] + c.forward[2] * forward_f32[2]) > 0.999
@@ -1397,7 +1418,7 @@ impl NativeApp {
                 // projection centre when the focus monitor is off-centre.
                 let half_diagonal = 1.0 / (1.0 + 4.0 * f64::from(view.tan_half_fov_x).powi(2) + 4.0 * f64::from(view.tan_half_fov_y).powi(2)).sqrt();
                 let forward = [f64::from(pose.forward.x), f64::from(pose.forward.y), f64::from(pose.forward.z)];
-                let (pts, count) = travel::body_points(&celestial, body, travel::camera_j2000_km(&celestial, body, pose.position), pixel_angle, (forward, half_diagonal));
+                let (pts, count) = travel::body_points(&celestial, body, &globes, camera_km, pixel_angle, (forward, half_diagonal));
                 self.cached_body_points = Some(CachedBodyPoints {
                     unix_seconds: celestial.unix_seconds,
                     body,
@@ -1409,10 +1430,10 @@ impl NativeApp {
                 (pts, count)
             }
         };
-        let (drawn_body, companion) = if body == crate::body::Body::Earth {
-            (crate::vulkan::DrawnBody::default(), crate::vulkan::Companion::default())
+        let drawn_body = if body == crate::body::Body::Earth {
+            crate::vulkan::DrawnBody::default()
         } else {
-            travel::scene_bodies(&celestial, body, travel::camera_j2000_km(&celestial, body, pose.position))
+            travel::body_look(&celestial, body)
         };
         let projection = ProjectionParameters {
             tan_half_fov_x: view.tan_half_fov_x,
@@ -1461,6 +1482,7 @@ impl NativeApp {
             },
             sun_direction,
             moon_direction,
+            to_moon: view.to_moon.filter(|_| body == Body::Earth).map(|to_moon| [to_moon.x, to_moon.y, to_moon.z]),
             sun_distance_earth_radii,
             moon_distance_earth_radii,
             sun_radius_earth_radii: (SUN_RADIUS_KM / EARTH_EQUATORIAL_RADIUS_KM) as f32,
@@ -1484,7 +1506,7 @@ impl NativeApp {
             body_points,
             body_point_count,
             drawn_body,
-            companion,
+            globes,
         }
     }
 
@@ -1642,14 +1664,6 @@ impl NativeApp {
     }
 
     pub fn handle_socket_request(&mut self, request: ipc::Request) -> String {
-        // A camera command takes over from a flight between bodies.
-        if matches!(request, ipc::Request::Camera { .. } | ipc::Request::CameraLive | ipc::Request::CameraGlobe
-            | ipc::Request::CameraNext | ipc::Request::CameraReset | ipc::Request::CameraAurora
-            | ipc::Request::CameraIss { .. } | ipc::Request::CameraPov { .. } | ipc::Request::CameraMoon { .. }
-            | ipc::Request::CameraArtemis { .. }) && self.body_flight.take().is_some()
-        {
-            self.renderer.set_deep_space(false);
-        }
         match request {
             ipc::Request::Json(line) => match serde_json::from_str::<serde_json::Value>(&line) {
                 Ok(request) => self.handle_json(&request).to_string(),
@@ -1664,15 +1678,21 @@ impl NativeApp {
                     return "error camera requires finite degrees, pitch [-89,89], and valid zoom distance".into();
                 }
                 if self.debug_mode { return "error camera setter requires normal mode".into(); }
+                self.leave_artemis_time();
+                if self.world == Body::Moon {
+                    self.world = Body::Earth;
+                }
+                self.low_orbit = None;
+                self.view_before_globe = None;
                 self.fixed_camera = true;
-                self.renderer.snap_exposure();
+                self.view_mode = ViewMode::Globe;
                 self.camera.set_base_orbit_direction(Vec3::X);
                 self.camera.set_orbit_angles(values[0], values[1]);
                 self.camera.set_distance_scale_immediate(values[2]);
-                self.dirty = true;
+                self.come_from(None);
                 "ok camera=fixed".into()
             }
-            ipc::Request::CameraMoon { pose } => {
+            ipc::Request::CameraMoon { pose, instant } => {
                 if self.debug_mode { return "error camera setter requires normal mode".into(); }
                 let pose = match pose {
                     None => None,
@@ -1686,7 +1706,7 @@ impl NativeApp {
                         Some(values)
                     }
                 };
-                self.enter_moon_view(pose);
+                self.enter_moon_view(pose, instant);
                 "ok camera=moon".into()
             }
             ipc::Request::CameraArtemis { earth, look } => {
@@ -1704,26 +1724,23 @@ impl NativeApp {
                 };
                 self.enter_artemis_view(earth, look)
             }
-            ipc::Request::CameraLive => {
-                self.leave_artemis_time();
-                self.fixed_camera = false;
-                self.view_mode = ViewMode::Onboard;
-                self.pov_look = PovLook::default();
-                self.renderer.snap_exposure();
-                self.dirty = true;
+            ipc::Request::CameraLive { instant } => {
+                if self.debug_mode { return "error camera setter requires normal mode".into(); }
+                self.go_to_orbit(Some(Body::Earth), instant);
                 "ok camera=live view=iss".into()
             }
-            ipc::Request::CameraGlobe => {
-                self.leave_artemis_time();
-                self.fixed_camera = false;
-                self.view_mode = ViewMode::Globe;
-                self.renderer.snap_exposure();
-                self.dirty = true;
-                "ok camera=live view=globe".into()
+            ipc::Request::CameraOrbit { instant } => {
+                if self.debug_mode { return "error camera setter requires normal mode".into(); }
+                self.go_to_orbit(None, instant)
+            }
+            ipc::Request::CameraGlobe { instant } => {
+                if self.debug_mode { return "error camera setter requires normal mode".into(); }
+                self.enter_globe(instant);
+                format!("ok camera=live view=globe body={}", self.world.name())
             }
             ipc::Request::CameraNext => {
                 let view = self.cycle_view();
-                format!("ok camera=live view={view}")
+                format!("ok camera=live view={view} body={}", self.world.name())
             }
             ipc::Request::CameraZoom { steps } => {
                 if self.control_zoom(steps as f32) {
@@ -1739,29 +1756,32 @@ impl NativeApp {
             ipc::Request::CameraIss { heading, pitch, fov } => match parse_look(&heading, &pitch, &fov) {
                 Ok(look) => {
                     if self.debug_mode { return "error camera setter requires normal mode".into(); }
-                    self.fixed_camera = false;
-                    self.view_mode = ViewMode::Onboard;
+                    self.leave_artemis_time();
+                    self.set_orbit_view(Body::Earth, None, None);
                     self.pov_look = look;
-                    self.renderer.snap_exposure();
-                    self.dirty = true;
+                    self.come_from(None);
                     "ok camera=live view=iss".into()
                 }
                 Err(error) => format!("error {error}"),
             },
             ipc::Request::CameraPov { latitude, longitude, altitude, heading, pitch, fov } => {
                 let place = [latitude, longitude, altitude].map(|value| value.parse::<f32>().unwrap_or(f32::NAN));
+                // (As high over a smaller or larger world as its size allows.)
+                let world = if self.view_mode == ViewMode::Artemis { Body::Earth } else { self.world };
+                let (low, high) = pov_altitudes(world);
                 if !place.iter().all(|value| value.is_finite()) || !(-90.0..=90.0).contains(&place[0])
-                    || !(150.0..=40000.0).contains(&place[2]) {
-                    return "error pov needs latitude [-90,90], longitude, altitude 150-40000 km".into();
+                    || !(low..=high).contains(&place[2]) {
+                    return format!("error pov needs latitude [-90,90], longitude, altitude {low:.4}-{high:.0} km");
                 }
                 match parse_look(&heading, &pitch, &fov) {
                     Ok(look) => {
                         if self.debug_mode { return "error camera setter requires normal mode".into(); }
+                        self.leave_artemis_time();
+                        self.world = world;
                         self.fixed_camera = false;
                         self.view_mode = ViewMode::FixedPov { latitude: place[0], longitude: place[1], altitude_km: place[2] };
                         self.pov_look = look;
-                        self.renderer.snap_exposure();
-                        self.dirty = true;
+                        self.come_from(None);
                         "ok camera=pov".into()
                     }
                     Err(error) => format!("error {error}"),
@@ -1800,7 +1820,7 @@ impl NativeApp {
             ipc::Request::Body { body, instant } => match crate::body::Body::parse(&body) {
                 Some(body) if instant || self.debug_mode => self.switch_body_now(body),
                 Some(body) => self.fly_to_body(body),
-                None => "error body must be earth, moon, mercury, venus, mars, jupiter, saturn, uranus, or neptune".to_owned(),
+                None => format!("error no body is called {body:?} (planets, moons, dwarf planets and asteroids by name)"),
             },
             ipc::Request::CelestialShow => self.celestial_status(),
             ipc::Request::CelestialFreeze => match unix_utc_timestamp(SystemTime::now()) {
@@ -1933,7 +1953,7 @@ impl NativeApp {
         let (mut sun, moon, mut sun_distance, moon_distance, illumination, phase, mut sun_state, mut moon_state) =
             self.displayed_celestial_fields();
         let body = self.renderer.body();
-        if body != crate::body::Body::Earth {
+        if body != Body::Earth {
             sun = self.celestial_sun.unwrap_or(crate::solar_system::state(&self.celestial_state, body).map_or(self.celestial_state.sun_direction, |state| state.sun_direction));
             sun_distance = self.celestial_sun_distance_earth_radii
                 .unwrap_or(crate::solar_system::state(&self.celestial_state, body).map_or(self.celestial_state.sun_distance_earth_radii, |state| state.sun_distance_earth_radii));
@@ -2034,6 +2054,11 @@ impl NativeApp {
                 ViewMode::Globe => "globe".to_owned(),
                 ViewMode::FixedPov { latitude, longitude, altitude_km } =>
                     format!("pov pov_lat={latitude:.3} pov_lon={longitude:.3} pov_altitude_km={altitude_km:.1}"),
+                ViewMode::LowOrbit => match self.low_orbit {
+                    Some(orbit) => format!("orbit orbit_height_km={:.1} orbit_speed_km_s={:.3} orbit_minutes={:.0} heading={:.1} fov={:.0}",
+                        orbit.height_km(), orbit.speed_km_s(), orbit.period_s() / 60.0, self.pov_look.heading_degrees, self.pov_look.fov_degrees),
+                    None => "orbit".to_owned(),
+                },
                 ViewMode::Moon => format!("moon moon_yaw={:.1} moon_pitch={:.1} moon_distance_km={:.0}",
                     self.moon_camera.yaw_degrees(), self.moon_camera.pitch_degrees(),
                     self.moon_camera.distance_scale() * 1_737.4),
@@ -2048,10 +2073,12 @@ impl NativeApp {
             }
         };
         format!(
-            "ok running outputs={} configured={} control={} view={} exposure_ev={:.2} night_ev={:.2} iss={} iss_tle_epoch={} iss_tle_age_hours={:.1} fps={} measured_fps={} {} frame_ms={:.2} motion_px_s={:.0} compositor_events={} wake_ms={:.1} {} {}",
+            "ok running outputs={} configured={} control={} world={} moving={:.1} view={} exposure_ev={:.2} night_ev={:.2} iss={} iss_tle_epoch={} iss_tle_age_hours={:.1} fps={} measured_fps={} {} frame_ms={:.2} motion_px_s={:.0} compositor_events={} wake_ms={:.1} {} {}",
             self.outputs.len(),
             self.window_count(),
             control,
+            self.world.name(),
+            self.glide.as_ref().map_or(0.0, |gliding| gliding.seconds_left(Instant::now()).max(0.0)),
             view,
             self.renderer.exposure_ev(),
             self.renderer.night_ev(),
@@ -2185,7 +2212,7 @@ impl NativeApp {
     }
 
     fn pov_active_view(&self) -> bool {
-        matches!(self.view_mode, ViewMode::Onboard | ViewMode::FixedPov { .. })
+        matches!(self.view_mode, ViewMode::Onboard | ViewMode::LowOrbit | ViewMode::FixedPov { .. })
     }
 
     /// (forward, right) from the held WASD keys, each -1, 0 or 1.
@@ -2204,13 +2231,15 @@ impl NativeApp {
         if (forward == 0.0 && right == 0.0) || !self.pov_active() {
             return;
         }
-        if self.view_mode == ViewMode::Onboard && !self.leave_iss_here() {
+        if !self.stop_here() {
             return;
         }
         let ViewMode::FixedPov { latitude, longitude, altitude_km } = self.view_mode else { return };
         let boost = if self.shift_held { f64::from(FLY_BOOST) } else { 1.0 };
-        let speed_km_s = f64::from(altitude_km).max(100.0) * FLY_ALTITUDES_PER_SECOND * boost;
-        let angle = speed_km_s * f64::from(seconds.min(0.1)) / (EARTH_EQUATORIAL_RADIUS_KM + f64::from(altitude_km));
+        // At the Earth's size, whatever the world's.
+        let altitude = f64::from(altitude_km) * ground::Ground::earthly(self.world);
+        let speed_km_s = altitude.max(100.0) * FLY_ALTITUDES_PER_SECOND * boost;
+        let angle = speed_km_s * f64::from(seconds.min(0.1)) / (EARTH_EQUATORIAL_RADIUS_KM + altitude);
         let (new_latitude, new_longitude, new_heading) =
             fly_step(latitude, longitude, self.pov_look.heading_degrees, forward, right, angle as f32);
         self.view_mode = ViewMode::FixedPov { latitude: new_latitude, longitude: new_longitude, altitude_km };
@@ -2218,9 +2247,16 @@ impl NativeApp {
         self.dirty = true;
     }
 
-    /// Replace the ISS ride by a fixed viewpoint at its current place,
-    /// altitude and absolute heading (the view does not jump).
-    fn leave_iss_here(&mut self) -> bool {
+    /// Turn a ride (the ISS or a low orbit) into a fixed viewpoint at its
+    /// current place, altitude and absolute heading (the view does not
+    /// jump). False when there is no place to stop at.
+    fn stop_here(&mut self) -> bool {
+        match self.view_mode {
+            ViewMode::FixedPov { .. } => return true,
+            ViewMode::LowOrbit => return self.leave_orbit_here(),
+            ViewMode::Onboard => {}
+            _ => return false,
+        }
         let Some(state) = self.iss_state else { return false };
         let up = state.position.normalized();
         let latitude = up.z.clamp(-1.0, 1.0).asin().to_degrees().clamp(-89.9, 89.9);
@@ -2234,6 +2270,29 @@ impl NativeApp {
         self.pov_look.heading_degrees = facing.dot(east).atan2(facing.dot(north)).to_degrees().rem_euclid(360.0);
         true
     }
+
+    /// The same from a low orbit, by the view last shown.
+    fn leave_orbit_here(&mut self) -> bool {
+        let Some(view) = self.presented_view else { return false };
+        let (latitude, longitude, altitude_km) = ground::Ground::of(&self.celestial_state, self.world).below(view.pose.position);
+        let (latitude, longitude) = (latitude.clamp(-89.9, 89.9) as f32, longitude as f32);
+        let (up, north) = surface_frame(latitude, longitude);
+        let east = up.cross(north).normalized();
+        // Its right hand is level however far down it looks.
+        let right = view.pose.right;
+        let pitch = self.pov_look.pitch_degrees.unwrap_or(self.pov_auto_pitch);
+        self.view_mode = ViewMode::FixedPov { latitude, longitude, altitude_km: altitude_km as f32 };
+        self.pov_look.heading_degrees = (-right.dot(north)).atan2(right.dot(east)).to_degrees().rem_euclid(360.0);
+        self.pov_look.pitch_degrees = Some(pitch);
+        true
+    }
+}
+
+/// How low and how high a viewpoint may stand over a world (km): 150 to
+/// 40 000 over the Earth, as much of its radius over any other.
+fn pov_altitudes(world: Body) -> (f32, f32) {
+    let size = (1.0 / ground::Ground::earthly(world)) as f32;
+    (150.0 * size, 40_000.0 * size)
 }
 
 fn orbit_delta_from_surface_motion(delta_x: f64, delta_y: f64) -> (f32, f32) {
@@ -2244,33 +2303,76 @@ fn orbit_delta_from_surface_motion(delta_x: f64, delta_y: f64) -> (f32, f32) {
 }
 
 impl NativeApp {
-    /// Switch between the ISS window and the globe (from any fixed or
-    /// planetary view, back to the ISS window over Earth).
+    /// Switch between the window and the whole globe, at the world one is at:
+    /// the ISS and the globe at the Earth, a low orbit and the globe
+    /// anywhere else.
     fn cycle_view(&mut self) -> &'static str {
+        let left = self.leave();
         self.leave_artemis_time();
-        let earth = self.renderer.body() == crate::body::Body::Earth;
-        let from_close_view = matches!(self.view_mode, ViewMode::Onboard | ViewMode::FixedPov { .. });
-        let to_globe = earth && from_close_view && !(self.fixed_camera && self.view_mode == ViewMode::Onboard);
-        if !earth {
-            self.renderer.set_body(crate::body::Body::Earth);
-        }
-        let go_back = self.view_before_globe.take().filter(|_| earth && self.view_mode == ViewMode::Globe);
-        self.fixed_camera = false;
-        if to_globe {
-            // The wide view opens on what the close view is looking at; C
-            // again goes back there. Looking at the sky: under the ISS.
-            let close_view = self.view_mode;
-            if self.open_globe_on_view_centre() {
-                self.view_before_globe = Some(close_view);
+        let close = self.pov_active_view();
+        let centre = self.view_centre_j2000().filter(|_| left.as_ref().is_some_and(|left| left.world() == self.world));
+        if self.world == Body::Earth {
+            if close {
+                // The wide view opens on what the close view is looking at;
+                // C again goes back there. Looking at the sky: under the ISS.
+                let close_view = self.view_mode;
+                match centre {
+                    Some(centre) => {
+                        self.set_globe(Body::Earth, centre, f64::from(self.camera.distance_scale()));
+                        self.view_before_globe = Some(close_view);
+                    }
+                    None => {
+                        self.fixed_camera = false;
+                        self.view_mode = ViewMode::Globe;
+                    }
+                }
             } else {
+                self.fixed_camera = false;
+                self.view_mode = self.view_before_globe.take().unwrap_or(ViewMode::Onboard);
+            }
+        } else if close {
+            let world = self.world;
+            let close_view = (self.view_mode, self.low_orbit);
+            let direction = centre.unwrap_or_else(|| travel::arrival_direction(&self.celestial_state, world, [1.0, 0.0, 0.0]));
+            self.set_globe(world, direction, travel::arrival_radii(world));
+            (self.view_before_globe, self.low_orbit) = (Some(close_view.0), close_view.1);
+        } else {
+            match self.view_before_globe.take() {
+                // Back to the place one looked at from, or the orbit one was in.
+                Some(view @ ViewMode::FixedPov { .. }) => {
+                    self.fixed_camera = false;
+                    self.view_mode = view;
+                }
+                _ => self.set_orbit_view(self.world, left.as_ref(), centre),
+            }
+        }
+        self.come_from(left);
+        match (self.pov_active_view(), self.world) {
+            (false, _) => "globe",
+            (true, Body::Earth) => "iss",
+            (true, _) => "orbit",
+        }
+    }
+
+    /// The whole globe of the world one is at (the Earth's stays under the
+    /// ISS).
+    fn enter_globe(&mut self, instant: bool) {
+        let left = if instant { None } else { self.leave() };
+        self.leave_artemis_time();
+        match self.world {
+            Body::Earth => {
+                self.fixed_camera = false;
+                self.view_before_globe = None;
                 self.view_mode = ViewMode::Globe;
             }
-        } else {
-            self.view_mode = go_back.unwrap_or(ViewMode::Onboard);
+            _ if !self.pov_active_view() => {}
+            world => {
+                let direction = self.view_centre_j2000()
+                    .unwrap_or_else(|| travel::arrival_direction(&self.celestial_state, world, [1.0, 0.0, 0.0]));
+                self.set_globe(world, direction, travel::arrival_radii(world));
+            }
         }
-        self.renderer.snap_exposure();
-        self.mark_interactive();
-        if to_globe { "globe" } else { "iss" }
+        self.come_from(left);
     }
 
     /// Hover at ISS altitude ~6 degrees (670 km) from the strongest aurora
@@ -2296,14 +2398,15 @@ impl NativeApp {
         };
         let (camera_latitude, camera_longitude, heading) =
             crate::weather::aurora_vantage(latitude, longitude, 6.0, self.celestial_state.sun_direction);
+        let left = self.leave();
+        self.leave_artemis_time();
+        self.world = Body::Earth;
+        self.low_orbit = None;
+        self.view_before_globe = None;
         self.fixed_camera = false;
-        if self.renderer.body() != crate::body::Body::Earth {
-            self.renderer.set_body(crate::body::Body::Earth);
-        }
         self.view_mode = ViewMode::FixedPov { latitude: camera_latitude, longitude: camera_longitude, altitude_km: 420.0 };
         self.pov_look = PovLook { heading_degrees: heading, pitch_degrees: Some(15.0), fov_degrees: PovLook::default().fov_degrees };
-        self.renderer.snap_exposure();
-        self.mark_interactive();
+        self.come_from(left);
         format!("ok camera=aurora aurora_lat={latitude:.1} aurora_lon={longitude:.1} probability={:.0}% camera_lat={camera_latitude:.1} camera_lon={camera_longitude:.1} heading={heading:.0}{}",
             probability * 100.0,
             if probability < 0.05 { " (quiet oval: faint)" } else { "" })
@@ -2431,8 +2534,9 @@ impl NativeApp {
     /// Keyboard control shared by the Wayland and Xorg frontends (Linux
     /// evdev key codes): arrows orbit (or look around from the ISS), W/A/S/D
     /// fly over the Earth while held (orbit faster on the globe), Shift
-    /// boosts them, Q/E zoom, C switches ISS window/globe, R resets the
-    /// look, Esc releases control, and Ctrl+Left/Right tours the bodies.
+    /// boosts them, Q/E zoom, C switches between the window (the ISS, or a
+    /// low orbit of another world) and the globe, H goes home to the ISS, R
+    /// resets the look, Esc releases control, and Ctrl+Left/Right tours the bodies.
     fn handle_evdev_key(&mut self, key: u32, pressed: bool, ctrl_held: bool) {
         if self.controlled_output.is_none() {
             return;
@@ -2443,7 +2547,7 @@ impl NativeApp {
         }
         if pressed && ctrl_held && (key == 105 || key == 106) {
             let bodies = crate::body::Body::tour();
-            let current = self.renderer.body();
+            let current = self.world;
             let current_index = bodies.iter().position(|body| *body == current).unwrap_or(0);
             let next_index = if key == 106 {
                 (current_index + 1) % bodies.len()
@@ -2457,9 +2561,15 @@ impl NativeApp {
         }
         match key {
             1 if pressed => self.release_control(),
-            // C: ISS window <-> globe; R: look ahead with the default lens.
+            // C: window <-> globe; H: the ISS; R: ahead, the default lens.
             46 if pressed => {
                 self.cycle_view();
+                return;
+            }
+            35 if pressed => {
+                if !self.riding_iss() {
+                    self.go_to_orbit(Some(Body::Earth), false);
+                }
                 return;
             }
             19 if pressed => {
@@ -2700,6 +2810,7 @@ mod tests {
                 },
                 tan_half_fov_x: tan,
                 tan_half_fov_y: tan,
+                to_moon: None,
             }
         };
         let turn = 1.0e-3_f32;
