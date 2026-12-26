@@ -7,10 +7,11 @@
 //! download itself is `curl`'s, which every desktop has: it resumes where it
 //! stopped. Nothing is put in place before its checksum matches, and a file
 //! somebody made themselves is never replaced without `--replace`, which keeps
-//! it as `*.before-data`.
+//! it as `*.before-data`. The textures of the 1.x releases are known by their
+//! checksums and make way for today's.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     env, fs,
     io::{self, IsTerminal, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
@@ -32,6 +33,38 @@ const URL_ENV: &str = "EARTH_NATIVE_DATA_URL";
 const MANIFEST_ENV: &str = "EARTH_NATIVE_DATA_MANIFEST";
 const CONNECTIONS: usize = 4;
 const ATTEMPTS: usize = 6;
+
+/// The textures of releases 1.0 to 1.2 (one pack, the same in all three).
+const EARLIER: [(&str, u64, &str); 20] = [
+    ("cloud-empty.bgra", 64, "f5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a92759fb4b"),
+    ("clouds.bc4", 22369616, "253293b58551bf5eee80cc80335ea46bc08e46775ff842d2c122ea6e1941341c"),
+    ("day-east.bc3", 22369616, "85cbb7a2f5b8d8137d8f028d4b42887c677311558203a8690c6cba1f8f827f3a"),
+    ("day-west.bc3", 22369616, "ed7aed86691807b75a513f7140b19921ffa32e06c316955b65bdb82a418aebea"),
+    ("desert.bgra", 64, "8667e718294e9e0df1d30600ba3eeb201f764aad2dad72748643e4a285e1d1f7"),
+    ("height.bc4", 5592400, "502483d0c5127b86a4cadf47d58db16eb1fa868dcdd592004cfa6eb8c2bc7d37"),
+    ("jupiter.bc1", 5592400, "b45825bb1672dbaccb97cb204d51e2d7f8f5295b7d26fe0228e01aa0edb39d81"),
+    ("mars.bc1", 22369616, "854cfea051528ab77d3b35363bb5f1795ba9ca4763c1acb701f9b353a64f62a8"),
+    ("mercury.bc1", 22369616, "38de34d54a24b413ebe94ebeb59fb18d35691ce627af1b0e7e3854af13f98d6b"),
+    ("moon.bc1", 5592400, "a265a14123eece91b391a6c9e4531704c9520668ab1279b2305f180decd6174c"),
+    ("neptune.bc1", 1398096, "9ba96936d7274b00d551f4be1b349a8fbb7797b0438b66504ec9c5d4c8a1871a"),
+    ("night.bc4", 22369616, "e49710d4cb655d66b23a438ce6761563d55bba41313f9d3f9e5d6b283ec3f460"),
+    ("normal-east.bgra", 4194304, "300b9571f0a98c1ddc0177abc3dd687fa686d7d22be17c8067a326305c4412f9"),
+    ("normal-west.bgra", 4194304, "5bb61790d1e1caae26c094f435bda1e7ad7cd6296cda1eb69f90b8c7ff331fe7"),
+    ("saturn.bc1", 5592400, "5671d85fded4a13d118d351f3d55f5dd49bb72c80457efd6bcbaebaa63e54b99"),
+    ("saturn-ring.bgra", 16384, "9a8e5636d33274344ecb1e738e93d8b04a5df6f97b9d3f632b70286be96aa408"),
+    ("stars.bc1", 89478504, "898fccded0054209d240364c2449ed3eb50763e9f8b3aad677b45cb7214705a2"),
+    ("tiling-noise.bgra", 262144, "d80efc1a75906eed9fdefcff22997646d0df265bcd7bed37a1c5e1080fcd6992"),
+    ("uranus.bc1", 1398096, "ade1a302e5bdeb591ec05b6728518277eae6d1b7ec601c02a39c50e4f4222912"),
+    ("venus.bc1", 5592400, "7da60e86db3dba40ee03449b5c62a3e029e0ef6658092d465049c2280a8b6e8c"),
+];
+/// Those of them whose successor has another name: gone once it is there.
+const RENAMED: [(&str, &str); 5] = [
+    ("clouds.bc4", "clouds-tail.bc4.zst"),
+    ("night.bc4", "night-tail.bc4.zst"),
+    ("saturn.bc1", "saturn.bgra.zst"),
+    ("uranus.bc1", "uranus.bgra.zst"),
+    ("neptune.bc1", "neptune.bgra.zst"),
+];
 
 type Fail = Box<dyn std::error::Error>;
 
@@ -117,10 +150,14 @@ impl Manifest {
 fn state(manifest: &Manifest, item: &Item, target: &Path) -> State {
     if let Some(plain) = target.to_str().and_then(|name| name.strip_suffix(".zst")) {
         if Path::new(plain).is_file() {
-            return State::Theirs(plain.into());
+            return if released_earlier(Path::new(plain)) { State::Missing } else { State::Theirs(plain.into()) };
         }
     }
     if let Some(text) = &item.text {
+        // The sidecar goes with its texture.
+        if own_beside(target) {
+            return State::Theirs(target.to_owned());
+        }
         let same = fs::read(target).is_ok_and(|bytes| bytes == text.as_bytes());
         return if same { State::Here } else { State::Missing };
     }
@@ -131,6 +168,36 @@ fn state(manifest: &Manifest, item: &Item, target: &Path) -> State {
             State::Theirs(target.to_owned())
         }
         _ => State::Missing,
+    }
+}
+
+/// Whether the texture that `sidecar` describes is somebody's own.
+fn own_beside(sidecar: &Path) -> bool {
+    let plain = sidecar.with_extension("");
+    plain.is_file() && !released_earlier(&plain)
+}
+
+/// Whether `path` is a texture of a 1.x release, byte for byte.
+fn released_earlier(path: &Path) -> bool {
+    // `data` asks several times about each file.
+    static KNOWN: Mutex<Option<HashMap<PathBuf, bool>>> = Mutex::new(None);
+    let Some(&(_, bytes, hash)) = EARLIER.iter().find(|(name, ..)| path.file_name().is_some_and(|here| here == *name)) else {
+        return false;
+    };
+    if !fs::metadata(path).is_ok_and(|metadata| metadata.len() == bytes) {
+        return false;
+    }
+    let mut known = KNOWN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *known.get_or_insert_default().entry(path.to_owned()).or_insert_with(|| sha256(path, 0, bytes).is_ok_and(|here| here == hash))
+}
+
+/// Removes the 1.x textures whose successors, under other names, have arrived.
+fn remove_renamed(textures: &Path) {
+    for (old, new) in RENAMED {
+        let old = textures.join(old);
+        if textures.join(new).is_file() && released_earlier(&old) && fs::remove_file(&old).is_ok() {
+            let _ = fs::remove_file(with_suffix(&old, ".json"));
+        }
     }
 }
 
@@ -221,18 +288,14 @@ fn get(manifest: &Manifest, sets: &[&Set], data: &Path, textures: &Path, replace
         let target = item.target(data, textures);
         match state(manifest, item, &target) {
             State::Here => {}
-            State::Theirs(theirs) if !replace => {
-                kept.push(theirs);
-                continue;
-            }
+            State::Theirs(_) if !replace && item.text.is_some() => {}
+            State::Theirs(theirs) if !replace => kept.push(theirs),
             _ => wanted.push_back((item, target)),
         }
     }
-    // A sidecar goes with its texture: with somebody's own, theirs stays.
-    let sidecar_of_kept = |target: &Path| kept.iter().any(|theirs| target.as_os_str().to_str() == Some(&format!("{}.json", theirs.display())));
-    wanted.retain(|(_, target)| !sidecar_of_kept(target));
     let total: u64 = wanted.iter().map(|(item, _)| item.bytes()).sum();
     if wanted.is_empty() {
+        remove_renamed(textures);
         println!("Nothing to fetch: the chosen sets are installed.");
         report_kept(&kept);
         return Ok(());
@@ -255,7 +318,8 @@ fn get(manifest: &Manifest, sets: &[&Set], data: &Path, textures: &Path, replace
     }
     println!("Fetching {} into {}", size(total - started), data.display());
 
-    let queue = Mutex::new(wanted);
+    let (texts, files): (VecDeque<_>, VecDeque<_>) = wanted.into_iter().partition(|(item, _)| item.text.is_some());
+    let queue = Mutex::new(files);
     let done = AtomicU64::new(0);
     let busy: [AtomicU64; CONNECTIONS] = Default::default();
     let stop = AtomicBool::new(false);
@@ -284,11 +348,21 @@ fn get(manifest: &Manifest, sets: &[&Set], data: &Path, textures: &Path, replace
         printer.thread().unpark();
         let _ = printer.join();
     });
-    let failures = failures.into_inner().unwrap();
+    let mut failures = failures.into_inner().unwrap();
+    // The sidecars come last: until its texture is replaced, the one there
+    // describes what is there.
+    for (item, target) in texts {
+        if !target.with_extension("").is_file() {
+            if let Err(error) = install_text(item, &target) {
+                failures.push(format!("{}: {error}", item.path));
+            }
+        }
+    }
     if !failures.is_empty() {
         return Err(format!("{}\nRun the same command again: it continues where it stopped.", failures.join("\n")).into());
     }
     let _ = fs::remove_dir(&work);
+    remove_renamed(textures);
     println!("Done. A wallpaper that is already running shows them after: earth-native restart");
     report_kept(&kept);
     Ok(())
@@ -327,15 +401,18 @@ fn show_progress(total: u64, done: &AtomicU64, busy: &[AtomicU64], stop: &Atomic
     }
 }
 
-fn install(manifest: &Manifest, item: &Item, target: &Path, url: &str, work: &Path, replace: bool, progress: &AtomicU64) -> Result<(), Fail> {
+fn install_text(item: &Item, target: &Path) -> io::Result<()> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    if let Some(text) = &item.text {
-        let temporary = with_suffix(target, ".new");
-        fs::write(&temporary, text)?;
-        fs::rename(&temporary, target)?;
-        return Ok(());
+    let temporary = with_suffix(target, ".new");
+    fs::write(&temporary, item.text.as_deref().unwrap_or_default())?;
+    fs::rename(&temporary, target)
+}
+
+fn install(manifest: &Manifest, item: &Item, target: &Path, url: &str, work: &Path, replace: bool, progress: &AtomicU64) -> Result<(), Fail> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
     }
     let mut before = 0;
     let mut whole: Option<PathBuf> = None;
@@ -377,6 +454,12 @@ fn install(manifest: &Manifest, item: &Item, target: &Path, url: &str, work: &Pa
     }
     // The download folder is on the data's own file system.
     fs::rename(&ready, target)?;
+    if let Some(plain) = target.to_str().and_then(|name| name.strip_suffix(".zst")).map(Path::new) {
+        // The texture of a 1.x release would win over ours.
+        if released_earlier(plain) {
+            fs::remove_file(plain)?;
+        }
+    }
     Ok(())
 }
 
@@ -421,8 +504,8 @@ fn fetch(part: &Part, url: &str, file: &Path, progress: impl Fn(u64)) -> Result<
             let output = child.wait_with_output()?;
             if !output.status.success() {
                 last = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-                // 22: the server says no (404...): asking again changes nothing.
-                if output.status.code() == Some(22) && last.contains("404") {
+                // Not there (22 with 404; 37 for a file://): asking again changes nothing.
+                if output.status.code() == Some(37) || output.status.code() == Some(22) && last.contains("404") {
                     break;
                 }
                 continue;
@@ -486,8 +569,7 @@ fn remove(manifest: &Manifest, sets: &[&Set], data: &Path, textures: &Path) -> R
     let mut freed = 0;
     for item in sets.iter().flat_map(|set| &set.files) {
         let target = item.target(data, textures);
-        let sidecar_in_use = item.text.is_some() && target.with_extension("").is_file();
-        if state(manifest, item, &target) == State::Here && !sidecar_in_use {
+        if state(manifest, item, &target) == State::Here {
             fs::remove_file(&target)?;
             freed += item.bytes();
         }
@@ -612,13 +694,43 @@ mod tests {
         assert_eq!(fs::read(textures.join("mars.bc1")).unwrap(), b"mine");
         assert_eq!(fs::read(textures.join("mars.bc1.json")).unwrap(), b"[1]");
         assert!(!textures.join("mars.bc1.zst").exists());
+        check(&released, &sets, &data, &textures).unwrap();
         // Removing the set leaves it too.
         remove(&released, &sets, &data, &textures).unwrap();
         assert!(textures.join("mars.bc1").exists() && textures.join("mars.bc1.json").exists());
         get(&released, &sets, &data, &textures, true).unwrap();
         assert_eq!(fs::read(textures.join("mars.bc1.before-data")).unwrap(), b"mine");
+        assert_eq!(fs::read(textures.join("mars.bc1.json.before-data")).unwrap(), b"[1]");
         assert_eq!(fs::read(textures.join("mars.bc1.json")).unwrap(), b"{}");
         assert!(textures.join("mars.bc1.zst").exists() && !textures.join("mars.bc1").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_texture_of_a_1x_release_makes_way() {
+        if Command::new("curl").arg("--version").output().is_err() {
+            return;
+        }
+        let (root, data, mut released) = release("earlier");
+        let textures = data.join("textures");
+        released.sets[0].files[1].path = "textures/cloud-empty.bgra.zst".into();
+        released.sets[0].files[2].path = "textures/cloud-empty.bgra.json".into();
+        fs::create_dir_all(&textures).unwrap();
+        // The whole of that texture was 64 zero bytes.
+        fs::write(textures.join("cloud-empty.bgra"), [0u8; 64]).unwrap();
+        fs::write(textures.join("cloud-empty.bgra.json"), b"[1]").unwrap();
+        let sets = released.complete();
+        assert!(check(&released, &sets, &data, &textures).is_err());
+        get(&released, &sets, &data, &textures, false).unwrap();
+        assert!(!textures.join("cloud-empty.bgra").exists() && textures.join("cloud-empty.bgra.zst").exists());
+        assert_eq!(fs::read(textures.join("cloud-empty.bgra.json")).unwrap(), b"{}");
+        check(&released, &sets, &data, &textures).unwrap();
+        // One changed byte makes it somebody's own.
+        let mut edited = [0u8; 64];
+        edited[5] = 1;
+        fs::create_dir_all(data.join("edited")).unwrap();
+        fs::write(data.join("edited/cloud-empty.bgra"), edited).unwrap();
+        assert!(!released_earlier(&data.join("edited/cloud-empty.bgra")));
         fs::remove_dir_all(root).unwrap();
     }
 
