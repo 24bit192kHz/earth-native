@@ -18,11 +18,17 @@
 //!   screen locked with the wallpaper showing through) uncovers the output in
 //!   the same compositor frame.
 //!
-//! Probes re-arm with a bare commit (no buffer, no frame request), so a still
-//! screen costs nothing: the answer arrives with the compositor's next frame,
-//! which is when visibility can have changed. What stays covered is redrawn
-//! once a second anyway (`REFRESH`), so the frame shown while a window slides
-//! away is at most that old.
+//! A probe asks again by damaging its own pixel. Without that the question
+//! went out with whatever frame the compositor drew next, and if that frame
+//! only touched another corner of the screen (a cursor blinking in a
+//! terminal), Hyprland had nothing to draw at the probe and said `discarded`:
+//! see-through windows were taken for opaque ones, and the wallpaper behind
+//! them fell to one frame a second. Only under a fullscreen window does a
+//! probe still ask with a bare commit, so a game's frames stay its own. What
+//! stays covered is redrawn once a second anyway (`REFRESH`), so the frame
+//! shown while a window slides away is at most that old. A fullscreen window
+//! has the output to itself once it is open: the compositor then composes the
+//! wallpaper no more and answers no probe, and that silence means covered too.
 //!
 //! A probe answers only with a compositor frame and re-arms a tenth of a
 //! second later, and under a fullscreen window nothing is redrawn at all:
@@ -74,6 +80,11 @@ const SETTLE: Duration = Duration::from_millis(400);
 /// takes the output alone): it counts as covered.
 const UNANSWERED_AFTER: Duration = Duration::from_millis(300);
 const UNANSWERED_FRAMES: u64 = 3;
+/// Under a fullscreen window the same goes for a probe that answered before,
+/// once it has been silent this long. Its last answer may date from the
+/// window's opening, when the wallpaper still showed around it: it stood for
+/// as long as the window did, and the wallpaper was drawn behind every game.
+const SILENT_AFTER: Duration = Duration::from_secs(1);
 /// Covered parts are redrawn this often, so what a moving window uncovers is
 /// never older (the visible parts keep the normal cadence).
 pub(super) const REFRESH: Duration = Duration::from_secs(1);
@@ -145,6 +156,8 @@ struct Cover {
 struct Watch {
     size: (i32, i32),
     covers: Vec<Cover>,
+    /// The share of the output that lies under no window, opaque or not.
+    bare: f32,
     /// The windows last changed, or a probe showed through.
     changed: Instant,
     refresh_due: Instant,
@@ -152,6 +165,28 @@ struct Watch {
     frames: u64,
     last_view: OutputView,
     last_steady: OutputView,
+}
+
+/// What can be seen of an output.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Seen {
+    pub view: OutputView,
+    /// What windows cover is due a fresh picture too.
+    pub refresh: bool,
+    /// The share of the output that lies under no window at all.
+    pub bare: f32,
+}
+
+impl Seen {
+    /// An output nothing is known about, or one that must be drawn whole.
+    pub const WHOLE: Self = Self { view: OutputView::Full, refresh: false, bare: 1.0 };
+    /// An output that is switched off.
+    pub const NOTHING: Self = Self { view: OutputView::Hidden, refresh: false, bare: 0.0 };
+
+    /// What a frame drawn in full now has to draw.
+    pub fn to_draw(&self) -> OutputView {
+        if self.refresh { OutputView::Full } else { self.view.clone() }
+    }
 }
 
 /// A window on an output, from the compositor's list.
@@ -274,6 +309,7 @@ impl Visibility {
         let watch = self.watches.entry(output.id).or_insert_with(|| Watch {
             size: output.size,
             covers: Vec::new(),
+            bare: 1.0,
             changed: now,
             refresh_due: now + REFRESH,
             frames: 0,
@@ -316,6 +352,9 @@ impl Visibility {
         old.into_iter().for_each(|cover| cover.probes.into_iter().for_each(Probe::destroy));
         watch.covers = kept;
         if changed {
+            let (width, height) = watch.size;
+            let windows: Vec<Rect> = watch.covers.iter().map(|cover| cover.rect).collect();
+            watch.bare = share(&uncovered(width, height, &windows), width, height) as f32;
             watch.changed = now;
             // Subsurface positions and removals apply with the parent's state.
             output.surface.commit();
@@ -333,17 +372,24 @@ impl Visibility {
         };
         for (output_id, watch) in &mut self.watches {
             let frames = watch.frames;
-            for probe in watch.covers.iter_mut().flat_map(|cover| cover.probes.iter_mut()) {
-                if probe.asked.is_some() || probe.answered.is_some_and(|at| now.duration_since(at) < REARM) {
-                    continue;
+            for cover in &mut watch.covers {
+                let own_frame = self.buffer.as_ref().filter(|_| !cover.fullscreen);
+                for probe in &mut cover.probes {
+                    if probe.asked.is_some() || probe.answered.is_some_and(|at| now.duration_since(at) < REARM) {
+                        continue;
+                    }
+                    let Some((surface, _)) = probe.handles.as_ref() else {
+                        continue;
+                    };
+                    presentation.feedback(surface, qh, ProbeToken { output_id: *output_id, probe: probe.id });
+                    if let Some(buffer) = own_frame {
+                        surface.attach(Some(buffer), 0, 0);
+                        surface.damage(0, 0, 1, 1);
+                    }
+                    surface.commit();
+                    probe.asked = Some(now);
+                    probe.asked_at_frame = frames;
                 }
-                let Some((surface, _)) = probe.handles.as_ref() else {
-                    continue;
-                };
-                presentation.feedback(surface, qh, ProbeToken { output_id: *output_id, probe: probe.id });
-                surface.commit();
-                probe.asked = Some(now);
-                probe.asked_at_frame = frames;
             }
         }
     }
@@ -382,7 +428,7 @@ impl Visibility {
         let Some(watch) = self.watches.get_mut(&token.output_id) else {
             return;
         };
-        let covered_before = watch.covers.iter().map(Cover::is_cover).collect::<Vec<_>>();
+        let covered_before = watch.covers.iter().map(|cover| cover.hides(now, watch.frames)).collect::<Vec<_>>();
         let Some((index, probe)) = watch.covers.iter_mut().enumerate()
             .find_map(|(index, cover)| cover.probes.iter_mut().find(|probe| probe.id == token.probe).map(|probe| (index, probe)))
         else {
@@ -412,25 +458,23 @@ impl Visibility {
         }
     }
 
-    /// What to draw of an output now. `changed` reports a view different
-    /// from the last one asked for (the frame must then be drawn).
-    pub(super) fn view(&mut self, output_id: u32, now: Instant) -> (OutputView, bool) {
+    /// What can be seen of an output now. `changed` reports something else to
+    /// draw than the last time (the frame must then be drawn).
+    pub(super) fn seen(&mut self, output_id: u32, now: Instant) -> (Seen, bool) {
         if !self.active() {
-            return (OutputView::Full, false);
+            return (Seen::WHOLE, false);
         }
         let Some(watch) = self.watches.get_mut(&output_id) else {
-            return (OutputView::Full, false);
+            return (Seen::WHOLE, false);
         };
         let steady = watch.steady_view(now);
         // What is covered still gets a fresh frame now and then, except under
         // a fullscreen window (a game should not share the GPU for a
         // picture that returns behind its own window anyway).
         let lone_fullscreen = steady == OutputView::Hidden && watch.covers.iter().any(|cover| cover.fullscreen);
-        let view = if steady != OutputView::Full && !lone_fullscreen && now >= watch.refresh_due {
-            OutputView::Full
-        } else {
-            steady.clone()
-        };
+        let refresh = steady != OutputView::Full && !lone_fullscreen && now >= watch.refresh_due;
+        let seen = Seen { view: steady.clone(), refresh, bare: watch.bare };
+        let view = seen.to_draw();
         let changed = view != watch.last_view;
         if changed && self.debug && (steady != watch.last_steady) {
             eprintln!("earth-native: visibility output {output_id} view {steady:?} probes {:?}",
@@ -442,8 +486,8 @@ impl Visibility {
                 }).collect::<String>()).collect::<Vec<_>>());
         }
         watch.last_steady = steady;
-        watch.last_view = view.clone();
-        (view, changed)
+        watch.last_view = view;
+        (seen, changed)
     }
 
     /// No output shows anything and none is due a refresh soon: the frame
@@ -498,9 +542,19 @@ impl Visibility {
 }
 
 impl Cover {
-    /// Every probe says opaque content lies over it.
-    fn is_cover(&self) -> bool {
-        !self.probes.is_empty() && self.probes.iter().all(|probe| probe.covered == Some(true))
+    /// Nothing shows through the window: every probe says opaque content
+    /// lies over it, or gets no answer though the wallpaper drew `frames`
+    /// frames by now (the compositor is not composing this layer).
+    fn hides(&self, now: Instant, frames: u64) -> bool {
+        !self.probes.is_empty() && self.probes.iter().all(|probe| {
+            let silent_for = |time: Duration| probe.asked.is_some_and(|at| now.duration_since(at) >= time)
+                && frames.saturating_sub(probe.asked_at_frame) >= UNANSWERED_FRAMES;
+            match probe.covered {
+                Some(true) => true,
+                Some(false) => self.fullscreen && silent_for(SILENT_AFTER),
+                None => silent_for(UNANSWERED_AFTER),
+            }
+        })
     }
 }
 
@@ -510,15 +564,8 @@ impl Watch {
         if now.duration_since(self.changed) < SETTLE {
             return OutputView::Full;
         }
-        let frames = self.frames;
         let opaque: Vec<Rect> = self.covers.iter()
-            .filter(|cover| !cover.probes.is_empty() && cover.probes.iter().all(|probe| match probe.covered {
-                Some(covered) => covered,
-                // Never answered while the wallpaper kept drawing: the
-                // compositor is not composing this layer.
-                None => probe.asked.is_some_and(|at| now.duration_since(at) >= UNANSWERED_AFTER)
-                    && frames.saturating_sub(probe.asked_at_frame) >= UNANSWERED_FRAMES,
-            }))
+            .filter(|cover| cover.hides(now, self.frames))
             .map(|cover| cover.rect)
             .collect();
         if opaque.is_empty() {
@@ -526,10 +573,9 @@ impl Watch {
         }
         let (width, height) = self.size;
         let visible = uncovered(width, height, &opaque);
-        let area: f64 = visible.iter().map(|rect| f64::from(rect.w) * f64::from(rect.h)).sum();
         if visible.is_empty() {
             OutputView::Hidden
-        } else if area >= WORTHWHILE_SHARE * f64::from(width) * f64::from(height) {
+        } else if share(&visible, width, height) >= WORTHWHILE_SHARE {
             OutputView::Full
         } else {
             OutputView::Region(visible.iter().map(|rect| [rect.x, rect.y, rect.w, rect.h]).collect())
@@ -548,6 +594,12 @@ fn probe_points(rect: Rect) -> Vec<(i32, i32)> {
         (right, bottom),
         (rect.x + rect.w / 2, rect.y + rect.h / 2),
     ]
+}
+
+/// How much of an output disjoint rectangles take up.
+fn share(rects: &[Rect], width: i32, height: i32) -> f64 {
+    let area: f64 = rects.iter().map(|rect| f64::from(rect.w) * f64::from(rect.h)).sum();
+    area / (f64::from(width) * f64::from(height)).max(1.0)
 }
 
 /// The output minus the opaque boxes, as disjoint rectangles.
@@ -729,6 +781,7 @@ mod tests {
         Watch {
             size: (1920, 1080),
             covers: vec![Cover { address: "0x1".into(), rect, fullscreen, probes }],
+            bare: 0.0,
             changed,
             refresh_due: changed + REFRESH,
             frames,
@@ -775,6 +828,24 @@ mod tests {
     }
 
     #[test]
+    fn what_windows_cover_is_due_a_fresh_picture_once_a_second() {
+        let start = Instant::now();
+        let mut visibility = Visibility::new(start);
+        // (`seen` answers "whole" for anything until all of this is there.)
+        assert_eq!(visibility.seen(7, start), (Seen::WHOLE, false));
+        visibility.watches.insert(7, watch(TILED, false, probes(Some(true), None, 0), start, 0));
+        let watch = &visibility.watches[&7];
+        let view = watch.steady_view(start + Duration::from_secs(2));
+        let due = Seen { view: view.clone(), refresh: true, bare: 0.0 };
+        assert_eq!(due.to_draw(), OutputView::Full);
+        assert_eq!(Seen { refresh: false, ..due }.to_draw(), view);
+        // Drawn whole: due again a second later.
+        let drawn = start + Duration::from_secs(2);
+        visibility.drew(7, true, drawn);
+        assert_eq!(visibility.watches[&7].refresh_due, drawn + REFRESH);
+    }
+
+    #[test]
     fn probes_never_answered_while_frames_went_by_count_as_covered() {
         let start = Instant::now();
         let later = start + Duration::from_secs(2);
@@ -784,6 +855,24 @@ mod tests {
         // One frame is not enough to tell.
         let watch_young = watch(WHOLE, true, probes(None, Some(start), 10), start, 11);
         assert_eq!(watch_young.steady_view(later), OutputView::Full);
+    }
+
+    #[test]
+    fn a_fullscreen_window_whose_probes_fall_silent_hides_the_output() {
+        let start = Instant::now();
+        // They saw the wallpaper while the window opened, and asked again at frame 10.
+        let silent = |fullscreen, frames| watch(WHOLE, fullscreen, probes(Some(false), Some(start), 10), start, frames);
+        assert_eq!(silent(true, 40).steady_view(start + Duration::from_millis(900)), OutputView::Full);
+        assert_eq!(silent(true, 40).steady_view(start + Duration::from_millis(1100)), OutputView::Hidden);
+        // Silence says nothing while the wallpaper draws nothing either, nor
+        // under a tiled window, whose probes ask for a frame of their own.
+        assert_eq!(silent(true, 12).steady_view(start + Duration::from_secs(9)), OutputView::Full);
+        assert_eq!(silent(false, 40).steady_view(start + Duration::from_secs(9)), OutputView::Full);
+        // The layer is composed again, and shows: the frame is due at once.
+        let mut visibility = Visibility::new(start);
+        visibility.watches.insert(7, silent(true, 40));
+        visibility.answer(ProbeToken { output_id: 7, probe: 3 }, true, start + Duration::from_secs(9));
+        assert!(visibility.wake);
     }
 
     #[test]

@@ -279,6 +279,19 @@ void main() {
     float sky_w = body == 0
         ? sky_gate(camera, frame.sun_direction.xyz, exposure)
         : smoothstep(6.0, 12.0, log2(max(exposure, 1.0e-6)));
+    // Camera-relative Sun direction and apparent radius arrive precomputed
+    // once per frame; moon_body_z.w holds cos(40 * sun_angular_radius).
+    vec3 sun = frame.celestial_sun_view.xyz;
+    float sun_angular_radius = frame.celestial_sun_view.w;
+    float sun_cosine = dot(sky_ray, sun);
+    if (body == 0 && sky_w > 0.0) {
+        // Once the Sun stands over the limb its veil in the lens drowns the
+        // faint sky around it: no crew photo with the Sun shows the Milky Way,
+        // which is behind it in December.
+        float sun_clear = dot(camera, sun) < 0.0
+            ? smoothstep(scene_earth_radius, scene_earth_radius * 1.004, length(cross(camera, sun))) : 1.0;
+        sky_w *= 1.0 - sun_clear * smoothstep(0.5, 0.94, sun_cosine);
+    }
     vec3 colour = vec3(0.0);
     if (sky_w > 0.0) {
         vec2 erosion = 2.5 / vec2(textureSize(star_panorama, 0));
@@ -297,12 +310,6 @@ void main() {
     // The catalogue stars themselves are drawn next, one quad per star
     // (stars_points.vert/.frag).
 
-
-    // Camera-relative Sun direction and apparent radius arrive precomputed
-    // once per frame; moon_body_z.w holds cos(40 * sun_angular_radius).
-    vec3 sun = frame.celestial_sun_view.xyz;
-    float sun_angular_radius = frame.celestial_sun_view.w;
-    float sun_cosine = dot(sky_ray, sun);
     if (sun_cosine > frame.moon_body_z.w) {
         float sun_angle = acos(clamp(sun_cosine, -1.0, 1.0));
         // Photosphere: mean radiance = irradiance / disc solid angle, the

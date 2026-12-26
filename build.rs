@@ -32,8 +32,10 @@ fn main() {
         ("stars_points.frag", "stars_points.frag.spv"),
         ("post.frag", "post.frag.spv"),
         ("bloom.frag", "bloom.frag.spv"),
+        ("between.frag", "between.frag.spv"),
         ("cloud_layer.frag", "cloud_layer.frag.spv"),
         ("cloud_bake.frag", "cloud_bake.frag.spv"),
+        ("aurora_layer.frag", "aurora_layer.frag.spv"),
     ];
     // Headers the shaders #include (glslc resolves them beside the source).
     // Their bytes are part of every shader's cache key: a header edit must
@@ -45,7 +47,6 @@ fn main() {
         "bodies.glsl",
         "refraction.glsl",
         "unreal_profile.glsl",
-        "unreal_limb.glsl",
         "unreal_night.glsl",
         "unreal_earth.glsl",
         "unreal_aurora.glsl",

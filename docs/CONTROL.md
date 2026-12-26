@@ -266,7 +266,7 @@ more than 64 KiB without a newline is closed.
 | `here` | what is at the view's centre; when that is sky, the place under the camera, with `under_camera: true` (below) |
 | `next_event` | the next solar or lunar eclipse, as an `events` entry, or `null` |
 | `data` | `clouds` (`live`, `today`, `typical`, `unreal` or `static`), `cloud_look` (`live` or `unreal`), `clouds_unix`, `gfs_unix`, `aurora_unix` (`null` without the weather feed) |
-| `perf` | `fps`, `gpu_ms`, `exposure_ev` |
+| `perf` | `fps` (changes a second seen on the busiest monitor), `gpu_ms`, `exposure_ev` |
 | `panel_remap` | a count that rises when the renderer finds the control panel's layer stranded invisible by Hyprland; the panel maps its surface afresh when it changes |
 
 `here` on Earth: `lat`, `lon`, `place` and `place_km` (the named place and

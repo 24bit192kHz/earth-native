@@ -1,7 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "unreal_profile.glsl"
-#include "unreal_limb.glsl"
 
 // Camera stage: lens glare, exposure, sensor response and quantisation. The
 // scene passes wrote scene-linear, pre-exposed radiance (white Lambertian
@@ -14,7 +13,7 @@
 //    mip pyramid, the far field from the bright sources analytically so it
 //    stays continuous across monitors;
 //  - natural vignetting (cos^4, partly corrected as a camera profile does);
-//  - a filmic response, channel mixing and dithered 8-bit output with
+//  - a filmic response, channel mixing and dithered 8 or 10-bit output with
 //    exposure-dependent sensor noise.
 
 layout(location = 0) noperspective in vec2 in_uv;
@@ -37,6 +36,7 @@ layout(push_constant) uniform PostFrame {
     vec4 moon;
     vec4 moon_light;
     vec4 earth;       // camera-space direction to the centre, w angular radius
+    vec4 finish;      // x 1: store display-encoded, y one step of the display, z sharpening of a still
 } post;
 
 const float PI = 3.14159265;
@@ -98,6 +98,31 @@ float hash13(vec3 p) {
     p = fract(p * 0.1031);
     p += dot(p, p.zyx + 31.32);
     return fract((p.x + p.y) * p.z);
+}
+
+// The finished colour as the attachment wants it: an sRGB format encodes by
+// itself, so it is handed linear light.
+vec3 stored(vec3 srgb) {
+    return post.finish.x > 0.5 ? srgb : mix(srgb / 12.92, pow((srgb + 0.055) / 1.055, vec3(2.4)), step(0.04045, srgb));
+}
+
+// A still's finest detail, raised by what the frames made from it lose of it
+// (between.frag reads it between its pixels): a five-point sharpening in
+// about the display's encoding. It weakens where a neighbour is much
+// brighter than another, so lamps and stars get no dark ring.
+vec3 sharpened(vec3 colour, vec2 uv, float amount) {
+    vec2 texel = 1.0 / vec2(textureSize(scene, 0));
+    vec3 left = sqrt(textureLod(scene, uv - vec2(texel.x, 0.0), 0.0).rgb);
+    vec3 right = sqrt(textureLod(scene, uv + vec2(texel.x, 0.0), 0.0).rgb);
+    vec3 above = sqrt(textureLod(scene, uv - vec2(0.0, texel.y), 0.0).rgb);
+    vec3 below = sqrt(textureLod(scene, uv + vec2(0.0, texel.y), 0.0).rgb);
+    vec3 centre = sqrt(colour);
+    vec3 low = min(centre, min(min(left, right), min(above, below)));
+    vec3 high = max(max(left, right), max(above, below));
+    vec3 room = 0.25 * low / max(high, vec3(1.0e-4));
+    float lobe = min(amount, min(room.r, min(room.g, room.b)));
+    centre = (centre - lobe * (left + right + above + below)) / (1.0 - 4.0 * lobe);
+    return centre * centre;
 }
 
 // Far-field glare and diffraction of one compact source whose visible
@@ -171,6 +196,8 @@ void main() {
         vec3 inside = limb_px > 0.0 ? colour : min(textureLod(scene, uv + inward, 0.0).rgb, vec3(65000.0));
         vec3 outside = limb_px > 0.0 ? min(textureLod(scene, uv - inward, 0.0).rgb, vec3(65000.0)) : colour;
         colour = mix(outside, inside, clamp(0.5 + limb_px, 0.0, 1.0));
+    } else if (post.finish.z > 0.0) {
+        colour = sharpened(colour, uv, post.finish.z);
     }
     vec3 raw_colour = colour;
     // Reuse limb_ray & limb_ndc everywhere (eliminates duplicate normalize).
@@ -183,21 +210,17 @@ void main() {
     if (CLOUD_LOOK != 0 || post.tone.y >= 7.5) {
         vec3 sun_term = vec3(0.0);
         if (post.sun_light.w > 0.5) {
-            float ang = 2.0 * asin(clamp(0.5 * length(ray - post.sun.xyz), 0.0, 1.0));
-            const float disc_r = 0.02618;
+            // As a camera records it from orbit (iss074e0779393 and -0796544):
+            // no disc with an edge, but a white core that melts through pale
+            // yellow into a warm halo. It is the lens's light, so it lies over
+            // the limb too, and has the hue the air left the Sun.
+            float ang = degrees(2.0 * asin(clamp(0.5 * length(ray - post.sun.xyz), 0.0, 1.0)));
             vec3 e = post.sun_light.rgb;
-            if (ang < 1.03 * disc_r) {
-                float to_earth = acos(clamp(dot(ray, post.earth.xyz), -1.0, 1.0));
-                float behind = post.earth.w > 0.0 ? smoothstep(post.earth.w - 0.0005, post.earth.w + 0.0005, to_earth) : 1.0;
-                vec3 air = post.earth.w > 0.0 && to_earth < 1.5707
-                    ? unreal_limb_transmission((sin(to_earth) / sin(post.earth.w) - 1.0) * 6371.0)
-                    : vec3(1.0);
-                sun_term += e * vec3(1.0, 0.5, 0.25) * behind * air
-                    * (1.0 - smoothstep(0.97 * disc_r, 1.03 * disc_r, ang)) / (PI * disc_r * disc_r);
-            }
-            sun_term += min(dot(e, vec3(0.2126, 0.7152, 0.0722)) * 4.0, 1.0)
-                * vec3(2.049, 1.305, 0.912)
-                * pow(vec3(degrees(max(ang, disc_r))), -vec3(2.436, 2.587, 2.656));
+            float bright = dot(e, vec3(0.2126, 0.7152, 0.0722));
+            float core = ang * ang * (1.0 / (0.85 * 0.85));
+            sun_term = min(bright * 4.0, 1.0)
+                * (vec3(2.049, 1.305, 0.912) * pow(vec3(sqrt(ang * ang + 0.16)), -vec3(2.436, 2.587, 2.656))
+                    + e * vec3(1.0, 0.87, 0.68) * (6.0 / max(bright, 1.0e-4) / (1.0 + core * core * core)));
         }
         if (post.moon_light.w > 0.5 && post.moon_light.g > 0.0) {
             // The Moon's halo in the lens and the eye, at night only: the
@@ -216,8 +239,8 @@ void main() {
         vec3 graded = unreal_grade((raw_colour + bloom_add + sun_term) * u_vignette);
         vec3 useed = vec3(gl_FragCoord.xy, post.tone.z);
         vec3 u_srgb = mix(12.92 * graded, 1.055 * pow(graded, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, graded));
-        u_srgb = clamp(u_srgb + (hash13(useed + 3.7) + hash13(useed + 9.1) - 1.0) / 255.0, 0.0, 1.0);
-        out_color = vec4(mix(u_srgb / 12.92, pow((u_srgb + 0.055) / 1.055, vec3(2.4)), step(0.04045, u_srgb)), 1.0);
+        u_srgb = clamp(u_srgb + (hash13(useed + 3.7) + hash13(useed + 9.1) - 1.0) * post.finish.y, 0.0, 1.0);
+        out_color = vec4(stored(u_srgb), 1.0);
         return;
     }
 
@@ -306,8 +329,6 @@ void main() {
     float n2 = hash13(seed + 17.13);
     float grain = (n1 + n2 - 1.0) * post.tone.w * sqrt(max(luma, 0.002));
     srgb += grain;
-    srgb += (hash13(seed + 3.7) + hash13(seed + 9.1) - 1.0) / 255.0;
-    srgb = clamp(srgb, 0.0, 1.0);
-    colour = mix(srgb / 12.92, pow((srgb + 0.055) / 1.055, vec3(2.4)), step(0.04045, srgb));
-    out_color = vec4(colour, 1.0);
+    srgb += (hash13(seed + 3.7) + hash13(seed + 9.1) - 1.0) * post.finish.y;
+    out_color = vec4(stored(clamp(srgb, 0.0, 1.0)), 1.0);
 }

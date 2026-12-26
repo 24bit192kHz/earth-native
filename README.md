@@ -55,27 +55,33 @@ driven by NASA imagery, live NOAA data and exact ephemerides.
 - **Offline Max-Realism mode (toggleable).** Switch anytime between synced live
   NOAA clouds and a standalone offline look (`earth-native clouds unreal` /
   `live` / `toggle`, or `M` in the panel) with streamed 2D BC4 virtual-texture
-  clouds (up to 32K), Unreal-calibrated SkyAtmosphere (`g = 0.8` Mie) and ACES
+  clouds (up to 32K, with finer structure where the view is closer than the
+  map), Unreal's SkyAtmosphere with air of the real thickness, and ACES
   film grade, highlight-gated additive bloom for 1:1 native sharpness, and
-  procedural volumetric vertical-curtain aurora with zero live weather sync.
-  Nights are lit by the real Moon's phase, distance and height.
+  procedural volumetric vertical-curtain aurora with no weather feed: only the
+  snow and ice are today's (6-8 MB a day). Nights are lit by the real Moon's
+  phase, distance and height, and by the cities' measured light.
   Works immediately from your installed free NASA pack via
   `pipeline/unreal_pack.py`, or upgrades to a 32K cloud map (see
   [docs/DATA.md](docs/DATA.md#offline-max-realism-clouds)).
 - **Built to sit in the background.** Packed 2D block-compressed virtual
   textures (no 2D-array slice padding), lazy Moon & cloud render-target
-  residency, `B10G11R11` bloom, motion-gated redraws (12 fps calm floor up to
-  60 fps during fast motion), event-driven control subscribers, idle CPU
-  priority, and sleep detection on supported Wayland compositors. On Hyprland
-  only what windows leave visible is drawn: under two tiled windows a strip and
-  the borders, under a fullscreen one nothing (6–7 W of GPU power instead of
-  56–69 W with both monitors covered). On an RTX 3080 Ti driving **3440×1440 +
-  1080×2560** simultaneously at full native 1:1 resolution with the 500 m set:
-  **~474 MiB VRAM** and **~1.75 ms GPU** in offline Max-Realism mode (or
-  **~633 MiB VRAM** at 3440×1440 in Live NOAA mode) and **~1–1.5 % of one CPU
-  core**. GPU time varies with the scene and GPU clocks; see the
+  residency, `B10G11R11` bloom, event-driven control subscribers, idle CPU
+  priority, and sleep detection on supported Wayland compositors. From the ISS
+  the scene is drawn in full only a few times a second; the 30-60 frames each
+  monitor gets, on its own refresh clock, are made from those pictures
+  ([how](docs/PERFORMANCE.md#smooth-motion-from-fewer-full-pictures--2026-12-25)).
+  On Hyprland only what windows leave visible is drawn: under two tiled windows
+  a strip and the borders, under a fullscreen one nothing (6–7 W of GPU power
+  instead of 56–69 W with both monitors covered). On an RTX 3080 Ti driving
+  **3440×1440 + 2560×1080** simultaneously at full native 1:1 resolution with
+  the 500 m set, offline Max-Realism mode shows **40 and 50 frames a second**
+  with **a third of the GPU at its lowest clocks** (about 400 MHz), **~670 MiB
+  VRAM** (150 of it for the smooth motion) and **~3 % of one CPU core** at
+  2.8 GHz. GPU time varies with the scene and GPU clocks; see the
   [measured A/B](docs/PERFORMANCE.md).
-  The weather feed holds about 24 MB between updates.
+  The weather feed holds about 24 MB between updates; the Max-Realism look
+  draws none of it, so while that is on it updates once in 12 hours.
 - **Native everywhere.** Wayland via wlr-layer-shell (Hyprland, Sway, KDE
   Plasma, niri, river, labwc, Wayfire…) and Xorg via an EWMH desktop window on
   every monitor. Multi-monitor desktops share one continuous camera.

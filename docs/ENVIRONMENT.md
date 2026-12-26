@@ -24,6 +24,7 @@ renderer fills these in from the data directory unless already set),
 | `EARTH_NATIVE_STATIC_VT_BUDGET_MB` | `src/vulkan.rs` | setting | GPU memory for the streamed night-light, cloud-map and relief tiles. |
 | `EARTH_NATIVE_LOOK` | `src/vulkan.rs` | setting | `physical` for the ungraded raw-camera colours and exposure; `sen-ungraded` for the Sen exposure without its grade; anything else is the default graded look. |
 | `EARTH_NATIVE_DRAW_HIDDEN` | `src/wayland/visibility.rs` | setting | Set to draw every frame whole even where opaque windows cover the wallpaper (Hyprland). |
+| `EARTH_NATIVE_SMOOTH` | `src/wayland/smooth.rs` | setting | `0` draws every frame in full instead of making the frames of the ISS view from a few full pictures a second (Wayland). |
 | `EARTH_NATIVE_BODY` | `src/body.rs` | setting | The body shown at start-up (default the Earth). |
 | `EARTH_NATIVE_BOOKMARKS` | `src/wayland/control.rs` | setting | Path of the bookmarks file used by the control socket. |
 | `EARTH_NATIVE_PLACES_DIR` | `src/wayland/control.rs` | setting | Directory of the place-name files for search and "what is here". |
@@ -41,6 +42,7 @@ renderer fills these in from the data directory unless already set),
 | `EARTH_NATIVE_CLOUDS_A`, `EARTH_NATIVE_CLOUDS_BA` | `src/day_color.rs`, `src/data_dir.rs` | asset path | The static cloud map (one channel) and the live cloud texture slot. |
 | `EARTH_NATIVE_RELIEF` | `src/vulkan.rs` | asset path | Relief normals; without it the ground is flat-shaded. |
 | `EARTH_NATIVE_HEIGHT` | `src/day_color.rs` | asset path | The packed height map. |
+| `EARTH_NATIVE_GROUND_WHITE` | `src/ground_today.rs` | asset path | The max-realism look's map of today's snow and ice (default: `ground-white.bc4` beside the weather manifest). |
 | `EARTH_NATIVE_TILING_NOISE` | `src/day_color.rs` | asset path | The tiling noise texture for cloud detail and aurora rays. |
 | `EARTH_NATIVE_DESERT_CLOUD_MASK` | `src/day_color.rs` | asset path | A mask texture loaded with the day maps. |
 | `EARTH_NATIVE_CLOUD_HEIGHT` | `src/vulkan.rs` | asset path | An authored cloud height texture; unset in normal use. |
@@ -48,12 +50,13 @@ renderer fills these in from the data directory unless already set),
 | `EARTH_NATIVE_MOON`, `EARTH_NATIVE_MOON_RELIEF`, `EARTH_NATIVE_MOON_HEIGHT` | `src/day_color.rs` | asset path | The Moon's colour, relief and height maps. |
 | `EARTH_NATIVE_MERCURY`, `EARTH_NATIVE_VENUS`, `EARTH_NATIVE_MARS`, `EARTH_NATIVE_JUPITER`, `EARTH_NATIVE_SATURN`, `EARTH_NATIVE_SATURN_RING`, `EARTH_NATIVE_URANUS`, `EARTH_NATIVE_NEPTUNE` | `src/day_color.rs` | asset path | The planets' maps and Saturn's ring profile. |
 | `EARTH_NATIVE_BODY_RESIDENCY` | `src/vulkan.rs` | test hook | `1` or `true` lets the renderer evict the Earth's textures while another body is shown (off by default). |
-| `EARTH_NATIVE_CONTINUOUS` | `src/wayland.rs` | test hook | `1` draws every tick instead of only when the picture moves: a steady load for GPU timing. `tools/render-isolated` sets it. |
+| `EARTH_NATIVE_CONTINUOUS` | `src/wayland.rs` | test hook | `1` draws every tick instead of only when the picture moves, and times every frame instead of one in 30: a steady load for GPU timing. `tools/render-isolated` sets it. |
 | `EARTH_NATIVE_NO_CLOUDS` | `src/vulkan.rs` | test hook | Draws the Earth without clouds. |
 | `EARTH_NATIVE_NO_CLOUD_VOLUME` | `src/vulkan.rs` | test hook | Keeps the flat cloud layer at every zoom (no ray-marched cumulus). |
 | `EARTH_NATIVE_SUN_OVERHEAD` | `src/wayland.rs` | test hook | Keeps the ground under the camera in daylight (Sun 30 degrees off the zenith) for texture review. |
 | `EARTH_NATIVE_REPLAY_TIME` | `src/wayland.rs` | test hook | `1`: small `time unix` steps ease the exposure instead of re-metering as a cut (dusk replays). |
 | `EARTH_NATIVE_DEBUG_VIEW` | `src/vulkan.rs` | test hook | `x,y,w,h;x,y,w,h`: redraw only these output rectangles on most frames, to test partial frames. |
+| `EARTH_NATIVE_SMOOTH_DEBUG` | `src/wayland/smooth.rs` | test hook | Logs every frame made between stills: its moment, the scene's time and how late it was. |
 | `EARTH_NATIVE_VISIBILITY_DEBUG` | `src/wayland/visibility.rs` | test hook | Logs every change of what the renderer believes windows cover. |
 | `EARTH_NATIVE_METER_DEBUG` | `src/vulkan/post.rs` | test hook | Prints the exposure meter's reading every frame. |
 | `EARTH_NATIVE_SHADER_STATS` | `src/vulkan/shader_stats.rs` | test hook | `1` logs the driver's per-shader statistics (register count, binary size) at pipeline creation. |
@@ -68,7 +71,7 @@ renderer fills these in from the data directory unless already set),
 | `EARTH_NATIVE_NO_CLOUD_DETAIL` | `pipeline/data_pipeline.py` | test hook | Skips the 1 km geostationary imagery (`clouds-detail.bc4`). |
 | `EARTH_NATIVE_NO_CLOUD_VEIL` | `pipeline/data_pipeline.py` | test hook | Skips the thin-cloud veil from GOES optical depth. |
 | `EARTH_NATIVE_NO_CLOUD_WIND` | `pipeline/data_pipeline.py` | test hook | Leaves the clouds where they were observed (no carrying along the model wind). |
-| `EARTH_NATIVE_NO_SNOW` | `pipeline/data_pipeline.py` | test hook | Skips the NOAA IMS snow and lake-ice layer. |
+| `EARTH_NATIVE_NO_SNOW` | `pipeline/data_pipeline.py` | test hook | Skips the NOAA IMS snow and lake-ice layer, and the max-realism look's map of both. |
 | `EARTH_NATIVE_NO_GLM` | `pipeline/data_pipeline.py` | test hook | Skips the GOES lightning mappers; storms are placed by the model and cold cloud tops only. |
 
 The unit tests set the five `NO_` switches so they stay offline.

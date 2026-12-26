@@ -24,7 +24,7 @@ use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum,
 };
 use wayland_protocols::wp::presentation_time::client::{
-    wp_presentation::WpPresentation,
+    wp_presentation::{self, WpPresentation},
     wp_presentation_feedback::{self, WpPresentationFeedback},
 };
 use wayland_protocols::xdg::xdg_output::zv1::client::{
@@ -54,13 +54,15 @@ use crate::{
     debug_scenes::{self, DebugScene},
     ipc,
     orbit::{unix_utc_timestamp, IssTracker},
-    vulkan::{FrameUniforms, LogicalRect, Renderer, RendererResult},
+    vulkan::{FrameUniforms, LogicalRect, OutputView, Renderer, RendererResult},
 };
 
 pub mod x11;
 mod control;
 mod hypr_ipc;
 mod layer_fade;
+mod pace;
+mod smooth;
 mod travel;
 mod visibility;
 
@@ -153,6 +155,15 @@ fn motion_frame_rate(rate_px_per_s: f32, max_frame_rate: f32) -> u32 {
         .min(affordable)
 }
 
+/// The rung to draw at now, `current` while it is still about right: a speed
+/// that swings around a rung's edge flipped the cadence between two rungs
+/// every few seconds, and a cadence that keeps changing shows more than
+/// either of them.
+fn held_motion_frame_rate(current: u32, rate_px_per_s: f32, max_frame_rate: f32) -> u32 {
+    let rung = |factor: f32| motion_frame_rate(rate_px_per_s * factor, max_frame_rate);
+    if (rung(0.88)..=rung(1.12)).contains(&current) { current } else { rung(1.0) }
+}
+
 /// What a frame shows: the camera and its projection tangents.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ViewSample {
@@ -187,6 +198,34 @@ fn reprojected_ndc(a: &ViewSample, b: &ViewSample, ndc: Vec2) -> Option<Vec2> {
         offset.dot(b.pose.right) / (depth * b.tan_half_fov_x),
         offset.dot(b.pose.up) / (depth * b.tan_half_fov_y),
     ))
+}
+
+/// The largest step (physical px) on one output from view `a` to view `b`,
+/// over a 3x3 grid.
+fn output_motion_px(output: &OutputState, a: &ViewSample, b: &ViewSample, cached: &CachedProjection) -> f32 {
+    let size = cached.bounds.size;
+    if a == b || !(size.x > 0.0 && size.y > 0.0) {
+        return 0.0;
+    }
+    let Some(rect) = output.logical_rect() else { return 0.0 };
+    let half = size * (0.5 * output.scale_factor() as f32);
+    let mut motion = 0.0_f32;
+    for fy in [0.02, 0.5, 0.98] {
+        for fx in [0.02, 0.5, 0.98] {
+            let x = rect.origin.x + fx * rect.size.x;
+            let y = rect.origin.y + fy * rect.size.y;
+            let ndc = Vec2::new(
+                2.0 * (x - cached.focus.x) / size.x,
+                2.0 * (cached.focus.y - y) / size.y,
+            );
+            let step = match reprojected_ndc(a, b, ndc) {
+                Some(moved) => ((moved.x - ndc.x) * half.x).hypot((moved.y - ndc.y) * half.y),
+                None => 2.0 * half.x.max(half.y),
+            };
+            motion = motion.max(step);
+        }
+    }
+    motion
 }
 
 /// Rolling count of actually-rendered frames over the last whole second.
@@ -252,6 +291,8 @@ struct OutputState {
     xdg_output: Option<ZxdgOutputV1>,
     name: Option<String>,
     mode: PixelSize,
+    /// Seconds between two of its refreshes, once known.
+    refresh: Option<f64>,
     scale: i32,
     transform: OutputTransform,
     logical_position: Option<Vec2>,
@@ -376,8 +417,16 @@ pub struct NativeApp {
     layer_fade: layer_fade::LayerFadeWatch,
     /// Which parts of each output opaque windows cover (visibility.rs).
     visibility: visibility::Visibility,
+    /// Bits a channel of each monitor by name, as last read.
+    colour_depths: Vec<(String, u32)>,
+    /// The frames made between rendered ones, and when each output's next
+    /// frame is due (smooth.rs).
+    smooth: smooth::Smooth,
     /// A window uncovered the wallpaper: draw before the frame timer fires.
     render_wake: bool,
+    /// More of the wallpaper may show than the last frame drew. (`dirty`
+    /// says that the picture itself changed.)
+    uncovered: bool,
     /// Hyprland reported a change: when (until the next frame is drawn),
     /// when its window list was last read for one, and when to read it
     /// again after a burst of events.
@@ -468,6 +517,8 @@ pub struct NativeApp {
     prev_moon: [f32; 3],
     prev_sample_at: Option<Instant>,
     motion_rate_px_per_s: f32,
+    /// The rung of MOTION_FRAME_RATES that rate asks for (0: none).
+    motion_rung: u32,
     renderer_clean: bool,
     idle_interval: Duration,
     stopping: bool,
@@ -542,7 +593,10 @@ impl NativeApp {
             layers: BTreeMap::new(),
             layer_fade: layer_fade::LayerFadeWatch::new(now),
             visibility: visibility::Visibility::new(now),
+            colour_depths: Vec::new(),
+            smooth: smooth::Smooth::new(),
             render_wake: false,
+            uncovered: false,
             wake_asked: None,
             compositor_polled: None,
             compositor_repoll: None,
@@ -572,6 +626,7 @@ impl NativeApp {
             prev_moon: [0.0; 3],
             prev_sample_at: None,
             motion_rate_px_per_s: 0.0,
+            motion_rung: 0,
             renderer_clean: true,
             idle_interval: IDLE_MIN_INTERVAL,
             controlled_output: None,
@@ -643,7 +698,8 @@ impl NativeApp {
         if self.debug_mode || self.is_interactive(Instant::now()) {
             return None;
         }
-        self.visibility.idle_for(Instant::now(), self.layers.keys().copied())
+        self.visibility.idle_for(Instant::now(),
+            self.layers.keys().copied().filter(|id| !self.renderer.output_suspended(*id)))
     }
 
     /// Reads the compositor's window list when due and re-arms the probes;
@@ -666,7 +722,7 @@ impl NativeApp {
         }).collect();
         let wait = self.visibility.tick(Instant::now(), &facts, self.compositor.as_ref(), &qh);
         if std::mem::take(&mut self.visibility.wake) {
-            self.dirty = true;
+            self.uncovered = true;
             self.render_wake = true;
         }
         wait
@@ -689,7 +745,7 @@ impl NativeApp {
         } else {
             self.compositor_repoll = Some(now + Duration::from_millis(40));
         }
-        self.dirty = true;
+        self.uncovered = true;
         self.render_wake = true;
     }
 
@@ -699,14 +755,19 @@ impl NativeApp {
     }
 
     pub fn next_frame_interval(&self) -> Duration {
+        let now = Instant::now();
         let mode = if self.renderer.all_outputs_suspended() {
             return IDLE_MAX_INTERVAL;
         } else if let Some(wait) = self.covered_idle() {
             return wait.clamp(Duration::from_millis(5), visibility::REFRESH);
         } else if self.debug_mode {
             return frame_interval(DEBUG_FRAME_RATE);
-        } else if self.is_interactive(Instant::now()) {
+        } else if self.is_interactive(now) {
+            // (Before `smooth`: what is steered is drawn in full, and under
+            // cover it draws nothing, so its schedule would stand still.)
             frame_interval(INTERACTIVE_FRAME_RATE)
+        } else if let Some(wait) = self.smooth.wait(now) {
+            return wait;
         } else if self.riding_iss() {
             frame_interval(ONBOARD_FRAME_RATE)
         } else if self.time.is_running() {
@@ -718,7 +779,7 @@ impl NativeApp {
         };
         // A typical-day cloud frame on its way: look again soon to show it.
         let mode = if self.climate.busy() { mode.min(Duration::from_millis(100)) } else { mode };
-        match self.motion_frame_rate() {
+        match self.motion_rung {
             0 => mode,
             rate => mode.min(frame_interval(rate)),
         }
@@ -731,7 +792,17 @@ impl NativeApp {
             // frame is drawn.
             return 0;
         }
-        frame_rate_of(self.next_frame_interval())
+        self.smooth.target_rate().unwrap_or_else(|| frame_rate_of(self.next_frame_interval()))
+    }
+
+    /// Frames a second seen on the screen: on the output that gets the most,
+    /// as the compositor reports them, or as drawn where it does not say.
+    fn measured_frame_rate(&self) -> u32 {
+        if self.renderer.all_outputs_suspended() {
+            return 0;
+        }
+        self.smooth.seen_rate(Instant::now())
+            .map_or_else(|| self.frame_cadence.per_second(Instant::now()), |rate| rate.round() as u32)
     }
 
     /// The cadence the picture's own motion asks for (0: the mode's rate
@@ -739,7 +810,7 @@ impl NativeApp {
     fn motion_frame_rate(&self) -> u32 {
         let gpu_ms = self.renderer.last_gpu_ms();
         let affordable = if gpu_ms > 0.0 { MOTION_GPU_SHARE * 1000.0 / gpu_ms } else { f32::INFINITY };
-        motion_frame_rate(self.motion_rate_px_per_s, affordable)
+        held_motion_frame_rate(self.motion_rung, self.motion_rate_px_per_s, affordable)
     }
 
     fn riding_iss(&self) -> bool {
@@ -984,13 +1055,33 @@ impl NativeApp {
     }
 
     pub fn render_frame(&mut self) -> RendererResult<()> {
+        let now = Instant::now();
+        self.smooth.look_again(now);
         if self.renderer.all_outputs_suspended() {
             // Leave streaming, metering and animation asleep together.
             // The Wayland source still dispatches power and IPC events.
-            self.last_tick = Instant::now();
+            self.last_tick = now;
+            self.smooth.rest();
             return Ok(());
         }
-        let now = Instant::now();
+        let Some(seen) = self.visible_parts(now) else {
+            self.smooth.rest();
+            return Ok(());
+        };
+        let (seconds, microseconds) = self.advance(now)?;
+        let Some(cached) = self.current_projection() else {
+            return Ok(());
+        };
+        if self.smooth_applies(now) {
+            return self.render_smooth(now, &seen, &cached);
+        }
+        self.leave_smooth()?;
+        self.render_directly(now, &seen, seconds, microseconds, &cached)
+    }
+
+    /// What of each output shows between opaque windows (visibility.rs), or
+    /// None when nothing does anywhere.
+    fn visible_parts(&mut self, now: Instant) -> Option<Vec<(u32, visibility::Seen)>> {
         if self.compositor_repoll.is_some_and(|due| now >= due) {
             self.compositor_repoll = None;
             self.visibility.nudge(now);
@@ -1001,33 +1092,42 @@ impl NativeApp {
             self.update_desktop_layout();
             self.layout_dirty = false;
         }
-        // What of each output shows between opaque windows (visibility.rs).
-        // A debug run and a waiting readback always get the whole frame.
-        let mut views: Vec<(u32, crate::vulkan::OutputView)> = Vec::with_capacity(self.layers.len());
+        // A monitor that sleeps beside one that does not shows nothing. A
+        // debug run and a waiting readback always get the whole frame.
+        let mut outputs: Vec<(u32, visibility::Seen)> = Vec::with_capacity(self.layers.len());
         for id in self.layers.keys() {
-            let (view, changed) = if self.debug_mode || self.renderer.capture_pending(*id) || continuous_rendering() {
-                (crate::vulkan::OutputView::Full, false)
+            let (seen, changed) = if self.renderer.output_suspended(*id) {
+                (visibility::Seen::NOTHING, false)
+            } else if self.debug_mode || self.renderer.capture_pending(*id) || continuous_rendering() {
+                (visibility::Seen::WHOLE, false)
             } else {
-                self.visibility.view(*id, now)
+                self.visibility.seen(*id, now)
             };
-            self.dirty |= changed;
-            views.push((*id, view));
+            self.uncovered |= changed;
+            outputs.push((*id, seen));
         }
-        if !views.is_empty() && views.iter().all(|(_, view)| *view == crate::vulkan::OutputView::Hidden) {
+        if !outputs.is_empty() && outputs.iter().all(|(_, seen)| seen.to_draw() == OutputView::Hidden) {
             // Nothing shows anywhere: like outputs asleep, leave streaming,
             // metering and animation alone until something does.
-            for (id, view) in views {
-                self.renderer.set_output_view(id, view);
+            for (id, _) in outputs {
+                self.renderer.set_output_view(id, OutputView::Hidden);
             }
             self.covered_since.get_or_insert(now);
             self.last_tick = now;
-            return Ok(());
+            return None;
         }
         if self.covered_since.take().is_some_and(|since| now.duration_since(since) > Duration::from_secs(5)) {
             // Back after a while under cover: meter afresh, as after sleep.
             self.renderer.snap_exposure();
             self.dirty = true;
         }
+        Some(outputs)
+    }
+
+    /// Moves the clock and everything that moves by itself (camera easing,
+    /// flights, held keys) on to now: the scene's time, in seconds and
+    /// microseconds.
+    fn advance(&mut self, now: Instant) -> RendererResult<(i64, i32)> {
         let wall_timestamp = unix_utc_timestamp(SystemTime::now())
             .ok_or("system time is outside the supported Unix timestamp range")?;
         let (active_seconds, active_microseconds) = if self.debug_mode {
@@ -1070,12 +1170,12 @@ impl NativeApp {
                 self.camera.set_base_orbit_direction(direction);
             }
         }
-        self.update_celestial_state(active_seconds);
+        Ok((active_seconds, active_microseconds))
+    }
 
-        let Some(desktop) = self.desktop else {
-            return Ok(());
-        };
-        let bounds = desktop.bounds;
+    /// The projection onto the desktop as it is laid out now.
+    fn current_projection(&mut self) -> Option<CachedProjection> {
+        let bounds = self.desktop?.bounds;
         // The outputs-map scan inside focus_point and the GlobalProjection tan
         // math run only when the cache key changes (bounds, focus-output name,
         // or debug flag). A clean frame only compares the key, so hotplug and
@@ -1088,15 +1188,16 @@ impl NativeApp {
         if !cache_current {
             self.refresh_projection_cache();
         }
-        let Some(cached) = self.cached_projection.clone() else {
-            return Ok(());
-        };
-        let focus = cached.focus;
+        self.cached_projection.clone()
+    }
+
+    /// Where the camera is at a moment of the scene's time, and its lens.
+    fn view_at(&mut self, now: Instant, seconds: i64, microseconds: i32, cached: &CachedProjection) -> ViewSample {
         let pose = match self.advance_body_flight(now) {
             Some(pose) => Some((pose, 1.0)),
-            None => match self.space_pose(active_seconds, active_microseconds, &cached) {
+            None => match self.space_pose(seconds, microseconds, cached) {
                 Some(pose) => Some(pose),
-                None => self.onboard_pose(active_seconds, active_microseconds, &cached),
+                None => self.onboard_pose(seconds, microseconds, cached),
             },
         };
         let orbit_pose = if self.renderer.body() == crate::body::Body::Earth || self.debug_mode {
@@ -1117,6 +1218,23 @@ impl NativeApp {
             },
         };
         self.last_pose = Some(view.pose);
+        view
+    }
+
+    /// Draws the scene as it is now on every output and shows it at once: the
+    /// way of every view that is steered, flown, on another body or not in
+    /// step with the clock.
+    fn render_directly(
+        &mut self,
+        now: Instant,
+        seen: &[(u32, visibility::Seen)],
+        seconds: i64,
+        microseconds: i32,
+        cached: &CachedProjection,
+    ) -> RendererResult<()> {
+        self.update_celestial_state(seconds);
+        let view = self.view_at(now, seconds, microseconds, cached);
+        let uncovered = std::mem::take(&mut self.uncovered);
 
         // Motion-adaptive idle: continuous drift (easing, ISS, celestial) no
         // longer sets `dirty`, so present once its accumulated projection
@@ -1126,12 +1244,14 @@ impl NativeApp {
         // present exactly as before. Every other tick samples the view too:
         // its drift rate also sets the motion-adaptive cadence.
         if self.debug_mode {
-            if !self.dirty && !self.is_interactive(now) {
+            if !self.dirty && !uncovered && self.renderer_clean && !self.is_interactive(now) {
                 return Ok(());
             }
         } else {
-            let motion_px = self.sample_motion(now, &view, &cached);
+            let motion_px = self.sample_motion(now, &view, cached);
+            self.motion_rung = self.motion_frame_rate();
             if !self.dirty
+                && !uncovered
                 && !self.riding_iss()
                 && !(self.time.is_live() && self.renderer.has_weather_animation())
                 && !self.time.is_running()
@@ -1149,6 +1269,61 @@ impl NativeApp {
                 self.idle_interval = IDLE_MIN_INTERVAL;
             }
         }
+        let uniforms = self.scene_uniforms(&view, seconds, microseconds, cached);
+        if self.is_interactive(Instant::now()) {
+            self.renderer.steer_exposure();
+        }
+        let render_started = Instant::now();
+        for (id, seen) in seen {
+            let view = seen.to_draw();
+            if view != OutputView::Hidden {
+                self.ask_when_seen(*id);
+            }
+            self.set_output_view(*id, &view);
+        }
+        // EARTH_NATIVE_CONTINUOUS=1 disables the motion gate, so a pinned
+        // scene keeps rendering: a steady GPU benchmark for A/B work.
+        let still_dirty = self.renderer.render(uniforms)? || continuous_rendering();
+        if let Some(asked) = self.wake_asked.take() {
+            self.last_wake_ms = asked.elapsed().as_secs_f32() * 1000.0;
+        }
+        for (id, seen) in seen {
+            let view = seen.to_draw();
+            if view != OutputView::Hidden {
+                self.visibility.drew(*id, view == OutputView::Full, render_started);
+            }
+        }
+        self.dirty = false;
+        self.renderer_clean = !still_dirty;
+        // The frame on screen now matches the current vectors: rebase the
+        // motion gate here (and only here) so skipped drift never compounds.
+        self.presented_view = Some(view);
+        let (sun_now, moon_now) = self.effective_celestial();
+        self.presented_sun = sun_now;
+        self.presented_moon = moon_now;
+        self.prev_view = Some(view);
+        self.prev_sun = sun_now;
+        self.prev_moon = moon_now;
+        self.prev_sample_at = Some(render_started);
+        self.last_render_ms = render_started.elapsed().as_secs_f32() * 1000.0;
+        self.frame_cadence.record_render(render_started);
+        Ok(())
+    }
+
+    /// Tells the renderer what of an output shows, in the output's pixels.
+    fn set_output_view(&mut self, output_id: u32, view: &OutputView) {
+        let scale = self.outputs.get(&output_id).map_or(1, OutputState::scale_factor);
+        let view = match view {
+            OutputView::Region(rects) => OutputView::Region(rects.iter().map(|rect| rect.map(|value| value * scale)).collect()),
+            other => other.clone(),
+        };
+        self.renderer.set_output_view(output_id, view);
+    }
+
+    /// Everything the renderer needs to draw `view` at a moment of the
+    /// scene's time.
+    fn scene_uniforms(&mut self, view: &ViewSample, seconds: i64, microseconds: i32, cached: &CachedProjection) -> FrameUniforms {
+        let (bounds, focus) = (cached.bounds, cached.focus);
         let celestial = self.celestial_state;
         // The debug scene pins the Sun for Earth regression views; every other
         // body gets its own currently correct Sun against the fixed stars.
@@ -1255,8 +1430,8 @@ impl NativeApp {
         } else {
             sun_direction
         };
-        let uniforms = FrameUniforms {
-            unix_seconds: active_seconds,
+        FrameUniforms {
+            unix_seconds: seconds,
             nasa_materials: false,
             nasa_clouds: false,
             weather_valid_unix_utc: 0,
@@ -1295,8 +1470,8 @@ impl NativeApp {
             greenwich_sidereal_radians,
             moon_illuminated_fraction,
             moon_phase_angle_radians,
-            time_of_day_seconds: ((active_seconds % 86_400) as f32)
-                + (active_microseconds as f32) * 1.0e-6,
+            time_of_day_seconds: ((seconds % 86_400) as f32)
+                + (microseconds as f32) * 1.0e-6,
             tan_half_fov_x: projection.tan_half_fov_x,
             tan_half_fov_y: projection.tan_half_fov_y,
             focus_x: focus.x,
@@ -1307,46 +1482,7 @@ impl NativeApp {
             body_point_count,
             drawn_body,
             companion,
-        };
-        if self.is_interactive(Instant::now()) {
-            self.renderer.steer_exposure();
         }
-        let render_started = Instant::now();
-        for (id, view) in &views {
-            let scale = self.outputs.get(id).map_or(1, OutputState::scale_factor);
-            let view = match view {
-                crate::vulkan::OutputView::Region(rects) => crate::vulkan::OutputView::Region(
-                    rects.iter().map(|rect| rect.map(|value| value * scale)).collect()),
-                other => other.clone(),
-            };
-            self.renderer.set_output_view(*id, view);
-        }
-        // EARTH_NATIVE_CONTINUOUS=1 disables the motion gate, so a pinned
-        // scene keeps rendering: a steady GPU benchmark for A/B work.
-        let still_dirty = self.renderer.render(uniforms)? || continuous_rendering();
-        if let Some(asked) = self.wake_asked.take() {
-            self.last_wake_ms = asked.elapsed().as_secs_f32() * 1000.0;
-        }
-        for (id, view) in &views {
-            if *view != crate::vulkan::OutputView::Hidden {
-                self.visibility.drew(*id, *view == crate::vulkan::OutputView::Full, render_started);
-            }
-        }
-        self.dirty = still_dirty;
-        self.renderer_clean = !still_dirty;
-        // The frame on screen now matches the current vectors: rebase the
-        // motion gate here (and only here) so skipped drift never compounds.
-        self.presented_view = Some(view);
-        let (sun_now, moon_now) = self.effective_celestial();
-        self.presented_sun = sun_now;
-        self.presented_moon = moon_now;
-        self.prev_view = Some(view);
-        self.prev_sun = sun_now;
-        self.prev_moon = moon_now;
-        self.prev_sample_at = Some(render_started);
-        self.last_render_ms = render_started.elapsed().as_secs_f32() * 1000.0;
-        self.frame_cadence.record_render(render_started);
-        Ok(())
     }
 
     fn update_celestial_state(&mut self, unix_seconds: i64) {
@@ -1473,41 +1609,11 @@ impl NativeApp {
     /// The largest on-screen step (physical px) from view `a` to view `b`,
     /// over a 3x3 grid on each output.
     fn view_motion_px(&self, a: &ViewSample, b: &ViewSample, cached: &CachedProjection) -> f32 {
-        let size = cached.bounds.size;
-        if a == b || !(size.x > 0.0 && size.y > 0.0) {
-            return 0.0;
-        }
-        let scale = self
-            .outputs
-            .values()
-            .map(|output| output.scale_factor())
-            .max()
-            .unwrap_or(1)
-            .max(1) as f32;
-        let half = size * (0.5 * scale);
-        let mut motion = 0.0_f32;
-        for (id, output) in &self.outputs {
-            if !self.renderer.output_is_active(*id) {
-                continue;
-            }
-            let Some(rect) = output.logical_rect() else { continue };
-            for fy in [0.02, 0.5, 0.98] {
-                for fx in [0.02, 0.5, 0.98] {
-                    let x = rect.origin.x + fx * rect.size.x;
-                    let y = rect.origin.y + fy * rect.size.y;
-                    let ndc = Vec2::new(
-                        2.0 * (x - cached.focus.x) / size.x,
-                        2.0 * (cached.focus.y - y) / size.y,
-                    );
-                    let step = match reprojected_ndc(a, b, ndc) {
-                        Some(moved) => ((moved.x - ndc.x) * half.x).hypot((moved.y - ndc.y) * half.y),
-                        None => 2.0 * half.x.max(half.y),
-                    };
-                    motion = motion.max(step);
-                }
-            }
-        }
-        motion
+        self.outputs
+            .iter()
+            .filter(|(id, _)| self.renderer.output_is_active(**id))
+            .map(|(_, output)| output_motion_px(output, a, b, cached))
+            .fold(0.0, f32::max)
     }
 
     fn apply_debug_scene(&mut self) {
@@ -1939,7 +2045,7 @@ impl NativeApp {
             }
         };
         format!(
-            "ok running outputs={} configured={} control={} view={} exposure_ev={:.2} night_ev={:.2} iss={} iss_tle_epoch={} iss_tle_age_hours={:.1} fps={} measured_fps={} frame_ms={:.2} motion_px_s={:.0} compositor_events={} wake_ms={:.1} {} {}",
+            "ok running outputs={} configured={} control={} view={} exposure_ev={:.2} night_ev={:.2} iss={} iss_tle_epoch={} iss_tle_age_hours={:.1} fps={} measured_fps={} {} frame_ms={:.2} motion_px_s={:.0} compositor_events={} wake_ms={:.1} {} {}",
             self.outputs.len(),
             self.x11.as_ref().map_or(self.layers.len(), x11::X11Parts::window_count),
             control,
@@ -1950,7 +2056,8 @@ impl NativeApp {
             iss_tle_epoch,
             iss_tle_age_hours,
             self.current_frame_rate(),
-            if self.renderer.all_outputs_suspended() { 0 } else { self.frame_cadence.per_second(Instant::now()) },
+            self.measured_frame_rate(),
+            self.smooth_fields(),
             self.last_render_ms,
             self.motion_rate_px_per_s,
             self.compositor_events,
@@ -2192,6 +2299,7 @@ impl NativeApp {
     }
 
     fn configure_layer_surface(&mut self, output_id: u32, serial: u32, width: u32, height: u32) {
+        self.colour_depths = hypr_ipc::colour_depths();
         let Some(layer) = self.layers.get_mut(&output_id) else {
             return;
         };
@@ -2242,11 +2350,16 @@ impl NativeApp {
             display: display.id().as_ptr().cast::<vk::wl_display>(),
             surface: layer.surface.id().as_ptr().cast::<vk::wl_surface>(),
         };
+        // A 10-bit desktop gets 10-bit frames (the first output made settles
+        // the format for all of them).
+        let depth = |name: &str| self.colour_depths.iter().find(|(monitor, _)| monitor == name).map_or(8, |(_, bits)| *bits);
+        self.renderer.set_deep_colour(self.colour_depths.iter().any(|(_, bits)| *bits >= 10));
         if let Err(error) = unsafe {
             self.renderer.configure_output(output_id, source, extent, viewport, &output_name)
         } {
             eprintln!("earth-native: Vulkan output {output_id} configuration failed: {error}");
         }
+        self.renderer.set_output_depth(output_id, depth(&output_name));
         self.layout_dirty = true;
         if self.controlled_output == Some(output_id) {
             self.apply_input_region(output_id, true);
@@ -2411,6 +2524,7 @@ impl Dispatch<WlRegistry, ()> for NativeApp {
                 }
                 state.renderer.destroy_output(name);
                 state.visibility.remove_output(name);
+                state.smooth.remove_output(name);
                 if let Some(layer) = state.layers.remove(&name) {
                     layer.layer_surface.destroy();
                     layer.surface.destroy();
@@ -2487,11 +2601,12 @@ impl Dispatch<WlOutput, OutputToken> for NativeApp {
                 flags,
                 width,
                 height,
-                ..
+                refresh,
             } => {
                 if matches!(flags, WEnum::Value(value) if value.contains(wl_output::Mode::Current))
                 {
                     output.mode = PixelSize::new(width.max(0) as u32, height.max(0) as u32);
+                    output.refresh = (refresh > 0).then(|| 1000.0 / f64::from(refresh));
                 }
             }
             wl_output::Event::Scale { factor } => output.scale = factor.max(1),
@@ -2962,7 +3077,21 @@ delegate_noop!(NativeApp: ignore WlShmPool);
 delegate_noop!(NativeApp: ignore wayland_client::protocol::wl_buffer::WlBuffer);
 delegate_noop!(NativeApp: ignore WlSubcompositor);
 delegate_noop!(NativeApp: ignore WlSubsurface);
-delegate_noop!(NativeApp: ignore WpPresentation);
+
+impl Dispatch<WpPresentation, ()> for NativeApp {
+    fn event(
+        state: &mut Self,
+        _: &WpPresentation,
+        event: wp_presentation::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_presentation::Event::ClockId { clk_id } = event {
+            state.smooth.presented_on(clk_id);
+        }
+    }
+}
 
 impl Dispatch<WpPresentationFeedback, visibility::ProbeToken> for NativeApp {
     fn event(
@@ -2980,8 +3109,28 @@ impl Dispatch<WpPresentationFeedback, visibility::ProbeToken> for NativeApp {
         };
         state.visibility.answer(*token, presented, Instant::now());
         if std::mem::take(&mut state.visibility.wake) {
-            state.dirty = true;
+            state.uncovered = true;
             state.render_wake = true;
+        }
+    }
+}
+
+impl Dispatch<WpPresentationFeedback, smooth::FrameToken> for NativeApp {
+    fn event(
+        state: &mut Self,
+        _: &WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        token: &smooth::FrameToken,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wp_presentation_feedback::Event::Presented { tv_sec_hi, tv_sec_lo, tv_nsec, refresh, .. } => {
+                let seconds = u64::from(tv_sec_hi) << 32 | u64::from(tv_sec_lo);
+                state.smooth.frame_appeared(*token, seconds, tv_nsec, refresh);
+            }
+            wp_presentation_feedback::Event::Discarded => state.smooth.frame_lost(*token),
+            _ => {}
         }
     }
 }
@@ -3068,7 +3217,7 @@ fn angular_radius_degrees(radius_earth_radii: f64, distance_earth_radii: f64) ->
         .to_degrees()
 }
 
-fn continuous_rendering() -> bool {
+pub(crate) fn continuous_rendering() -> bool {
     static CONTINUOUS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CONTINUOUS.get_or_init(|| std::env::var_os("EARTH_NATIVE_CONTINUOUS").is_some_and(|value| value == "1"))
 }

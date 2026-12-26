@@ -161,6 +161,10 @@ layout(constant_id = 0) const int METER_MODE = 0;
 // themselves.
 layout(set = 2, binding = 0) uniform sampler2D cloud_layer;
 layout(set = 2, binding = 1) uniform sampler2D cloud_shadow_layer;
+// The max look's aurora (aurora_layer.frag), when bit 4096 of material_state.x
+// says it was drawn: in front of the ray's lowest point, and behind it.
+layout(set = 2, binding = 3) uniform sampler2D aurora_front;
+layout(set = 2, binding = 4) uniform sampler2D aurora_behind;
 // Standalone IncredibleEarth80K max-realism look specialized at pipeline creation
 // (constant_id = 2) so unreachable Live/Unreal code is completely dead-code-eliminated.
 layout(constant_id = 2) const int CLOUD_LOOK = 0;
@@ -481,6 +485,57 @@ void march(vec3 origin, vec3 direction, float t0, float t1, float dense, int ste
     }
 }
 
+// The way up from the ground to a height, at `view_cos` to the vertical.
+float unreal_way_up(float view_cos, float height) {
+    float up = R_GROUND * view_cos;
+    float grown = height * (2.0 * R_GROUND + height);
+    return grown / (up + sqrt(up * up + grown));
+}
+
+// One layer of the max look's air: its density summed exactly, its light as at
+// one height in it. `slant` is the way through it per km of height.
+void unreal_air_layer(float low, float high, float light_km, float slant, float view_cos,
+    float mu_ground, float view_sun, Light sun, inout vec3 radiance, inout vec3 transmittance) {
+    float rayleigh_km = UNREAL_RAYLEIGH_KM * (exp(-(low + UNREAL_GROUND_OFFSET_KM) / UNREAL_RAYLEIGH_KM)
+        - exp(-(high + UNREAL_GROUND_OFFSET_KM) / UNREAL_RAYLEIGH_KM));
+    float mie_km = UNREAL_MIE_KM * (exp(-(low + UNREAL_GROUND_OFFSET_KM) / UNREAL_MIE_KM)
+        - exp(-(high + UNREAL_GROUND_OFFSET_KM) / UNREAL_MIE_KM));
+    vec3 rayleigh = UNREAL_RAYLEIGH * rayleigh_km;
+    float mie = UNREAL_MIE_SCATTERING * mie_km;
+    vec3 depth = rayleigh + mie + UNREAL_MIE_ABSORPTION * mie_km;
+    vec3 through = exp(-depth * slant);
+    if (mu_ground > -0.21) {
+        float r = R_GROUND + light_km;
+        float mu_sun = (mu_ground * R_GROUND - unreal_way_up(view_cos, light_km) * view_sun) / r;
+        vec3 source = light_transmittance(r, mu_sun, sun.angular_radius) * (rayleigh * sun.rayleigh + mie * sun.aerosol)
+            + multiscatter(r, mu_sun) * (rayleigh + mie);
+        radiance += transmittance * sun.irradiance * source / depth * (1.0 - through);
+    }
+    transmittance *= through;
+}
+
+// The sunlit air between space and ground seen from above the air and not near
+// the horizon, in three layers. Their heights are fitted to a 600-step march
+// over all heights of the Sun: 1.8 % off on average, where six even steps were
+// 3.6 % off and cost three times as much.
+void unreal_ground_air(float view_cos, float mu_ground, float view_sun, Light sun,
+    inout vec3 radiance, inout vec3 transmittance) {
+    const float LOW = 8.697;
+    const float HIGH = 28.028;
+    const float TOP = R_TOP_UNREAL - R_GROUND;
+    float along = 1.0 - view_cos * view_cos;
+    float to_low = unreal_way_up(view_cos, LOW);
+    float to_high = unreal_way_up(view_cos, HIGH);
+    // Half the ozone's tent lies in this air, all of it above the rest.
+    const float ozone_ratio = R_GROUND / (R_GROUND + 95.0);
+    const float top_ratio = R_GROUND / (R_GROUND + 38.804);
+    transmittance *= exp(-UNREAL_OZONE * (0.5 * UNREAL_OZONE_WIDTH_KM * inversesqrt(1.0 - ozone_ratio * ozone_ratio * along)));
+    unreal_air_layer(HIGH, TOP, 38.804, inversesqrt(1.0 - top_ratio * top_ratio * along),
+        view_cos, mu_ground, view_sun, sun, radiance, transmittance);
+    unreal_air_layer(LOW, HIGH, 15.980, (to_high - to_low) / (HIGH - LOW), view_cos, mu_ground, view_sun, sun, radiance, transmittance);
+    unreal_air_layer(0.0, LOW, 3.170, to_low / LOW, view_cos, mu_ground, view_sun, sun, radiance, transmittance);
+}
+
 // Moonlight: Allen's phase law, 10^(-0.4(0.026a + 4e-9 a^4)) with a in
 // degrees, scaled by distance; full Moon at its mean distance gives ~2.5e-6
 // of sunlight. The camera's exposure, not a gain here, makes it visible.
@@ -632,31 +687,124 @@ vec4 sample_day_vt(vec2 uv, vec2 dx, vec2 dy, out bool hit) {
     return vec4(0.0);
 }
 
+// The day map read along the pixel's own footprint. Toward the horizon a pixel
+// covers ground many times longer than wide; one read as coarse as its length
+// smeared the far coasts and mountains sideways. Up to GROUND_READS reads stand
+// along the long axis, each as fine as the rest of the footprint allows.
+// Must match `footprint_mip` in src/vt_feedback.rs, which asks for the tiles.
+const float GROUND_READS = 4.0;
+// The day map at `mip`, or the next coarser level that is loaded there.
+bool vt_day_read(vec2 at, int mip, out vec4 texel) {
+    at = vec2(fract(at.x), clamp(at.y, 0.0, 1.0));
+    int mip_count = int(vt.base_dimensions_mip_count_enabled.z);
+    for (int level = mip; level < mip_count; ++level) {
+        uvec2 dims = max(vt.page_table_dimensions_slots_tile_size.xy >> uint(level), uvec2(1));
+        uvec2 page = min(uvec2(at * vec2(dims)), dims - 1u);
+        uint slot = vt_page(page.x, page.y, uint(level));
+        if (slot < vt.page_table_dimensions_slots_tile_size.z) {
+            texel = sample_packed_vt(vt_day_atlas, slot, fract(at * vec2(dims)));
+            return true;
+        }
+    }
+    texel = vec4(0.0);
+    return false;
+}
+
+vec4 sample_day_vt_along(vec2 uv, vec2 dx, vec2 dy, out bool hit) {
+    hit = false;
+    if (vt.base_dimensions_mip_count_enabled.w == 0u) {
+        return vec4(0.0);
+    }
+    int mip_count = int(vt.base_dimensions_mip_count_enabled.z);
+    vec2 size = vec2(vt.base_dimensions_mip_count_enabled.xy);
+    vec2 a = dx * size;
+    vec2 b = dy * size;
+    vec2 square = a * a + b * b;
+    float across = a.x * a.y + b.x * b.y;
+    float mean = 0.5 * (square.x + square.y);
+    float spread = sqrt(max(0.25 * (square.x - square.y) * (square.x - square.y) + across * across, 0.0));
+    float major = sqrt(mean + spread);
+    float minor = sqrt(max(mean - spread, 0.0));
+    float reads = clamp(ceil(major / max(minor, 1.0) - 0.5), 1.0, GROUND_READS);
+    int mip = clamp(int(floor(log2(max(max(minor, major / reads), 1.0)))), 0, mip_count - 1);
+    vec2 axis = square.x > square.y ? vec2(mean + spread - square.y, across) : vec2(across, mean + spread - square.x);
+    vec2 stride = reads > 1.0 ? axis * (major / (reads * max(length(axis), 1.0e-9))) / size : vec2(0.0);
+    vec4 sum = vec4(0.0);
+    for (float i = 0.0; i < reads; i += 1.0) {
+        vec4 texel;
+        if (!vt_day_read(uv + stride * (i + 0.5 - 0.5 * reads), mip, texel)) return vec4(0.0);
+        sum += texel;
+    }
+    hit = true;
+    return sum / reads;
+}
+
+// The open sea's colour in the preview, and what the 0.3 km map fills it with.
+const vec3 PREVIEW_SEA = vec3(0.0155, 0.0540, 0.1600);
+const vec3 GROUND_MAP_SEA = vec3(0.0005, 0.0018, 0.0057);
+// The level (9.8 km) whose hue the deserts take. Must match
+// `GROUND_HUE_LEVEL` in src/vt_feedback.rs, which keeps its tiles loaded.
+const int GROUND_HUE_LEVEL = 5;
+
+// The 0.3 km map's land without its two flaws. Its deserts carry a false hue
+// at the edges of dark rock, maroon on one side and yellow-green on the other
+// (the Messak and Tibesti in Libya): there only its brightness is taken, with
+// the hue it has 10 km around. And it holds cloud its year of images never got
+// rid of, white specks over the forests of Tasmania, Borneo and the Congo:
+// white where the coarse map, which has no cloud, shows a dark forest.
+// `land` is premultiplied by the land's share.
+const vec3 GROUND_Y = vec3(0.2126, 0.7152, 0.0722);
+vec3 clean_ground(vec3 land, float share, vec4 preview, vec4 around) {
+    float light = dot(land, GROUND_Y);
+    float tone = light / share;
+    if (tone > 0.05 && around.a < 0.9) {
+        vec3 region = max(around.rgb - around.a * GROUND_MAP_SEA, vec3(0.0));
+        float region_light = dot(region, GROUND_Y);
+        float leaves = smoothstep(0.0, 0.10, (land.g - land.r) / max(land.g + land.r, 1.0e-4)) * (1.0 - smoothstep(0.12, 0.25, tone));
+        float desert = smoothstep(0.10, 0.20, region_light / (1.0 - around.a)) * smoothstep(1.05, 1.25, region.r / max(region.g, 1.0e-4))
+            * smoothstep(0.05, 0.08, tone);
+        land = mix(land, region * (light / max(region_light, 1.0e-4)), 0.9 * desert * (1.0 - leaves));
+    }
+    float forest = dot(preview.rgb, GROUND_Y);
+    float cloud = smoothstep(0.70, 0.90, land.b / max(land.r, 1.0e-4))
+        * smoothstep(1.8, 3.6, tone / max(forest, 0.012))
+        * (1.0 - smoothstep(0.04, 0.09, forest)) * (1.0 - smoothstep(0.1, 0.5, preview.a));
+    return mix(land, preview.rgb * share, cloud);
+}
+
+// The max look's ground. Coast, colour and detail all from the 0.3 km map. The
+// preview's water mask is swollen by its 4x4 blocks: it glinted a strip of land
+// 5-20 km wide along every coast (an orange rim) and whole lowlands, the Mekong
+// delta among them. It gives only the open sea's hue, and everything until the
+// map's tiles are in. `around` is the map 10 km around (alpha 1: not known),
+// read for bright land and where `want_around`; `land` is the land's own colour.
+vec4 unreal_day_material(vec2 uv, vec2 dx, vec2 dy, bool want_around, out vec4 around, out vec3 land) {
+    vec4 preview = sample_day_preview(uv, dx, dy);
+    around = vec4(0.0, 0.0, 0.0, 1.0);
+    land = preview.rgb;
+    bool hit;
+    vec4 ground = sample_day_vt_along(uv, dx, dy, hit);
+    if (!hit) {
+        return preview;
+    }
+    // Where the preview is not blue it holds coast, not sea.
+    float open_sea = smoothstep(1.3, 2.4, preview.b / max(max(preview.r, preview.g), 1.0e-4));
+    vec3 sea = mix(PREVIEW_SEA, preview.rgb, 0.35 * open_sea);
+    vec3 part = max(ground.rgb - ground.a * GROUND_MAP_SEA, vec3(0.0));
+    float share = 1.0 - ground.a;
+    if (ground.a < 0.98) {
+        if (want_around || dot(part, GROUND_Y) > 0.05 * share) {
+            if (!vt_day_read(uv, GROUND_HUE_LEVEL, around)) around = vec4(0.0, 0.0, 0.0, 1.0);
+        }
+        part = clean_ground(part, share, preview, around);
+    }
+    land = part / max(share, 0.02);
+    return vec4(part + ground.a * sea, ground.a);
+}
+
 vec4 sample_day_material(vec2 mesh_uv0, vec2 dx, vec2 dy) {
     // EarthVT uses the canonical equirectangular coordinates directly. The
     // 5x5 block remap belongs only to the diagnostic fallback preview.
-    if (unreal_clouds()) {
-        // Sample Blue Marble first; skip both Sentinel-2 VT lookups on 71% ocean
-        // pixels (preview.a >= 0.99) and coarse orbital/globe views where
-        // fine == coarse (detail == 1.0).
-        vec4 preview = sample_day_preview(mesh_uv0, dx, dy);
-        if (preview.a < 0.99 && (length(dx) < (1.0 / 8192.0) || length(dy) < (1.0 / 4096.0))) {
-            bool hit;
-            vec4 vt_colour = sample_day_vt(mesh_uv0, dx, dy, hit);
-            if (hit) {
-                vec2 cdx = dx * max(1.0, (1.0 / 8192.0) / max(length(dx), 1.0e-9));
-                vec2 cdy = dy * max(1.0, (1.0 / 4096.0) / max(length(dy), 1.0e-9));
-                bool coarse_hit;
-                vec4 coarse = sample_day_vt(mesh_uv0, cdx, cdy, coarse_hit);
-                const vec3 Y = vec3(0.2126, 0.7152, 0.0722);
-                if (coarse_hit) {
-                    float detail = clamp(dot(vt_colour.rgb, Y) / max(dot(coarse.rgb, Y), 1.0e-4), 0.35, 2.8);
-                    preview.rgb *= mix(1.0, detail, 1.0 - preview.a);
-                }
-            }
-        }
-        return preview;
-    }
     bool hit;
     vec4 vt_colour = sample_day_vt(mesh_uv0, dx, dy, hit);
     return hit ? vt_colour : sample_day_preview(mesh_uv0, dx, dy);
@@ -723,21 +871,28 @@ float static_lod(vec2 dx, vec2 dy) {
     return log2(max(max(length(dx * dimensions), length(dy * dimensions)), 1.0e-5));
 }
 
-// One level of a static layer: the resident page of `mip`, or the nearest
-// coarser resident one, or the tail.
-vec4 static_level(sampler2D atlas, sampler2D tail, vec2 uv, int mip) {
+// The resident page of a static layer's `mip`, or the nearest coarser
+// resident one: its slot, and the place in it (0..1).
+bool static_page(vec2 uv, int mip, out uint slot, out vec2 local) {
     int mips = int(svt.base_dimensions_mip_count_enabled.z);
     vec2 wrapped_uv = vec2(fract(uv.x), clamp(uv.y, 0.0, 1.0));
     for (int level = mip; level < mips; ++level) {
         uvec2 dims = max(svt.page_table_dimensions_slots_tile_size.xy >> uint(level), uvec2(1));
         uvec2 page = min(uvec2(wrapped_uv * vec2(dims)), dims - 1u);
-        uint slot = texelFetch(static_page_table, ivec3(ivec2(page), level), 0).r;
+        slot = texelFetch(static_page_table, ivec3(ivec2(page), level), 0).r;
         if (slot != 0xffffffffu && slot < svt.page_table_dimensions_slots_tile_size.z) {
-            vec2 local = fract(wrapped_uv * vec2(dims));
-            return sample_packed_vt(atlas, slot, local);
+            local = fract(wrapped_uv * vec2(dims));
+            return true;
         }
     }
-    return textureLod(tail, uv, 0.0);
+    return false;
+}
+
+// One level of a static layer: its resident page, or the tail.
+vec4 static_level(sampler2D atlas, sampler2D tail, vec2 uv, int mip) {
+    uint slot;
+    vec2 local;
+    return static_page(uv, mip, slot, local) ? sample_packed_vt(atlas, slot, local) : textureLod(tail, uv, 0.0);
 }
 
 // A static layer with trilinear blending between its two nearest levels;
@@ -1528,8 +1683,11 @@ void main() {
     vec3 moon = moon_direction();
     float earth_distance = sphere_intersection(camera, ray, surface_radius);
     // map_uv + gradients in uniform control flow: the discard and the
-    // earth_distance branch both diverge at silhouettes.
-    vec3 earth_point = camera + ray * earth_distance;
+    // earth_distance branch both diverge at silhouettes. A ray that misses
+    // takes the point it passes closest to the ground, which it meets at the
+    // limb: with none, the ground beside it read its maps at their coarsest,
+    // and the glint shone in dashes along a limb of dry land.
+    vec3 earth_point = camera + ray * (earth_distance > 0.0 ? earth_distance : max(-dot(camera, ray), 0.0));
     vec3 earth_normal = normalize(earth_point);
     vec2 map_uv = sphere_uv(earth_normal);
     vec2 map_dx = dFdx(map_uv);
@@ -1549,7 +1707,7 @@ void main() {
     if (unreal_clouds()) {
         float u_cloud_r = surface_radius * (1.0 + UP_CLOUD_KM / 6378.137);
         unreal_t_cloud = sphere_intersection(camera, ray, u_cloud_r);
-        unreal_cloud_normal = normalize(camera + ray * max(unreal_t_cloud, 0.0));
+        unreal_cloud_normal = normalize(camera + ray * (unreal_t_cloud > 0.0 ? unreal_t_cloud : max(-dot(camera, ray), 0.0)));
         unreal_cloud_uv = sphere_uv(unreal_cloud_normal);
         unreal_cloud_dx = dFdx(unreal_cloud_uv);
         unreal_cloud_dy = dFdy(unreal_cloud_uv);
@@ -1565,8 +1723,10 @@ void main() {
     // anti-aliased limb draw only the uncovered share. The meter reads the
     // Moon on the CPU (post.rs), so its draws skip this.
     float moon_cover = 0.0;
-    if (METER_MODE == 0) {
-        float moon_pixel = max(length(dFdx(ray)), length(dFdy(ray)));
+    float moon_pixel = max(length(dFdx(ray)), length(dFdy(ray)));
+    float moon_nearest = (max(frame.celestial_distances.y, 1.0) - frame.celestial_distances.w) * surface_radius;
+    // (From nearer than the Moon it is never in front of the air.)
+    if (METER_MODE == 0 && (!in_air || dot(camera, camera) >= moon_nearest * moon_nearest)) {
         MoonHit moon_body = moon_hit(moon * (max(frame.celestial_distances.y, 1.0) * surface_radius) - camera,
             max(frame.celestial_distances.w, 1.0e-4) * surface_radius, ray, moon_pixel);
         float moon_t = moon_body.t > 0.0 ? moon_body.t : moon_body.along;
@@ -1651,6 +1811,9 @@ void main() {
                 unreal_cloud_normal, unreal_cloud_uv, unreal_cloud_dx, unreal_cloud_dy,
                 view_mu, cloud_mu, sun, moon, aurora_bounce, sun_irradiance,
                 cloud_field_val, shared_aux);
+            if (cloud_mu < 0.0 && ucloud.a > 0.0) {
+                ucloud.rgb += unreal_city_cloud_glow(unreal_cloud_uv, cloud_mu, cloud_field_val);
+            }
         }
         if (through_cloud && ucloud.a >= 0.995) {
             if (view_cos < 0.35) {
@@ -1669,47 +1832,92 @@ void main() {
                 radiance = ucloud.rgb;
             }
         } else {
-            vec4 day_material = sample_day_material(map_uv, map_dx, map_dy);
+            float ground_c = max(length(normal.xy), 1.0e-4);
+            float ground_km = max(length(vec2(map_dx.x * 40075.0 * ground_c, map_dx.y * 20037.5)),
+                                  length(vec2(map_dy.x * 40075.0 * ground_c, map_dy.y * 20037.5)));
+            float white = unreal_white(normal, ground_km);
+            vec4 around;
+            vec3 land_map;
+            vec4 day_material = unreal_day_material(map_uv, map_dx, map_dy,
+                (white > 0.004 && white < 0.98) || mu_sun > -0.05, around, land_map);
             float pole = smoothstep(0.99966, 0.999994, abs(normal.z));
             float south_cap = pole * step(normal.z, 0.0);
             day_material = mix(day_material, vec4(0.88, 0.88, 0.88, 0.0), south_cap);
             float water = day_material.a;
-            if (!through_cloud) {
-                shared_aux = unreal_aux_sample(map_uv);
-            }
-            // Skip GEBCO relief VT fetches on 71% ocean pixels (flat water).
-            vec3 shading_normal = normal;
+            // No relief is read on the 71 % that is sea.
+            vec3 relief = normal;
             if (water < 0.99 && pole < 0.999) {
-                vec3 rn = normalize(mix(relief_normal(normal, map_uv, map_dx, map_dy), normal, pole));
-                shading_normal = normalize(mix(normal, rn,
-                    (0.12 + clamp(max(mu_sun, night_weight * mu_moon), 0.0, 1.0) / 5.0) * UP_GROUND_NORMAL_STRENGTH));
+                relief = normalize(mix(relief_normal(normal, map_uv, map_dx, map_dy), normal, pole));
             }
+            float snow = 0.0;
+            if (white > 0.004) {
+                if (water < 0.99) {
+                    // Slopes that lean north, away from the noon Sun, and
+                    // ground brighter than its 10 km go white first.
+                    float first = 5.0 * (relief.z - normal.z * dot(relief, normal)) / max(ground_c, 0.05);
+                    if (white < 0.98 && around.a < 0.7) {
+                        first += 0.6 * (1.0 - smoothstep(0.3, 0.7, around.a))
+                            * clamp(log2(max(dot(land_map, GROUND_Y), 1.0e-4) * (1.0 - around.a)
+                                / max(dot(around.rgb, GROUND_Y), 1.0e-4)), -1.0, 1.0);
+                    }
+                    snow = (1.0 - water) * unreal_snow_cover(white, land_map, first,
+                        nasa_lights(sample_static(static_night_atlas, night_emission, map_uv, map_dx, map_dy).r));
+                }
+                if (water > 0.01 && white > 0.5) {
+                    float open_sea = sample_day_preview(map_uv, vec2(1.0e-3, 0.0), vec2(0.0, 2.0e-3)).a;
+                    vec2 ice = water * unreal_ice(white, open_sea, map_uv, map_dx, map_dy);
+                    water -= ice.x;
+                    snow += ice.y;
+                }
+            }
+            if (water < 0.99) day_material.rgb = unreal_season(day_material.rgb, textureLod(lamp_mix, map_uv, 0.0).b * (1.0 - water));
+            // Snow hides the shadows that the ground map holds, and shows the
+            // slopes' own.
+            vec3 shading_normal = normalize(mix(normal, relief, min(0.45 * snow
+                + (0.12 + clamp(max(mu_sun, night_weight * mu_moon), 0.0, 1.0) / 5.0) * UP_GROUND_NORMAL_STRENGTH, 1.0)));
             float unreal_shadow = 0.0;
             if (mu_sun > -0.05 && !clouds_off()) {
-                float c = max(length(normal.xy), 1.0e-4);
+                float c = ground_c;
                 vec3 e_u = vec3(normal.y, -normal.x, 0.0) / c;
                 vec3 e_v = vec3(normal.z * normal.x / c, normal.z * normal.y / c, -c);
-                vec2 shift = vec2(dot(sun, e_u) / (2.0 * UP_SHADOW_SHIFT), dot(sun, e_v) / UP_SHADOW_SHIFT);
-                float unreal_km = max(length(vec2(map_dx.x * 40075.0 * c, map_dx.y * 20037.5)),
-                                      length(vec2(map_dy.x * 40075.0 * c, map_dy.y * 20037.5)));
+                // Up the sunbeam to a cloud 4 km high, then along the line of
+                // sight to where this look draws it, on its 11.5 km shell: the
+                // shadow stands beside its cloud as below a real one. The
+                // look's own shift, 50 km whatever the Sun's height, left
+                // blots with no cloud near them.
+                vec3 lean = sun * (UNREAL_SHADOW_CLOUD_KM / max(mu_sun, 0.04))
+                    - ray * ((UP_CLOUD_KM - UNREAL_SHADOW_CLOUD_KM) / max(view_cos, 0.15));
+                vec2 shift = UP_TILING * vec2(dot(lean, e_u) / (40075.0 * c), dot(lean, e_v) / 20037.5);
                 vec4 unused_m; vec4 unused_a;
-                unreal_shadow = clamp(unreal_field_sample(map_uv, map_dx, map_dy, normal, unreal_km, shift, false, unused_m, unused_a) * UP_MASTER_OPACITY, 0.0, 1.0);
+                unreal_shadow = clamp(unreal_field_sample(map_uv, map_dx, map_dy, normal, ground_km, shift, false, unused_m, unused_a) * UP_MASTER_OPACITY, 0.0, 1.0);
             }
             float toning = clamp(mu_sun, 0.0, 1.0) * 0.25 + UP_NOON_TONING;
-            vec3 base = mix(vec3(UP_GROUND_MIN), vec3(UP_GROUND_MAX), day_material.rgb);
-            float blend = 1.0 - unreal_shadow * shared_aux.g * UP_SHADOW_GROUND;
-            vec3 overlay = mix(2.0 * base * blend, 1.0 - 2.0 * (1.0 - base) * (1.0 - blend), step(0.5, base));
-            vec3 albedo = pow(clamp(overlay, 0.0, 1.0), vec3(toning));
+            vec3 land = unreal_ground_albedo(UNREAL_GROUND_FLOOR + (UP_GROUND_MAX - UNREAL_GROUND_FLOOR) * day_material.rgb);
+            float blend = 1.0 - unreal_shadow * mix(UP_SHADOW_GROUND, UNREAL_SHADOW_SEA, water);
+            // Of the ground between the snow; `albedo` has the snow's too.
+            vec3 bare = pow(mix(land, unreal_sea_albedo(day_material.rgb), water) * blend, vec3(toning)) * (1.0 - snow);
+            vec3 albedo = bare + UNREAL_SNOW * (snow * blend);
 
             float sun_visible = solar_visibility(point);
             vec3 ground_atm = point * KM_PER_UNIT - UNREAL_ATM_CENTER_KM;
             float r_atm = length(ground_atm);
             float mu_atm = dot(ground_atm / r_atm, sun);
-            vec3 sun_beam = light_transmittance(r_atm, mu_atm, SUN_ANGULAR_RADIUS) * sun_irradiance * sun_visible;
+            vec3 beam = light_transmittance(r_atm, mu_atm, SUN_ANGULAR_RADIUS);
+            vec3 sun_beam = beam * sun_irradiance * sun_visible;
             float lambert = max(dot(shading_normal, sun), 0.0);
             float moonglint = 0.0;
-            vec3 ground = albedo * (sun_beam * lambert
-                + UP_MOONLIGHT * (1.0 - night_weight) * sun_irradiance * max(dot(shading_normal, moon), 0.0));
+            // The sky's own light on the land. The look has the beam alone,
+            // which the air has reddened: snow came out tan and whole
+            // countries maroon under a low Sun. (The sea's colour is measured
+            // with what the sky gives it in it.)
+            vec3 skylight = water < 0.99 && mu_sun > -0.12
+                ? sky_irradiance_at(r_atm, mu_atm) * (sun_irradiance * sun_visible * (1.0 - water)) : vec3(0.0);
+            vec3 ground = bare * (skylight + sun_beam * lambert)
+                + albedo * (UP_MOONLIGHT * (1.0 - night_weight) * sun_irradiance * max(dot(shading_normal, moon), 0.0));
+            if (snow > 0.0 && mu_sun > -0.12) {
+                ground += unreal_snow_light(mu_sun, dot(shading_normal, sun), beam)
+                    * (snow * blend * sun_irradiance * sun_visible);
+            }
             if (night_weight > 0.0) {
                 float moon_beam = unreal_moon_beam(r_atm, mu_moon);
                 vec3 night = albedo * unreal_night_light(moon_beam, max(dot(shading_normal, moon), 0.0),
@@ -1720,23 +1928,39 @@ void main() {
                 moonglint = night_weight * water * unreal_moonglint(normal, moon, ray, moon_beam);
             }
             if (mu_sun > -0.15 && mu_sun < 0.35) {
-                vec3 glow = clamp(albedo * 30.0 * UP_RED_STRENGTH * vec3(1.0, 0.496242, 0.068455)
+                vec3 glow = clamp(bare * 30.0 * UP_RED_STRENGTH * vec3(1.0, 0.496242, 0.068455)
                     * ((mu_sun + 0.8) * 0.05) * ((mu_sun - 0.35) * -0.1), 0.0, 1.0);
-                ground += glow * lambert * UP_SUNSET_BOOST * (PI / UP_SUN_LUX) * sun_irradiance;
+                // Half the level's red, and none on the sea: it dyed whole
+                // countries maroon and the sea mauve for ten minutes a pass.
+                ground += glow * (lambert * UP_SUNSET_BOOST * (PI / UP_SUN_LUX) * sun_irradiance * (0.5 - 0.5 * water));
             }
-            if (mu_sun > -0.02) {
-                ground += unreal_ground_specular(normal, sun, ray, sun_beam, water, unreal_shadow);
+            if (mu_sun > 0.0 && water > 0.0) {
+                // A third of its colour: the Sun's glint is silver until low.
+                vec3 glint = mix(vec3(dot(sun_beam, vec3(0.2126, 0.7152, 0.0722))), sun_beam, 0.35);
+                ground += glint * (water * (1.0 - unreal_shadow) * unreal_sunglint(normal, sun, ray, map_uv, map_dx, map_dy));
             }
-            if (mu_sun < 0.18) {
-                ground += unreal_ground_night_emissive(
-                    map_uv, map_dx, map_dy, normal, shading_normal, sun, water,
-                    shared_aux, cloud_field_val, sun_irradiance);
+            if (mu_sun < 0.0) {
+                ground += unreal_city_lights(map_uv, map_dx, map_dy, mu_sun, water);
+            }
+            if (water < 0.99 && mu_sun > -0.05) {
+                vec3 dust_light = (skylight + sun_beam * ((1.0 - water) * max(mu_sun, 0.0))) * (0.5 + 0.5 * blend);
+                ground = mix(ground, UNREAL_DUST * dust_light, unreal_dust(around, view_cos, mu_sun) * (1.0 - water) * (1.0 - snow));
             }
             vec3 gnd_rad = vec3(0.0);
             vec3 gnd_trans = vec3(1.0);
-            int atm_steps = view_cos > 0.35 ? 8 : 12;
-            march(origin_km, ray, t_entry, t_ground, t_ground, atm_steps, sun_light, moon_light, false,
-                GROUND_HAZE_ALBEDO, gnd_rad, gnd_trans);
+            // Toward the horizon, and for a camera inside the air, a march.
+            float layered = t_entry > 0.0 ? smoothstep(0.25, 0.32, view_cos) : 0.0;
+            if (layered < 1.0) {
+                march(origin_km, ray, t_entry, t_ground, t_ground, 9, sun_light, moon_light, false,
+                    GROUND_HAZE_ALBEDO, gnd_rad, gnd_trans);
+            }
+            if (layered > 0.0) {
+                vec3 layers_rad = vec3(0.0);
+                vec3 layers_trans = vec3(1.0);
+                unreal_ground_air(view_cos, mu_sun, view_sun, sun_light, layers_rad, layers_trans);
+                gnd_rad = mix(gnd_rad, layers_rad, layered);
+                gnd_trans = mix(gnd_trans, layers_trans, layered);
+            }
             if (night_weight > 0.0) {
                 gnd_rad += night_weight * unreal_moonlit_ground_air(origin_km, ray, t_ground, view_cos, moon, gnd_trans);
             }
@@ -2197,10 +2421,11 @@ void main() {
     }
     vec2 quad_side = 1.0 - 2.0 * (gl_FragCoord.xy - 2.0 * floor(gl_FragCoord.xy * 0.5) - 0.5);
     if (unreal_clouds()) {
-        radiance += unreal_atmosphere_rim(camera, ray, sun, earth_distance, sun_irradiance);
-        vec3 u_aurora = unreal_aurora_emission(camera, ray, sun, earth_distance, sun_irradiance);
-        u_aurora = max(u_aurora + (dFdxFine(u_aurora) * quad_side.x + dFdyFine(u_aurora) * quad_side.y) * (1.0 / 3.0), vec3(0.0));
-        radiance += u_aurora;
+        if ((uint(frame.material_state.x) & 4096u) != 0u) {
+            vec3 aurora = textureLod(aurora_front, in_uv, 0.0).rgb;
+            if (earth_distance <= 0.0) aurora += textureLod(aurora_behind, in_uv, 0.0).rgb;
+            radiance += unreal_aurora_radiance(aurora, camera, sun, sun_irradiance);
+        }
         // The airglow line over the limb, as in the live look (against the
         // ground its column is far under this look's night).
         float sky_gate = earth_distance > 0.0 ? 0.0 : night_sky_gate(camera, sun);

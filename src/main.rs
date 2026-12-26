@@ -1,9 +1,21 @@
+/// The log. The standard macro panics when stderr cannot be written (its reader
+/// gone, the disk full), and a panic here ends the wallpaper: such a line is
+/// dropped instead. (Tests keep the standard one, which captures their output.)
+#[cfg(not(test))]
+macro_rules! eprintln {
+    ($($line:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($line)*);
+    }};
+}
+
 mod asset_bundle;
 mod artemis;
 mod astronomy;
 mod atmosphere;
 mod body;
 mod camera;
+mod cloud_detail_tile;
 mod cloud_look;
 mod data_dir;
 mod day_color;
@@ -11,6 +23,7 @@ mod debug_capture;
 mod debug_scenes;
 mod ephemeris;
 mod events;
+mod ground_today;
 mod earthvt;
 mod ipc;
 mod orbit;
@@ -31,7 +44,7 @@ mod vulkan;
 mod wayland;
 mod weather;
 
-use std::{env, io, time::Duration};
+use std::{env, io, time::{Duration, Instant}};
 
 use calloop::{
     generic::Generic,
@@ -389,12 +402,6 @@ fn serve(debug_screenshots: bool) -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("earth-native: render failure: {error}");
         }
     };
-    let timer_socket = socket.clone();
-    loop_handle.insert_source(Timer::immediate(), move |_, _, app| {
-        app.x11_dispatch_events();
-        render(app, &timer_socket);
-        TimeoutAction::ToDuration(app.next_frame_interval())
-    })?;
     // Which parts of each output windows cover (wayland/visibility.rs): the
     // compositor's window list about once a second, the probes in between.
     loop_handle.insert_source(Timer::immediate(), |_, _, app| {
@@ -413,12 +420,19 @@ fn serve(debug_screenshots: bool) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let mut due = Instant::now();
         while !app.stopping() {
-            event_loop.dispatch(Some(app.next_frame_interval()), &mut app)?;
-            // A window just uncovered the wallpaper: show a current frame
-            // now, not at the (up to a second away) frame timer.
-            if app.take_render_wake() {
+            event_loop.dispatch(Some(due.saturating_duration_since(Instant::now())), &mut app)?;
+            // A window that just uncovered the wallpaper wants a current
+            // frame at once, and what else happened may want the next one
+            // sooner than was planned before it.
+            let woken = app.take_render_wake();
+            let now = Instant::now();
+            due = due.min(now + app.next_frame_interval());
+            if woken || now >= due {
+                app.x11_dispatch_events();
                 render(&mut app, &socket);
+                due = Instant::now() + app.next_frame_interval();
             }
         }
         Ok(())

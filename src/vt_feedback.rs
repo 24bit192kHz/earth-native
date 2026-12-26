@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     camera::SCENE_EARTH_RADIUS,
-    earthvt::{LayerDescriptor, TileKey, TileRequest},
+    earthvt::{LayerDescriptor, TextureChannel, TileKey, TileRequest},
     vulkan::{FrameUniforms, LogicalRect},
 };
 
@@ -88,7 +88,14 @@ impl Feedback {
                         continue;
                     };
                     for &layer in layers {
-                        let mip = estimate_mip_from_differentials(layer, uv_dx, uv_dy, self.config.mip_bias);
+                        // The max-realism look reads the day map along the
+                        // footprint; everything else once, as coarse as its
+                        // longer side.
+                        let mip = if uniforms.live_cloud_unreal && layer.channel == TextureChannel::DayColor {
+                            footprint_mip(layer, uv_dx, uv_dy)
+                        } else {
+                            estimate_mip_from_differentials(layer, uv_dx, uv_dy, self.config.mip_bias)
+                        };
                         let Some((mip_tiles_x, mip_tiles_y)) = layer.tile_grid(mip) else {
                             continue;
                         };
@@ -102,6 +109,23 @@ impl Feedback {
                         *priority = priority.saturating_add(1);
                     }
                 }
+            }
+        }
+
+        // The look also reads the hue of the land around: a handful of tiles,
+        // which stand in for the finer ones until those are loaded.
+        if uniforms.live_cloud_unreal {
+            let around: Vec<_> = priorities.iter()
+                .filter(|(key, _)| key.mip < GROUND_HUE_LEVEL && layers.iter()
+                    .any(|layer| layer.id == key.layer && layer.channel == TextureChannel::DayColor && layer.mip_count > GROUND_HUE_LEVEL))
+                .map(|(key, priority)| {
+                    let up = GROUND_HUE_LEVEL - key.mip;
+                    (TileKey::new(key.layer, GROUND_HUE_LEVEL, key.x >> up, key.y >> up), *priority)
+                })
+                .collect();
+            for (key, share) in around {
+                let priority = priorities.entry(key).or_default();
+                *priority = priority.saturating_add(share);
             }
         }
 
@@ -244,6 +268,38 @@ fn estimate_mip_from_differentials(layer: LayerDescriptor, dx: [f32; 2], dy: [f3
         .fold(1.0_f32, f32::max);
     let mip = (footprint.log2() + bias).floor().max(0.0) as u16;
     mip.min(layer.mip_count.saturating_sub(1))
+}
+
+/// The day map's level the max-realism look takes the deserts' hue from: the
+/// same constant in `shaders/earth_textured.frag`.
+const GROUND_HUE_LEVEL: u16 = 5;
+
+/// Reads along the long axis of a pixel's footprint: `GROUND_READS` in
+/// `shaders/earth_textured.frag`.
+const GROUND_READS: f32 = 4.0;
+
+/// The level `sample_day_vt_along` reads there for a pixel with these
+/// differentials: its footprint is an ellipse, and up to `GROUND_READS` reads
+/// share its long axis.
+fn footprint_mip(layer: LayerDescriptor, dx: [f32; 2], dy: [f32; 2]) -> u16 {
+    let Some((base_width, base_height)) = layer.mip_dimensions(0) else {
+        return 0;
+    };
+    let texels = |d: [f32; 2]| [d[0] * base_width as f32, d[1] * base_height as f32];
+    let (a, b) = (texels(dx), texels(dy));
+    let square = [a[0] * a[0] + b[0] * b[0], a[1] * a[1] + b[1] * b[1]];
+    let across = a[0] * a[1] + b[0] * b[1];
+    let mean = 0.5 * (square[0] + square[1]);
+    let half = 0.5 * (square[0] - square[1]);
+    let spread = (half * half + across * across).sqrt();
+    let (major, minor) = ((mean + spread).sqrt(), (mean - spread).max(0.0).sqrt());
+    let coarsest = layer.mip_count.saturating_sub(1);
+    if !major.is_finite() {
+        return coarsest;
+    }
+    let reads = (major / minor.max(1.0) - 0.5).ceil().clamp(1.0, GROUND_READS);
+    let mip = minor.max(major / reads).max(1.0).log2().floor() as u16;
+    mip.min(coarsest)
 }
 
 fn sphere_intersection(origin: [f32; 3], direction: [f32; 3], radius: f32) -> f32 {
@@ -437,6 +493,49 @@ mod tests {
         let uv = [0.5 + 1.5 / 65_536.0, 0.5 + 1.5 / 32_768.0];
         assert_eq!(estimate_mip(layer, [0.5, 0.5], Some([uv[0], 0.5]), None, 0.0), 0);
         assert_eq!(estimate_mip(layer, [0.5, 0.5], Some(uv), None, 0.0), 1);
+    }
+
+    /// The level the max look's ground is read at, for footprints of so many
+    /// texels: the short side's while `GROUND_READS` reads span the long one.
+    #[test]
+    fn a_slanted_footprint_keeps_the_level_of_its_short_side() {
+        let layer = layer(1, 131_072, 65_536, 18);
+        let mip = |across: f32, along: f32, turn: f32| {
+            let (s, c) = turn.sin_cos();
+            // Two differentials that are not the ellipse's own axes.
+            let texel = |p: [f32; 2]| [(p[0] * c - p[1] * s) / 131_072.0, (p[0] * s + p[1] * c) / 65_536.0];
+            footprint_mip(layer, texel([across * 0.6, along * 0.8]), texel([-across * 0.8, along * 0.6]))
+        };
+        for turn in [0.0, 0.5, 1.3, 2.9] {
+            assert_eq!([mip(0.5, 0.5, turn), mip(1.1, 1.1, turn), mip(4.4, 4.4, turn)], [0, 0, 2]);
+            assert_eq!([mip(1.1, 3.9, turn), mip(4.4, 16.0, turn)], [0, 2]);
+            // Beyond four reads the long side decides.
+            assert_eq!([mip(1.1, 9.0, turn), mip(1.1, 70.0, turn)], [1, 4]);
+        }
+        assert_eq!(footprint_mip(layer, [f32::INFINITY, 0.0], [0.0, 0.0]), 17);
+        let shader = include_str!("../shaders/earth_textured.frag");
+        assert!(shader.contains(&format!("const float GROUND_READS = {GROUND_READS:.1};")));
+        assert!(shader.contains(&format!("const int GROUND_HUE_LEVEL = {GROUND_HUE_LEVEL};")));
+    }
+
+    #[test]
+    fn the_max_look_also_asks_for_the_hue_level() {
+        let config = FeedbackConfig { max_rays_per_output: 64, ..FeedbackConfig::default() };
+        let levels = |unreal: bool| {
+            let uniforms = FrameUniforms { live_cloud_unreal: unreal, ..FrameUniforms::default() };
+            let requests = Feedback { config }.collect_requests(uniforms, &[output(4096, 4096)], &[layer(3, 131_072, 65_536, 18)], 1);
+            let fine: Vec<_> = requests.iter().map(|r| r.key).filter(|key| key.mip < GROUND_HUE_LEVEL).collect();
+            let hue: Vec<_> = requests.iter().map(|r| r.key).filter(|key| key.mip == GROUND_HUE_LEVEL).collect();
+            (fine, hue)
+        };
+        let (fine, hue) = levels(true);
+        assert!(!fine.is_empty());
+        for key in fine {
+            let up = GROUND_HUE_LEVEL - key.mip;
+            assert!(hue.contains(&TileKey::new(key.layer, GROUND_HUE_LEVEL, key.x >> up, key.y >> up)), "{key:?}");
+        }
+        let (fine, hue) = levels(false);
+        assert!(!fine.is_empty() && hue.is_empty());
     }
 
     #[test]

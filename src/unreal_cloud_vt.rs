@@ -33,7 +33,8 @@ pub const UNREAL_UPLOAD_BATCH: usize = 64;
 const KM_PER_UNIT: f32 = 6378.137 / SCENE_EARTH_RADIUS;
 const UNREAL_TEXEL_KM: f32 = 40075.0 / 32768.0;
 const UP_CLOUD_KM: f32 = 11.4921;
-const UP_SHADOW_SHIFT: f32 = 200.0;
+/// `UNREAL_SHADOW_CLOUD_KM` in `shaders/unreal_earth.glsl`.
+const SHADOW_CLOUD_KM: f32 = 4.0;
 const UP_OFFSET1: [f32; 2] = [1.24662, 0.3];
 const UP_OFFSET2: [f32; 2] = [-1.60263, 0.71429];
 const UP_POLE_LAT_START: f32 = 0.88;
@@ -237,7 +238,11 @@ pub fn collect_unreal_cloud_tiles(
                         let c = (n[0] * n[0] + n[1] * n[1]).sqrt().max(1.0e-4);
                         let eu = [n[1] / c, -n[0] / c, 0.0];
                         let ev = [n[2] * n[0] / c, n[2] * n[1] / c, -c];
-                        let sh = [dot3(sun, eu) / (2.0 * UP_SHADOW_SHIFT), dot3(sun, ev) / UP_SHADOW_SHIFT];
+                        // Where the ground's shadow reads the clouds.
+                        let up_sun = SHADOW_CLOUD_KM / dot3(n, sun).max(0.04);
+                        let up_view = (UP_CLOUD_KM - SHADOW_CLOUD_KM) / view_mu;
+                        let lean = [0, 1, 2].map(|i| sun[i] * up_sun - ray[i] * up_view);
+                        let sh = [2.0 * dot3(lean, eu) / (40075.0 * c), 2.0 * dot3(lean, ev) / 20037.5];
                         record_uv(&mut counts, 2.0 * uv[0] + UP_OFFSET1[0] + sh[0], 2.0 * uv[1] + UP_OFFSET1[1] + sh[1], lod, allow_mip0);
                         record_uv(&mut counts, 2.0 * uv[0] + UP_OFFSET2[0] + sh[0], 2.0 * uv[1] + UP_OFFSET2[1] + sh[1], lod, allow_mip0);
                     }

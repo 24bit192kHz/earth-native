@@ -6,8 +6,11 @@
 // SkyAtmosphere (IncredibleEarth80K.umap)
 const float UP_SKY_BOTTOM_KM = 1079.5;
 const float UP_SKY_HEIGHT_KM = 25.0;
-const float UP_RAYLEIGH_SCALE = 0.4;
-const float UP_RAYLEIGH_KM = 2.5;
+// The level's own air (0.4, 2.5 km) is 14.8 km thick at the Earth's size, 1.75
+// times the real 8.4 km: a doubled limb, and forest and sea under blue haze.
+// Real height, and at the ground the real density.
+const float UP_RAYLEIGH_SCALE = 0.95;
+const float UP_RAYLEIGH_KM = 1.4233;
 const float UP_MIE_SCALE = 0.003996;
 const float UP_MIE_ABSORPTION_SCALE = 0.3;
 const float UP_MIE_KM = 1.2;
@@ -42,40 +45,12 @@ const float UP_SUN_LUX = 13.0;
 const vec3 UP_MOONLIGHT = vec3(0.0167, 0.0234808, 0.0384615);
 
 // M_EarthGround80K day & night parameters
-const float UP_CITY = 3.5;
-const float UP_CITY_TURN_ON = -0.096;
-const float UP_LAMP_EXP = 20.0;
-const float UP_SPEC_SIZE = 0.63;
-const float UP_GROUND_MIN = 0.02;
 const float UP_GROUND_MAX = 1.0;
 const float UP_NOON_TONING = 0.9;
-const float UP_WATER_SPREAD = 1.0;
-const float UP_RIVER_LAKES = 0.5;
-const float UP_GROUND_REFLECTION = 0.1;
 const float UP_GROUND_NORMAL_STRENGTH = 1.0;
 const float UP_SHADOW_GROUND = 0.65;
-const float UP_SHADOW_OCEAN = 0.75;
-const float UP_SHADOW_SHIFT = 200.0;
 const float UP_RED_STRENGTH = 8.0;
 const float UP_SUNSET_BOOST = 3.0;
-
-// M_EarthGround80K night emissive
-const float UP_CITY_BRIGHTNESS = 15.0;
-const vec3 UP_CITY_COLOR = vec3(1.0, 0.5985, 0.1161);
-const float UP_UNMASKED = 2.0;
-const vec3 UP_UNMASKED_COLOR = vec3(1.0, 0.3603, 0.0333);
-const vec3 UP_NIGHT_GLOW_COLOR = vec3(0.1419, 0.0075, 0.0114);
-const float UP_NIGHT_GLOW = 0.5;
-const float UP_CLOUD_GLOW_APPEAR = -0.2232;
-const float UP_CLOUD_CITY_GLOW = 1.0;
-const vec3 UP_CLOUD_CITY_GLOW_COLOR = vec3(0.0526, 0.0164, 0.0013);
-const float UP_TOTAL_CITY_GLOW = 1.0;
-const float UP_NIGHT_MOUNTAIN = 0.85;
-const float UP_CLOUD_GLOW_ON_MOUNTAINS = 5.0;
-const float UP_CITY_CENTER_GLOW = 2.5;
-const vec3 UP_CITY_CENTER_COLOR = vec3(0.6632, 0.3635, 0.0119);
-const float UP_STREET_SCALE = 233.0;
-const vec3 UP_GLOW_SHIFT = vec3(0.0749834, 0.152038, 0.196859);
 
 // M_Clouds parameters
 const vec2 UP_TILING = vec2(2.0, 2.0);
@@ -102,20 +77,6 @@ const float UP_SUNSET_REACH_NIGHT = 0.01;
 const float UP_POLE_LAT_START = 0.88;
 const float UP_POLE_LAT_END = 0.965;
 
-// M_Atmosphere rim shell
-const float UP_RIM_KM = 59.3942;
-const float UP_RIM_BRIGHTNESS = 1.0;
-const float UP_RIM_BRIGHTNESS_EDGE = 1.0;
-const float UP_RIM_EXP = 7.0;
-const float UP_RIM_EXP_EDGE = 173.28;
-const float UP_RIM_FRESNEL = 0.5;
-const float UP_RIM_FRESNEL_EDGE = 0.1;
-const vec3 UP_RIM_EDGE_COLOR = vec3(0.011, 0.1005, 0.1842);
-const vec3 UP_RIM_GRADIENT_COLOR = vec3(0.011, 0.0687, 0.1842);
-const float UP_RIM_LINE = 1.1;
-const float UP_RIM_CONTRAST = 0.13129;
-const float UP_RIM_OPACITY = 0.06;
-
 // ColorCorrection PostProcessVolume (white_temp=7000K, white_tint=-0.08, ACES film, FFT bloom)
 const vec3 UP_WHITE_BALANCE = vec3(1.0436, 1.0, 0.933296);
 const float UP_FILM_SLOPE = 0.95;
@@ -135,22 +96,10 @@ const float UNREAL_TOE_MATCH = -0.34568868;
 const float UNREAL_STRAIGHT_MATCH = 0.87200447;
 const float UNREAL_SH_MATCH = -0.71410973;
 
-// NS_AuroraFromTexture + NMS_AuroraColor (IncredibleEarth80K Aurora V2)
+// Heights and strength of NS_AuroraFromTexture (IncredibleEarth80K Aurora V2);
+// its shape and colours are unreal_aurora.glsl's own.
 const float UP_AURORA_BOTTOM_KM = 98.0;
 const float UP_AURORA_HEIGHT_KM = 223.0;
-const vec3 UP_AURORA_MAIN_COLOR = vec3(0.0, 8.0, 0.0);
-const vec3 UP_AURORA_ACCENT_COLOR = vec3(4.0, 0.0, 0.8542);
-const float UP_AURORA_LOWER_BOOST = 2.5;
-const float UP_AURORA_GREEN_LIFT = 1.5;
 const float UP_AURORA_BRIGHTNESS = 4.0;
-// MaskPoleCut / EarthR = 250 / 1081.82 (~0.231), MaskScale / EarthR = 550 / 1081.82 (~0.508)
-const float UP_AURORA_INNER_SIN = 0.231;
-const float UP_AURORA_OUTER_SIN = 0.508;
-
-// Empirical mapping from VIIRS radiance to M_EarthGround80K's Black Marble L^1.25 / L^4 + street E[s^3]
-const float UP_LAMP_L125[20] = float[](0.00821366, 0.0114175, 0.0164401, 0.0286618, 0.058383, 0.111052, 0.191402, 0.295855, 0.415141, 0.539876, 0.671291, 0.789874, 0.873312, 0.920879, 0.938905, 0.938905, 0.938905, 0.938905, 0.938905, 0.938905);
-const float UP_LAMP_L4[20] = float[](0.00160054, 0.00218354, 0.00299645, 0.00525206, 0.0129009, 0.0317659, 0.0698309, 0.134881, 0.22568, 0.342483, 0.493054, 0.653375, 0.784485, 0.86947, 0.908947, 0.908947, 0.908947, 0.908947, 0.908947, 0.908947);
-const vec2 UP_LAMP_ZERO = vec2(0.00014058, 3.474624e-05);
-const float UP_STREET_E3[11] = float[](0.0063486, 0.00310933, 0.00160958, 0.00120827, 0.00102528, 0.000954547, 0.000921543, 0.000906684, 0.000898637, 0.000897021, 0.000895737);
 
 #endif

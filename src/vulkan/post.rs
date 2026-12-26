@@ -41,6 +41,9 @@ pub(super) struct PostFrame {
     /// Camera-space direction to the Earth's centre and its angular radius
     /// (0: no limb antialiasing, another body or a pass without a scene).
     pub earth: [f32; 4],
+    /// x: 1 stores display-encoded values (not an sRGB format), y: one step
+    /// of what shows it, for the dither.
+    pub finish: [f32; 4],
 }
 
 pub(super) struct PostPipeline {
@@ -50,6 +53,8 @@ pub(super) struct PostPipeline {
     pub pipeline: vk::Pipeline,
     /// Specialized camera-stage pipeline for standalone Unreal mode (CLOUD_LOOK=1).
     pub pipeline_unreal: vk::Pipeline,
+    /// The same two into a still (between.rs).
+    pub still: [vk::Pipeline; 2],
     /// Half-resolution near-field glare (bloom.frag) into `BLOOM_FORMAT`.
     pub bloom_pipeline: vk::Pipeline,
     sampler: vk::Sampler,
@@ -157,19 +162,22 @@ impl PostPipeline {
             let pipeline_unreal = super::create_graphics_pipeline_with_flags(
                 device, vertex, fragment, layout, swapchain_format, super::Blend::Opaque,
                 vk::PipelineCreateFlags::empty(), 0, false, 1);
+            let still = [0, 1].map(|look| super::create_graphics_pipeline_with_flags(
+                device, vertex, fragment, layout, super::between::STILL_FORMAT, super::Blend::Opaque,
+                vk::PipelineCreateFlags::empty(), 0, false, look));
             let bloom_pipeline = super::create_graphics_pipeline(
                 device, vertex, bloom_fragment, layout, BLOOM_FORMAT, super::Blend::Opaque);
             device.destroy_shader_module(vertex, None);
             device.destroy_shader_module(fragment, None);
             device.destroy_shader_module(bloom_fragment, None);
-            match (pipeline, pipeline_unreal, bloom_pipeline) {
-                (Ok(pipeline), Ok(pipeline_unreal), Ok(bloom_pipeline)) => {
-                    Ok(Self { set_layout, pool, layout, pipeline, pipeline_unreal, bloom_pipeline, sampler })
+            match (pipeline, pipeline_unreal, still, bloom_pipeline) {
+                (Ok(pipeline), Ok(pipeline_unreal), [Ok(live), Ok(unreal)], Ok(bloom_pipeline)) => {
+                    Ok(Self { set_layout, pool, layout, pipeline, pipeline_unreal, still: [live, unreal], bloom_pipeline, sampler })
                 }
-                (pipeline, pipeline_unreal, bloom_pipeline) => {
-                    if let Ok(pipeline) = pipeline { device.destroy_pipeline(pipeline, None); }
-                    if let Ok(pipeline) = pipeline_unreal { device.destroy_pipeline(pipeline, None); }
-                    if let Ok(pipeline) = bloom_pipeline { device.destroy_pipeline(pipeline, None); }
+                (pipeline, pipeline_unreal, [live, unreal], bloom_pipeline) => {
+                    for made in [pipeline, pipeline_unreal, live, unreal, bloom_pipeline].into_iter().flatten() {
+                        device.destroy_pipeline(made, None);
+                    }
                     destroy_all(device);
                     Err("could not create the camera-stage pipelines".into())
                 }
@@ -180,6 +188,7 @@ impl PostPipeline {
     pub unsafe fn destroy(&self, device: &Device) {
         device.destroy_pipeline(self.pipeline, None);
         device.destroy_pipeline(self.pipeline_unreal, None);
+        self.still.iter().for_each(|&pipeline| device.destroy_pipeline(pipeline, None));
         device.destroy_pipeline(self.bloom_pipeline, None);
         device.destroy_sampler(self.sampler, None);
         device.destroy_pipeline_layout(self.layout, None);
@@ -793,6 +802,21 @@ impl HdrTarget {
             &[],
             &[barrier],
         );
+    }
+
+    /// Another strip of a scene drawn in several submissions: after the
+    /// strip before it.
+    pub unsafe fn record_continue(&self, device: &Device, command_buffer: vk::CommandBuffer) {
+        let access = vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::COLOR_ATTACHMENT_READ;
+        let barrier = vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_access_mask(access)
+            .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .image(self.image)
+            .subresource_range(self.levels(0, 1));
+        device.cmd_pipeline_barrier(command_buffer, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::DependencyFlags::empty(), &[], &[], &[barrier]);
     }
 
     /// Box-filtered pyramid, then every level readable by the camera pass.

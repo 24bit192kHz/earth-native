@@ -741,8 +741,59 @@ a full-frame camera behind an ISS window (`shaders/post.frag`):
   ratio (1.97, photo 2.01); a filmic curve with a long shoulder, gain-dependent sensor grain and
   dithered 8-bit output.
 
-Presents are motion-gated, so an idle desktop re-renders only when the scene
+From the ISS, with nobody steering, each monitor shows frames made from a few
+full pictures a second on its own refresh clock
+([PERFORMANCE.md](PERFORMANCE.md#smooth-motion-from-fewer-full-pictures--2026-12-25)).
+Every other view is drawn directly and motion-gated: again only when the scene
 moves by at least half a pixel, or while the virtual texture is streaming.
+
+### The max-realism look by day
+
+The offline look started as a copy of an Unreal level. Where that level differed
+from photographs taken from the ISS, it follows the photographs:
+
+- **Air:** Rayleigh scattering falls off over the real 8.4 km with the real
+  density at the ground. The level's own setting was 14.8 km deep at the Earth's
+  size, which doubled the limb and put blue haze over forest and sea. Over the
+  ground the air is three fitted layers (`unreal_ground_air`), 1.8 % rms off a
+  600-step integral; six even steps were 3.6 % off. The level's extra shell of
+  light, 59 km up, is gone: it ended the air in a hard, stepped edge, where
+  photographs fade out (20, 30 and 40 km above the bright edge ours has
+  17/45/99, 2/11/39 and 0/1/9 of 255, the mean of ISS075-E-200251, -31051 and
+  -198901 10/52/94, 3/19/38 and 5/8/15).
+- **Ground:** the level doubles its ground map and clips it, so red ran out first
+  and the Sahara printed as one flat yellow. The brightest channel is now scaled
+  below the clip and the other two follow it, so hue and contrast hold
+  (`unreal_ground_albedo`; compared with ISS075-E-31051). Colour and coast come
+  from the 0.3 km map alone (the coarse one laid an orange rim along every
+  shore), the hue of deserts from 10 km around, where the map has false colour at
+  the edges of dark rock. The sky lights the land as well as the Sun, slopes
+  come from the GEBCO relief, and the season takes the summer's green away
+  (monthly NDVI, `src/ground_today.rs`).
+- **Haze over land:** thin over green country, thicker over desert (optical depth
+  0.02 and 0.09), as pale as dust. In clean air Arabia and the Sahara turned
+  mauve toward the horizon (compared with ISS075-E-31051). A chosen climate,
+  not today's dust.
+- **Snow and ice:** where they lie today, north of 22 N: NOAA IMS says where, and
+  NOAA-20 VIIRS how much of the ground the snow covers
+  ([DATA.md](DATA.md#snow-and-ice-for-the-max-realism-look)). Within a map cell
+  the snow takes open and north-leaning ground first; forest hides most of it.
+  It is lit as this look lights a thick cloud (in iss074e0603570 the two are
+  equally white). Fast ice is one sheet; in the open it drifts in floes, whose
+  shapes are the cloud map's and not observed.
+- **Sea:** a small blue-green return from the water, as the map alone came out
+  purple (compared with ISS075-E-198901). The Sun's glint is Cox and Munk's, for
+  a wind of 2.5-9 m/s that varies in long streaks; the streaks are plausible,
+  not observed.
+- **Clouds:** optical depth gain 1.4 (they were too grey), and structure finer
+  than the map's 0.6 km texels, cut from the map itself. It is plausible, not
+  observed, and fades out at dusk and where a pixel is coarser than the map.
+  Each shadow lies beside its cloud, along the sunbeam from 4 km up; the level's
+  lay 50 km away whatever the Sun's height.
+- **The Sun:** no disc with an edge but a white core that melts into a warm halo,
+  as cameras record it from orbit (iss074e0779393). The Milky Way is hidden
+  around it: in late December it stood right behind the Sun, a grey smudge that
+  no crew photograph shows.
 
 ### The max-realism look's night
 
@@ -770,6 +821,16 @@ Moon down the Earth was exactly black. Now (`shaders/unreal_night.glsl`):
   The air keeps the blue the crew's cameras record (NASA iss071e456772). Air
   dims the Moon's beam without reddening it: the look's thick air drew a
   setting Moon's light as orange as a sunset.
+- **City lights:** the measured VIIRS radiance, blended between its texels as
+  light and not as the logarithms the map stores, in the lamp colours of the
+  place, with a soft glow in the clouds over a town. The level's own two masks
+  made every town one flat clipped yellow and left villages out.
+- **Aurora:** curtains 12 km thick and 190 km apart along the magnetic oval
+  (dipole of 2026), without live data. A curtain is a sheet, so a ray's crossing
+  with each is solved for instead of sampled (`shaders/unreal_aurora.glsl`): a
+  mean of 3 of 255 off a 1200-sample integral in at most 20 steps, where the
+  dithered march before was 5 off and dotted. Drawn at half the width and height
+  in a pass of its own, only when an oval stands over the horizon at night.
 - **Not modelled:** cloud shadows by moonlight.
 
 Daylight is unchanged: the night's share is zero where the Sun is over 3

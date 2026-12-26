@@ -33,15 +33,18 @@ use crate::{
     },
 };
 
+mod between;
 mod cloud_layer;
 mod post;
 mod body_points;
+pub use between::Shot;
 pub use body_points::{BodyPoint, Companion, DrawnBody, MAX_BODY_POINTS};
 use body_points::{BodyPointsBuffer, BodyPointsShared};
 mod shader_stats;
 mod unreal_vt;
 
-use cloud_layer::{CloudLayer, CloudLayerShared, CLOUD_BAKE_FORMAT, CLOUD_LAYER_FORMATS};
+use cloud_layer::{CloudLayer, CloudLayerShared, AURORA_FORMATS, CLOUD_BAKE_FORMAT, CLOUD_LAYER_FORMATS};
+use between::{BetweenPipeline, Stills};
 use post::{HdrTarget, PostFrame, PostPipeline, HDR_FORMAT};
 use unreal_vt::UnrealCloudVt;
 use crate::unreal_cloud_vt::{collect_unreal_cloud_tiles, UnrealCloudStreamer, UNREAL_UPLOAD_BATCH};
@@ -157,11 +160,20 @@ const DEBUG_CAPTURE_INTERVAL: Duration = Duration::from_secs(1);
 // GPU frame timing: five timestamp queries per output (frame top, after the
 // cloud pre-pass, after the star draw, after the Earth draw and its meter,
 // after the camera stage), addressed by output id in a shared pool.
-const TIMESTAMP_QUERIES_PER_OUTPUT: u32 = 5;
+/// Frame top, then after the cloud pre-pass, the stars, the Earth and the
+/// camera stage.
+const SCENE_QUERIES: u32 = 5;
+/// A still is drawn in at most this many submissions, each timed for itself;
+/// the last two queries time a frame shown between stills.
+const MAX_STILL_STEPS: u32 = 9;
+const TIMESTAMP_QUERIES_PER_OUTPUT: u32 = SCENE_QUERIES * MAX_STILL_STEPS + 2;
 const TIMESTAMP_OUTPUT_SLOTS: u32 = 32;
-// GPU timing is a diagnostics side channel for the status line, sampled once
-// every N presented frames per output instead of every frame.
-const TIMESTAMP_SAMPLE_EVERY: u32 = 30;
+/// GPU timing is a diagnostics side channel for the status line, sampled once
+/// every so many frames of an output; every one of them when the renderer runs
+/// as a benchmark, where a value from many frames ago misleads.
+fn timestamp_sample_every() -> u32 {
+    if crate::wayland::continuous_rendering() { 1 } else { 30 }
+}
 
 /// Free list of the timestamp pool's per-output slots. Output ids are
 /// Wayland global names, which keep growing across hotplugs, so
@@ -598,7 +610,7 @@ impl ShaderFrame {
                 + 32 * u32::from(clouds_env_disabled())
                 + 64 * u32::from(uniforms.live_clouds && uniforms.live_cloud_props)
                 + 128 * u32::from(uniforms.live_clouds && uniforms.live_cloud_detail)
-                + 256 * u32::from(uniforms.live_clouds && uniforms.live_snow)
+                + 256 * u32::from((uniforms.live_clouds || uniforms.live_cloud_unreal) && uniforms.live_snow)
                 + 1024 * u32::from(uniforms.live_cloud_unreal)
                 + 2048 * u32::from(uniforms.live_cloud_unreal_vt)) as f32,
                 u32::from(uniforms.weather_valid_unix_utc > 0) as f32,
@@ -838,10 +850,19 @@ pub struct Renderer {
     cloud_props_bound: bool,
     cloud_detail_bound: bool,
     snow_bound: bool,
+    /// The max look's ground of today is to be read (again): the look was
+    /// switched to, or the pipeline has news.
+    pending_ground: bool,
+    /// When the white map on screen was written, and the day its season is of.
+    ground_today: (Option<std::time::SystemTime>, i64),
     cloud_look: crate::cloud_look::CloudLook,
     unreal_assets: Option<crate::cloud_look::UnrealAssets>,
     unreal_bound: bool,
     pending_look_sync: bool,
+    /// The still being drawn (one at a time, over all outputs).
+    still: Option<StillJob>,
+    /// 10-bit swapchains (`set_deep_colour`).
+    deep_colour: bool,
 }
 
 /// Camera auto-exposure, like an ISS photographer's: sunlit scenes, even
@@ -1237,13 +1258,7 @@ impl Renderer {
         };
         let mut ticks = [0u64; 4];
         for (_, target) in self.outputs.iter().filter(|(id, _)| !self.suspended_outputs.contains(id)) {
-            let [top, after_cloud, after_stars, after_earth, after_post] = target.last_gpu_ticks;
-            if after_post > after_earth && after_earth >= after_stars && after_stars >= after_cloud && after_cloud >= top {
-                ticks[0] += after_cloud - top;
-                ticks[1] += after_stars - after_cloud;
-                ticks[2] += after_earth - after_stars;
-                ticks[3] += after_post - after_earth;
-            }
+            ticks.iter_mut().zip(target.last_gpu_ticks).for_each(|(sum, stage)| *sum += stage);
         }
         let period = f64::from(device.timestamp_period_ns) / 1_000_000.0;
         ticks.map(|value| value as f64 * period)
@@ -1263,6 +1278,10 @@ struct DeviceState {
     timestamp_slots: TimestampSlots,
     timestamp_period_ns: f32,
     swapchain_loader: ash::khr::swapchain::Device,
+    /// VK_KHR_incremental_present: a partial frame can say what it changed.
+    incremental_present: bool,
+    /// Swapchains take 10 bits a channel where the surface offers them.
+    deep_colour: bool,
     shader_stats: Option<ash::khr::pipeline_executable_properties::Device>,
     pipeline: Option<Pipeline>,
     star_texture: Option<PinnedStarTexture>,
@@ -1301,11 +1320,16 @@ struct Pipeline {
     /// after its bake (shaders/cloud_bake.frag).
     cloud_layer_volume: vk::Pipeline,
     cloud_bake: vk::Pipeline,
+    /// The max look's aurora (shaders/aurora_layer.frag), drawn before the
+    /// Earth when `aurora_in_view`.
+    aurora_layer: vk::Pipeline,
     /// One additive quad per catalogue star, with its own push-constant block.
     star_points_layout: vk::PipelineLayout,
     star_points: vk::Pipeline,
     /// Camera stage: HDR scene target -> swapchain.
     post: PostPipeline,
+    /// The frames shown between stills -> swapchain.
+    between: BetweenPipeline,
 }
 
 /// The exposure meter's draws (post.rs `read_meter`): each Earth material
@@ -1436,7 +1460,7 @@ struct PinnedDayColorTextures {
     /// authored cloud map's second layer, unused by the NASA material).
     cloud_detail: Option<PinnedBgraTexture>,
     /// Today's snow on land (R) and ice on lakes and seas (G), NOAA IMS 1 km
-    /// (binding 14).
+    /// (binding 14); in the max look its polar map of both (`ground_today`).
     snow: Option<PinnedBgraTexture>,
     /// Sodium share of street lighting per country (binding 13, static,
     /// tools/lamp-map-bake).
@@ -2303,9 +2327,12 @@ const MAX_VIEW_RECTS: usize = 24;
 /// and the bilinear scene sampler read them) stay fresh as well.
 const VIEW_RECT_MARGIN_PX: i32 = 8;
 
-/// The scene-raster scissors of a partial frame: each visible rectangle,
-/// widened by the margin, clipped to `bounds` (scene pixels).
-fn view_scissors(rects: &[[i32; 4]], output: vk::Extent2D, scene: vk::Extent2D, bounds: vk::Rect2D) -> Vec<vk::Rect2D> {
+/// The scene-raster scissors of a partial frame: the visible rectangles, each
+/// widened by `margin`, clipped to `bounds` (scene pixels). No two of them
+/// overlap: the Earth pass adds its light to the sky, and what it drew twice
+/// (the aurora where the gaps beside and below a window meet) shone twice as
+/// bright, in every frame but the whole one of each second.
+fn view_scissors(rects: &[[i32; 4]], margin: i32, output: vk::Extent2D, scene: vk::Extent2D, bounds: vk::Rect2D) -> Vec<vk::Rect2D> {
     let clip = |rect: vk::Rect2D| {
         let left = rect.offset.x.max(bounds.offset.x);
         let top = rect.offset.y.max(bounds.offset.y);
@@ -2317,10 +2344,10 @@ fn view_scissors(rects: &[[i32; 4]], output: vk::Extent2D, scene: vk::Extent2D, 
         })
     };
     let widened = |[x, y, width, height]: [i32; 4]| vk::Rect2D {
-        offset: vk::Offset2D { x: x - VIEW_RECT_MARGIN_PX, y: y - VIEW_RECT_MARGIN_PX },
+        offset: vk::Offset2D { x: x - margin, y: y - margin },
         extent: vk::Extent2D {
-            width: (width + 2 * VIEW_RECT_MARGIN_PX).max(0) as u32,
-            height: (height + 2 * VIEW_RECT_MARGIN_PX).max(0) as u32,
+            width: (width + 2 * margin).max(0) as u32,
+            height: (height + 2 * margin).max(0) as u32,
         },
     };
     let mut scissors: Vec<vk::Rect2D> = if rects.len() > MAX_VIEW_RECTS {
@@ -2333,7 +2360,45 @@ fn view_scissors(rects: &[[i32; 4]], output: vk::Extent2D, scene: vk::Extent2D, 
         rects.iter().copied().map(widened).collect()
     };
     scissors.iter_mut().for_each(|rect| *rect = scaled_render_scissor(*rect, output, scene));
-    scissors.into_iter().filter_map(clip).collect()
+    disjoint(&scissors.into_iter().filter_map(clip).collect::<Vec<_>>())
+}
+
+/// The same area as `rects`, in rectangles that do not overlap.
+fn disjoint(rects: &[vk::Rect2D]) -> Vec<vk::Rect2D> {
+    let sides = |rect: &vk::Rect2D| {
+        let vk::Rect2D { offset, extent } = *rect;
+        (offset.x, offset.y, offset.x + extent.width as i32, offset.y + extent.height as i32)
+    };
+    let mut edges: Vec<i32> = rects.iter().map(sides).flat_map(|(_, top, _, bottom)| [top, bottom]).collect();
+    edges.sort_unstable();
+    edges.dedup();
+    let mut out: Vec<vk::Rect2D> = Vec::with_capacity(rects.len());
+    for band in edges.windows(2) {
+        let (top, bottom) = (band[0], band[1]);
+        let mut spans: Vec<(i32, i32)> = rects.iter().map(sides)
+            .filter(|&(_, y0, _, y1)| y0 <= top && y1 >= bottom)
+            .map(|(x0, _, x1, _)| (x0, x1))
+            .collect();
+        spans.sort_unstable();
+        let mut merged: Vec<(i32, i32)> = Vec::with_capacity(spans.len());
+        for (left, right) in spans {
+            match merged.last_mut() {
+                Some(last) if left <= last.1 => last.1 = last.1.max(right),
+                _ => merged.push((left, right)),
+            }
+        }
+        for (left, right) in merged {
+            // Grow the rectangle above when it spans the same columns.
+            match out.iter_mut().find(|above| { let (x0, _, x1, y1) = sides(above); (x0, x1, y1) == (left, right, top) }) {
+                Some(above) => above.extent.height += (bottom - top) as u32,
+                None => out.push(vk::Rect2D {
+                    offset: vk::Offset2D { x: left, y: top },
+                    extent: vk::Extent2D { width: (right - left) as u32, height: (bottom - top) as u32 },
+                }),
+            }
+        }
+    }
+    out
 }
 
 struct OutputTarget {
@@ -2359,13 +2424,14 @@ struct OutputTarget {
     capture_supported: bool,
     // Slot in DeviceState::timestamp_pool owned by this output.
     query_base: Option<u32>,
-    /// Raw ticks from the last completed frame: frame top, after the cloud
-    /// pre-pass, after stars, after the Earth, after the camera stage.
+    /// Raw ticks each stage of the last measured picture took: cloud
+    /// pre-pass, stars, Earth, camera stage.
     /// Multiply by DeviceState::timestamp_period_ns.
-    last_gpu_ticks: [u64; 5],
+    last_gpu_ticks: [u64; 4],
     // Sample every N submissions, read after that submission's fence signals.
     query_clock: u32,
-    query_pending: bool,
+    /// Submissions of the picture being timed (0: none).
+    query_pending: u32,
     slow_waits: SlowWaitTracker,
     /// Scene-referred radiance target of the camera stage (created on first
     /// render, once the pipeline exists; rebuilt with the extent).
@@ -2390,7 +2456,94 @@ struct OutputTarget {
     drawn_share: f32,
     /// Earliest next swapchain rebuild after a failed one.
     retry_at: Option<Instant>,
+    /// Bits a channel of the monitor (`Renderer::set_output_depth`).
+    depth: u32,
+    /// Finished pictures and what shows the moments between them
+    /// (between.rs); None until the first still is asked for.
+    stills: Option<Stills>,
+    /// One command buffer per submission of a still.
+    still_commands: Vec<vk::CommandBuffer>,
+    /// What the still being drawn covers (None: all of it), and how far
+    /// around each rectangle.
+    still_view: Option<Vec<[i32; 4]>>,
+    still_margin: i32,
+    /// Sensor noise the stills leave to the frames shown.
+    still_grain: f32,
+    /// Stills begun aside from the pixels' centres so far.
+    still_clock: u32,
+    /// The frames shown between stills, each with its own sync objects.
+    shows: Vec<ShowSlot>,
+    show_clock: u32,
+    /// The slot whose frame carries a timing, and the last one read (ticks).
+    show_timed: Option<usize>,
+    last_show_ticks: u64,
+    /// Swapchain images that must be drawn whole before a part of them may.
+    stale_images: Vec<bool>,
 }
+
+/// A frame shown between stills: its commands, and the semaphore and fence
+/// it waits for and signals.
+struct ShowSlot {
+    commands: vk::CommandBuffer,
+    acquired: vk::Semaphore,
+    done: vk::Fence,
+}
+
+/// Where a rendered picture goes.
+#[derive(Clone, Copy)]
+enum Goal {
+    /// To the screen, at once.
+    Screen,
+    /// Into one of the output's stills, in `steps` submissions of which this
+    /// is number `step`: a strip of the scene each and, when there is more
+    /// than one, the camera stage last. Between them the frames on show and
+    /// the compositor get their turn on the GPU.
+    Still { shot: Shot, step: u32, plan: StillPlan },
+}
+
+/// How a still is to be drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StillPlan {
+    /// Submissions it is split into.
+    pub steps: u32,
+    /// All of it, also what windows cover.
+    pub whole: bool,
+    /// Sampled a fraction of a pixel aside from its neighbours, for frames
+    /// made of several (`between::aside`).
+    pub aside: bool,
+    /// How far the picture moves while this still is in use (px): drawn that
+    /// much further around what shows.
+    pub reach_px: f32,
+}
+
+/// A still being drawn (`Renderer::begin_still`).
+struct StillJob {
+    output_id: u32,
+    uniforms: FrameUniforms,
+    camera: CameraSettings,
+    body_selector: f32,
+    shot: Shot,
+    step: u32,
+    plan: StillPlan,
+}
+
+/// What became of a frame asked for with `Renderer::show`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shown {
+    /// It is on its way to the screen.
+    Yes,
+    /// No still covers that moment, or all of what is to be seen of it: draw
+    /// one first.
+    NoStill,
+    /// The compositor or the GPU was not ready for another frame.
+    Skipped,
+}
+
+/// How long to wait for the compositor to hand back a swapchain image (see
+/// `OutputTarget::acquire`).
+const ACQUIRE_TIMEOUT_NS: u64 = 2_000_000;
+/// Frames between stills that may be queued on the GPU at once.
+const SHOW_SLOTS: u32 = 4;
 
 /// Back-off between swapchain rebuild attempts of a failing output.
 const OUTPUT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
@@ -2416,6 +2569,32 @@ struct CameraSettings {
 /// the moonlight at the camera's nadir (sunlight units) to x3 there.
 const AURORA_GAIN: f32 = 150.0;
 const AURORA_MOONLIT_REFERENCE: f32 = 8.4e-9;
+
+/// Bit of `material_state.x`: the max look's aurora layers hold this picture's.
+const AURORA_DRAWN: f32 = 4096.0;
+/// The geomagnetic pole in the shaders' frame, how far from it the oval comes
+/// (sine) and the height the curtains end at, as in unreal_aurora.glsl.
+const AURORA_DIPOLE: [f32; 3] = [0.04677, 0.15109, 0.98741];
+const AURORA_REACH: f32 = 0.49;
+const AURORA_TOP_KM: f32 = 321.0;
+
+/// Whether the max look's aurora can be in a picture taken from `camera`: over
+/// the night side (`unreal_aurora_recorded`), with a part of either oval above
+/// the horizon. Without one the picture skips the aurora's pass.
+fn aurora_in_view(camera: [f32; 3], sun: [f32; 3]) -> bool {
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let distance = dot(camera, camera).sqrt().max(1.0e-6);
+    let sun_height = dot(camera, sun) / (distance * dot(sun, sun).sqrt().max(1.0e-6));
+    if sun_height >= 0.08 {
+        return false;
+    }
+    let dip = |radii: f32| (1.0 / radii.max(1.0)).acos();
+    let reach = AURORA_REACH.asin()
+        + dip(distance / REFERENCE_SURFACE_RADIUS)
+        + dip(1.0 + AURORA_TOP_KM / crate::atmosphere::EARTH_RADIUS_KM);
+    let from_pole = (dot(camera, AURORA_DIPOLE).abs() / distance).min(1.0).acos();
+    from_pole < reach
+}
 
 fn aurora_display_gain(nadir_moonlight: f32) -> f32 {
     (AURORA_GAIN / (1.0 + nadir_moonlight.max(0.0) / AURORA_MOONLIT_REFERENCE)).max(2.0)
@@ -2490,10 +2669,21 @@ struct DebugCapture {
     monitor_name: String,
     output_name: String,
     pixel_order: PixelOrder,
+    /// The buffer holds `DEEP_FORMAT` pixels.
+    deep: bool,
     pending: bool,
     last_written: Option<Instant>,
     periodic: bool,
     resume_scene: Option<String>,
+}
+
+/// `DEEP_FORMAT` pixels as 8-bit RGBA.
+fn narrowed(pixels: &[u8]) -> Vec<u8> {
+    pixels.chunks_exact(4).flat_map(|pixel| {
+        let packed = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+        let channel = |shift: u32| (((packed >> shift & 0x3ff) * 255 + 511) / 1023) as u8;
+        [channel(0), channel(10), channel(20), 255]
+    }).collect()
 }
 
 impl DebugCapture {
@@ -2508,7 +2698,9 @@ impl DebugCapture {
         let pixel_order = match format {
             vk::Format::B8G8R8A8_SRGB | vk::Format::B8G8R8A8_UNORM => PixelOrder::Bgra,
             vk::Format::R8G8B8A8_SRGB | vk::Format::R8G8B8A8_UNORM => PixelOrder::Rgba,
-            _ => return Err("debug screenshot readback requires an 8-bit RGBA swapchain".into()),
+            // Ten bits a channel, red lowest: narrowed when it is written.
+            DEEP_FORMAT => PixelOrder::Rgba,
+            _ => return Err("debug screenshot readback requires an 8 or 10-bit RGB swapchain".into()),
         };
         let capacity = u64::from(extent.width)
             .checked_mul(u64::from(extent.height))
@@ -2562,6 +2754,7 @@ impl DebugCapture {
             monitor_name: monitor_name.to_owned(),
             output_name: format!("scene-{scene_name}-{monitor_name}"),
             pixel_order,
+            deep: format == DEEP_FORMAT,
             pending: true,
             last_written: None,
             periodic: true,
@@ -2597,7 +2790,7 @@ impl DebugCapture {
             vk::MemoryMapFlags::empty(),
         )?;
         let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), self.capacity as usize);
-        let pixels = bytes.to_vec();
+        let pixels = if self.deep { narrowed(bytes) } else { bytes.to_vec() };
         device.unmap_memory(self.memory);
         if !debug_capture::submit_frame(&self.output_name, extent.width, extent.height,
             pixels, self.pixel_order, serde_json::json!({"uniforms": uniforms,
@@ -2836,11 +3029,15 @@ impl Renderer {
             live_clouds_bound: false,
             cloud_props_bound: false,
             snow_bound: false,
+            pending_ground: false,
+            ground_today: (None, 0),
             cloud_detail_bound: false,
             cloud_look: crate::cloud_look::CloudLook::Live,
             unreal_assets: None,
             unreal_bound: false,
             pending_look_sync: false,
+            still: None,
+            deep_colour: false,
         })
     }
 
@@ -3021,13 +3218,17 @@ impl Renderer {
         }
     }
 
+    pub fn output_suspended(&self, output_id: u32) -> bool {
+        self.suspended_outputs.contains(&output_id)
+    }
+
     pub fn all_outputs_suspended(&self) -> bool {
         !self.outputs.is_empty()
             && self.outputs.keys().all(|id| self.suspended_outputs.contains(id))
     }
 
     pub fn output_is_active(&self, output_id: u32) -> bool {
-        !self.suspended_outputs.contains(&output_id)
+        !self.output_suspended(output_id)
             && self.outputs.get(&output_id).is_none_or(|target| {
                 target.view != OutputView::Hidden
                     || target.debug_capture.as_ref().is_some_and(|c| c.pending)
@@ -3171,15 +3372,18 @@ impl Renderer {
                     let prev_weather = textures.weather_fields.take();
                     let prev_height = textures.cloud_height.take();
                     let prev_snow = textures.snow.take();
-                    let dummy_noise = PinnedBgraTexture::create(
-                        &device.device, &textures.resources, STAR_PANORAMA_FORMAT,
-                        vk::SamplerAddressMode::REPEAT, 1, 1, &[255, 255, 255, 255], "tiling-noise dummy",
+                    // Mid grey: no cloud detail, and lamps at their mean (1/4 of
+                    // LAMP_RANGE), until the tile cut from the cloud map below
+                    // takes its place.
+                    let no_detail = PinnedBgraTexture::create(
+                        &device.device, &textures.resources, LINEAR_PREVIEW_FORMAT,
+                        vk::SamplerAddressMode::REPEAT, 1, 1, &[128, 128, 128, 64], "cloud detail dummy",
                     )?;
                     let dummy_cloud_a = PinnedBgraTexture::create(
                         &device.device, &textures.resources, LINEAR_PREVIEW_FORMAT,
                         vk::SamplerAddressMode::REPEAT, 1, 1, &[0, 0, 0, 255], "cloud A dummy",
                     )?;
-                    let prev_noise = std::mem::replace(&mut textures.tiling_noise, dummy_noise);
+                    let prev_noise = std::mem::replace(&mut textures.tiling_noise, no_detail);
                     let prev_cloud_a = std::mem::replace(&mut textures.cloud_a, dummy_cloud_a);
                     textures.write_core_binding(&device.device, 0, &textures.tiling_noise);
                     textures.write_core_binding(&device.device, 4, &textures.cloud_a);
@@ -3248,6 +3452,16 @@ impl Renderer {
                             &tail_bytes,
                             "IncredibleEarth80K clouds 8K tail",
                         )?;
+                        if let Some(tile) = crate::cloud_detail_tile::bake(&tail_bytes, &shifted) {
+                            let side = crate::cloud_detail_tile::SIZE as u32;
+                            let detail = PinnedBgraTexture::create_mipped(
+                                &device.device, &textures.resources, LINEAR_PREVIEW_FORMAT,
+                                vk::SamplerAddressMode::REPEAT, side, side, &tile.mips, &tile.bytes, "cloud detail",
+                            )?;
+                            let dummy = std::mem::replace(&mut textures.tiling_noise, detail);
+                            textures.write_core_binding(&device.device, 0, &textures.tiling_noise);
+                            unsafe { dummy.destroy(&device.device); }
+                        }
                         let set1 = device.virtual_texture.as_ref().map(|vt| vt.descriptor_set);
                         if let (Some(uvt), Some(set1)) = (device.unreal_cloud_vt.as_mut(), set1) {
                             uvt.enable(&device.device, device.memory_properties, device.queue, device.command_pool, set1)?;
@@ -3349,6 +3563,8 @@ impl Renderer {
                     self.synthetic_clouds = false;
                     self.synthetic_props = false;
                     self.unreal_bound = true;
+                    self.pending_ground = true;
+                    self.ground_today = (None, 0);
                 }
                 if let Some(state) = self.pending_weather.take() {
                     self.weather = Some(state);
@@ -3366,11 +3582,14 @@ impl Renderer {
                     }
                     let prev_detail = textures.cloud_detail.take();
                     let prev_props = textures.cloud_props.take();
+                    let prev_white = textures.snow.take();
                     textures.write_core_binding(&device.device, 5, textures.binding_five());
                     textures.write_core_binding(&device.device, 6, textures.binding_six());
+                    textures.bind_environment_fields(&device.device);
                     unsafe {
                         if let Some(t) = prev_detail { t.destroy(&device.device); }
                         if let Some(t) = prev_props { t.destroy(&device.device); }
+                        if let Some(t) = prev_white { t.destroy(&device.device); }
                         if let Some(static_vt) = device.static_texture.as_mut() {
                             let _ = static_vt.set_static_clouds_active(
                                 &device.device, device.memory_properties, device.queue, device.command_pool, true,
@@ -3420,7 +3639,9 @@ impl Renderer {
         }
         // In standalone Unreal mode, skip synchronous 37.7 MB disk reads and
         // SHA-256 hashing on the main render thread; Live switch reloads on demand.
+        // Only the ground's snow and season follow the day.
         if self.cloud_look == crate::cloud_look::CloudLook::Unreal {
+            self.pending_ground = true;
             return Ok(());
         }
         let state = crate::weather::WeatherState::load()?.ok_or("weather manifest is not configured")?;
@@ -3428,6 +3649,56 @@ impl Renderer {
             self.pending_weather = Some(state);
         } else {
             self.weather = Some(state);
+        }
+        Ok(())
+    }
+
+    /// The max look's ground as it is today (`ground_today`): the daily map of
+    /// snow and ice, once it is another one, and the season's green, once a
+    /// day. Without either file the ground stays the map's summer.
+    fn sync_ground(&mut self, day: i64) -> RendererResult<()> {
+        // The season follows the clock shown; a week of it is not seen.
+        let season_due = (day - self.ground_today.1).abs() >= 7;
+        if !(self.pending_ground || season_due) || !self.unreal_bound {
+            return Ok(());
+        }
+        let Some(device) = self.device.as_mut() else { return Ok(()); };
+        for target in self.outputs.values().filter(|target| target.is_live()) {
+            if !unsafe { device.device.get_fence_status(target.in_flight)? } { return Ok(()); }
+        }
+        let Some(textures) = device.day_color_textures.as_mut() else { return Ok(()); };
+        self.pending_ground = false;
+        let mut replaced = Vec::new();
+        if season_due {
+            let lamp_mix = PinnedDayColorTextures::lamp_mix_texture(&device.device, &textures.resources, Some(day))?;
+            replaced.push(std::mem::replace(&mut textures.lamp_mix, lamp_mix));
+            self.ground_today.1 = day;
+        }
+        let white = crate::ground_today::white_path()
+            .and_then(|path| Some((std::fs::metadata(&path).ok()?.modified().ok()?, path)));
+        if let Some((written, path)) = white.filter(|(written, _)| self.ground_today.0 != Some(*written)) {
+            let upload = crate::day_color::load_preview_texture("EARTH_NATIVE_GROUND_WHITE", path.into_os_string(),
+                    crate::day_color::PreviewColorSpace::Linear)
+                .map_err(|error| -> Box<dyn std::error::Error> { error.into() })
+                .and_then(|source| {
+                    if !source.polar {
+                        return Err("not a polar map".into());
+                    }
+                    let mapped = source.map_payload()?;
+                    PinnedBgraTexture::create_from_preview(&device.device, &textures.resources, LINEAR_PREVIEW_FORMAT,
+                        vk::SamplerAddressMode::CLAMP_TO_EDGE, &source, mapped.bytes(), "snow and ice of the day")
+                });
+            match upload {
+                Ok(texture) => {
+                    replaced.extend(textures.snow.replace(texture));
+                    self.ground_today.0 = Some(written);
+                }
+                Err(error) => eprintln!("earth-native: today's snow and ice unavailable: {error}"),
+            }
+        }
+        textures.bind_environment_fields(&device.device);
+        for texture in replaced {
+            unsafe { texture.destroy(&device.device) };
         }
         Ok(())
     }
@@ -3653,7 +3924,12 @@ impl Renderer {
         Ok(())
     }
 
-    pub fn render(&mut self, mut uniforms: FrameUniforms) -> RendererResult<bool> {
+    /// What a picture needs before any output draws it: textures in place,
+    /// tiles asked for, broken outputs rebuilt, the camera's exposure. None
+    /// while there is nothing to draw with; else the uniforms completed, the
+    /// camera, the body's shader id, and whether something is still on its
+    /// way (another frame then shows it).
+    fn prepare(&mut self, mut uniforms: FrameUniforms) -> RendererResult<Option<(FrameUniforms, CameraSettings, f32, bool)>> {
         if Self::body_residency_enabled() {
             self.sync_body_residency(&uniforms)?;
         } else if let Some(device_state) = self.device.as_mut() {
@@ -3680,6 +3956,9 @@ impl Renderer {
             self.unreal_bound = false;
             self.pending_look_sync = false;
         }
+        if let Err(error) = self.sync_ground(uniforms.unix_seconds.div_euclid(86400)) {
+            eprintln!("earth-native: the ground of today is unavailable: {error}");
+        }
         if let Err(error) = self.apply_weather() {
             eprintln!("weather upload failed; retaining previous fields: {error}");
             self.pending_weather = None;
@@ -3697,6 +3976,11 @@ impl Renderer {
             .is_some_and(|textures| textures.earth_resident);
         if self.cloud_look == crate::cloud_look::CloudLook::Unreal && self.unreal_bound && resident {
             uniforms.live_cloud_unreal = true;
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+            uniforms.live_snow = crate::ground_today::snow_is_of(uniforms.unix_seconds, now)
+                && self.device.as_ref()
+                    .and_then(|device| device.day_color_textures.as_ref())
+                    .is_some_and(|textures| textures.snow.is_some());
             uniforms.live_cloud_unreal_vt = self.device.as_ref()
                 .and_then(|device| device.unreal_cloud_vt.as_ref())
                 .is_some_and(UnrealCloudVt::is_active);
@@ -3764,13 +4048,11 @@ impl Renderer {
                 )?;
             }
         }
-        let Some(device) = self.device.as_ref() else {
-            return Ok(false);
-        };
-        let Some(pipeline) = device.pipeline.as_ref() else {
-            return Ok(false);
-        };
+        if self.device.as_ref().is_none_or(|device| device.pipeline.is_none()) {
+            return Ok(None);
+        }
         let mut needs_redraw = self.pending_weather.is_some()
+            || (self.pending_ground && self.unreal_bound)
             || !self.vt_pending_jobs.is_empty()
             || self.vt_streamer.as_ref().is_some_and(VirtualTextureStreamer::busy)
             || !self.static_pending_jobs.is_empty()
@@ -3818,6 +4100,16 @@ impl Renderer {
             self.exposure.frame = self.exposure.frame.wrapping_add(1);
         }
         let camera = camera_settings(uniforms, body_selector, &self.exposure, earth, uniforms.live_cloud_unreal);
+        Ok(Some((uniforms, camera, body_selector, needs_redraw)))
+    }
+
+    /// Draws the scene on every output and shows it, now. True: another
+    /// frame is wanted (something is still loading, or this one was missed).
+    pub fn render(&mut self, uniforms: FrameUniforms) -> RendererResult<bool> {
+        self.close_still()?;
+        let Some((uniforms, camera, body_selector, mut needs_redraw)) = self.prepare(uniforms)? else { return Ok(false) };
+        let Some(device) = self.device.as_ref() else { return Ok(false) };
+        let Some(pipeline) = device.pipeline.as_ref() else { return Ok(false) };
         for (id, target) in &mut self.outputs {
             if self.suspended_outputs.contains(id) {
                 continue;
@@ -3839,7 +4131,7 @@ impl Renderer {
             }
             // A skipped frame (starved acquire, fence timeout) is not on
             // screen: keep the caller's frame dirty so it is retried.
-            match target.render(device, pipeline, uniforms, body_selector, &camera) {
+            match target.render(device, pipeline, uniforms, body_selector, &camera, Goal::Screen) {
                 Ok(presented) => {
                     if presented {
                         target.record_recovery(*id);
@@ -3866,6 +4158,146 @@ impl Renderer {
             return Err(vk::Result::ERROR_SURFACE_LOST_KHR.into());
         }
         Ok(needs_redraw)
+    }
+
+    /// Begins a picture of one output for the moment `at` (seconds on the
+    /// caller's clock), kept to make the frames around that moment from
+    /// (`show`). It is drawn in `plan.steps` submissions: this call makes the
+    /// first, `continue_still` the others. False: it could not be drawn now.
+    pub fn begin_still(&mut self, output_id: u32, uniforms: FrameUniforms, at: f64, plan: StillPlan) -> RendererResult<bool> {
+        self.close_still()?;
+        let Some((uniforms, camera, body_selector, _)) = self.prepare(uniforms)? else { return Ok(false) };
+        let ready = |target: &OutputTarget, format| target.is_live() && target.format == format && !target.needs_recreate;
+        let format = self.device.as_ref().and_then(|device| device.pipeline.as_ref()).map(|pipeline| pipeline.color_format);
+        let Some((target, _)) = self.outputs.get_mut(&output_id).zip(format).filter(|(target, format)| ready(target, *format)) else {
+            return Ok(false);
+        };
+        let aside = if plan.aside { target.next_aside() } else { [0.0; 2] };
+        self.still = Some(StillJob {
+            output_id, uniforms, camera, body_selector,
+            shot: Shot { aside, ..Shot::new(at, &uniforms) },
+            step: 0,
+            plan: StillPlan { steps: plan.steps.clamp(1, MAX_STILL_STEPS), ..plan },
+        });
+        self.continue_still()
+    }
+
+    /// Submits the next part of the still begun, if any. False: it did not,
+    /// and the still is given up.
+    pub fn continue_still(&mut self) -> RendererResult<bool> {
+        let Some(mut job) = self.still.take() else { return Ok(false) };
+        let Some(device) = self.device.as_ref() else { return Ok(false) };
+        let Some(pipeline) = device.pipeline.as_ref() else { return Ok(false) };
+        let Some(target) = self.outputs.get_mut(&job.output_id) else { return Ok(false) };
+        let goal = Goal::Still { shot: job.shot, step: job.step, plan: job.plan };
+        match target.render(device, pipeline, job.uniforms, job.body_selector, &job.camera, goal) {
+            Ok(true) => {
+                job.step += 1;
+                if job.step < job.plan.steps {
+                    self.still = Some(job);
+                } else {
+                    target.record_recovery(job.output_id);
+                }
+                Ok(true)
+            }
+            Ok(false) => Ok(false),
+            // (The rebuild this asks for replaces the fence left waiting.)
+            Err(error) => target.record_failure(job.output_id, "render failed", error).map(|()| false),
+        }
+    }
+
+    /// The output whose still has parts left to submit, and how many.
+    pub fn still_in_progress(&self) -> Option<(u32, u32)> {
+        self.still.as_ref().map(|job| (job.output_id, job.plan.steps - job.step))
+    }
+
+    /// The GPU is done with an output's last picture: a new still can begin
+    /// without waiting for it.
+    pub fn picture_finished(&self, output_id: u32) -> bool {
+        let (Some(device), Some(target)) = (self.device.as_ref(), self.outputs.get(&output_id)) else { return false };
+        // SAFETY: a live output's fence.
+        target.is_live() && unsafe { device.device.get_fence_status(target.in_flight) }.unwrap_or(true)
+    }
+
+    /// Gives up a still begun and not finished.
+    pub fn close_still(&mut self) -> RendererResult<()> {
+        let Some(job) = self.still.take() else { return Ok(()) };
+        let (Some(device), Some(target)) = (self.device.as_ref(), self.outputs.get_mut(&job.output_id)) else { return Ok(()) };
+        // Only the last submission signals the fence: let it come after the
+        // ones made. The scene target is part this picture, part the last.
+        target.scene_complete = false;
+        unsafe { device.device.queue_submit(device.queue, &[], target.in_flight)? };
+        Ok(())
+    }
+
+    /// The scene changed: no frame may be made from the stills drawn so far.
+    pub fn forget_stills(&mut self, output_id: u32) -> RendererResult<()> {
+        if self.still_in_progress().is_some_and(|(id, _)| id == output_id) {
+            self.close_still()?;
+        }
+        if let Some(stills) = self.outputs.get_mut(&output_id).and_then(|target| target.stills.as_mut()) {
+            stills.forget();
+        }
+        Ok(())
+    }
+
+    /// The last moment an output has a still for.
+    pub fn last_still(&self, output_id: u32) -> Option<f64> {
+        self.outputs.get(&output_id)?.stills.as_ref()?.span().map(|(_, last)| last)
+    }
+
+    /// A further still would not replace one that `at` or later needs.
+    pub fn still_has_room(&self, output_id: u32, at: f64) -> bool {
+        self.outputs.get(&output_id).is_some_and(|target| target.stills.as_ref().is_none_or(|stills| stills.has_room(at)))
+    }
+
+    /// Shows what `shot` sees on one output, made from its stills.
+    pub fn show(&mut self, output_id: u32, shot: &Shot, past: f64) -> RendererResult<Shown> {
+        let Some(device) = self.device.as_ref() else { return Ok(Shown::Skipped) };
+        let Some(pipeline) = device.pipeline.as_ref() else { return Ok(Shown::Skipped) };
+        let Some(target) = self.outputs.get_mut(&output_id) else { return Ok(Shown::Skipped) };
+        if !target.is_live() || target.needs_recreate || target.format != pipeline.color_format {
+            return Ok(Shown::Skipped);
+        }
+        match target.show(device, pipeline, shot, past) {
+            Ok(shown) => Ok(shown),
+            Err(error) => {
+                target.record_failure(output_id, "showing a frame failed", error)?;
+                Ok(Shown::Skipped)
+            }
+        }
+    }
+
+    /// Some output waits for a rebuild or a readback, which `render` does.
+    pub fn needs_whole_frame(&self) -> bool {
+        self.outputs.iter().filter(|(id, _)| !self.suspended_outputs.contains(id)).any(|(_, target)| {
+            target.needs_recreate || !target.is_live() || target.debug_capture.as_ref().is_some_and(|capture| capture.pending)
+        })
+    }
+
+    /// Ten bits a channel for swapchains made from now on, where offered.
+    pub fn set_deep_colour(&mut self, deep: bool) {
+        self.deep_colour = deep;
+        // Every output shares one format: the first one's holds.
+        if let Some(device) = self.device.as_mut().filter(|device| device.pipeline.is_none()) {
+            device.deep_colour = deep;
+        }
+    }
+
+    /// Bits a channel of an output's monitor: what its dither is made for.
+    pub fn set_output_depth(&mut self, output_id: u32, bits: u32) {
+        if let Some(target) = self.outputs.get_mut(&output_id) {
+            target.depth = bits;
+        }
+    }
+
+    /// GPU time of the last measured picture of an output, and of a frame
+    /// shown between two of them (ms).
+    pub fn output_gpu_ms(&self, output_id: u32) -> (f32, f32) {
+        let period = self.device.as_ref().map_or(0.0, |device| f64::from(device.timestamp_period_ns)) / 1.0e6;
+        self.outputs.get(&output_id).map_or((0.0, 0.0), |target| {
+            ((target.last_gpu_ticks.iter().sum::<u64>() as f64 * period) as f32, (target.last_show_ticks as f64 * period) as f32)
+        })
     }
 
     /// Jump cuts (camera or time set over IPC) re-meter instead of easing,
@@ -4136,6 +4568,12 @@ impl Renderer {
             .queue_priorities(&queue_priorities)];
         let shader_stats_enabled = shader_stats::supported(&self.instance, physical_device);
         let mut extensions = vec![vk::KHR_SWAPCHAIN_NAME.as_ptr()];
+        let incremental_present = unsafe { self.instance.enumerate_device_extension_properties(physical_device) }
+            .is_ok_and(|offered| offered.iter()
+                .any(|extension| extension.extension_name_as_c_str() == Ok(vk::KHR_INCREMENTAL_PRESENT_NAME)));
+        if incremental_present {
+            extensions.push(vk::KHR_INCREMENTAL_PRESENT_NAME.as_ptr());
+        }
         if shader_stats_enabled {
             extensions.push(ash::khr::pipeline_executable_properties::NAME.as_ptr());
         }
@@ -4143,6 +4581,8 @@ impl Renderer {
             .pipeline_executable_info(true);
         let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
+            // What the shaders' `discard` compiles to for Vulkan 1.3.
+            .shader_demote_to_helper_invocation(true)
             .synchronization2(true);
         // BC star/NASA previews require this core feature; every desktop GPU has it.
         let supported = unsafe { self.instance.get_physical_device_features(physical_device) };
@@ -4213,6 +4653,8 @@ impl Renderer {
             timestamp_slots: TimestampSlots::new(),
             timestamp_period_ns,
             swapchain_loader,
+            incremental_present,
+            deep_colour: self.deep_colour,
             shader_stats,
             pipeline: None,
             star_texture: None,
@@ -4324,6 +4766,7 @@ impl Renderer {
             shader_stats::log(loader, pipeline.cloud_layer, "cloud_layer");
             shader_stats::log(loader, pipeline.cloud_layer_volume, "cloud_layer_volume");
             shader_stats::log(loader, pipeline.cloud_bake, "cloud_bake");
+            shader_stats::log(loader, pipeline.aurora_layer, "aurora_layer");
         }
         let star_resources = StarTextureResources {
             memory_properties,
@@ -4528,6 +4971,8 @@ impl Renderer {
         }
         let old_target = std::mem::replace(target, replacement);
         target.query_base = old_target.query_base;
+        // (Parts of a still for the old one do not fit the new.)
+        self.still.take_if(|job| job.output_id == output_id);
         unsafe {
             old_target.destroy_swapchain_resources(
                 &device.device,
@@ -5530,8 +5975,29 @@ impl Pipeline {
                 return Err(error);
             }
         };
+        let between = match BetweenPipeline::create(device, color_format) {
+            Ok(between) => between,
+            Err(error) => {
+                unsafe {
+                    post.destroy(device);
+                    meter.destroy(device);
+                    device.destroy_pipeline(stars_procedural, None);
+                    device.destroy_pipeline(stars_textured, None);
+                    device.destroy_pipeline(earth_procedural, None);
+                    device.destroy_pipeline(earth_textured, None);
+                    device.destroy_pipeline(earth_textured_unreal, None);
+                    device.destroy_pipeline(star_points, None);
+                    device.destroy_pipeline_layout(star_points_layout, None);
+                    device.destroy_pipeline_layout(layout, None);
+                    device.destroy_descriptor_pool(star_descriptor_pool, None);
+                    device.destroy_descriptor_set_layout(star_descriptor_set_layout, None);
+                }
+                return Err(error);
+            }
+        };
         let mut pipeline = Self {
             post,
+            between,
             star_points_layout,
             star_points,
             color_format,
@@ -5551,9 +6017,11 @@ impl Pipeline {
             cloud_layer: vk::Pipeline::null(),
             cloud_layer_volume: vk::Pipeline::null(),
             cloud_bake: vk::Pipeline::null(),
+            aurora_layer: vk::Pipeline::null(),
         };
         let layer_code = include_bytes!(concat!(env!("OUT_DIR"), "/cloud_layer.frag.spv"));
         let bake_code = include_bytes!(concat!(env!("OUT_DIR"), "/cloud_bake.frag.spv"));
+        let aurora_code = include_bytes!(concat!(env!("OUT_DIR"), "/aurora_layer.frag.spv"));
         let created = create_cloud_pipeline(device, layout, capture_statistics, layer_code, &CLOUD_LAYER_FORMATS, 0)
             .and_then(|cloud_layer| {
                 pipeline.cloud_layer = cloud_layer;
@@ -5562,9 +6030,13 @@ impl Pipeline {
             .and_then(|cloud_layer_volume| {
                 pipeline.cloud_layer_volume = cloud_layer_volume;
                 create_cloud_pipeline(device, layout, capture_statistics, bake_code, &[CLOUD_BAKE_FORMAT], 0)
+            })
+            .and_then(|cloud_bake| {
+                pipeline.cloud_bake = cloud_bake;
+                create_cloud_pipeline(device, layout, capture_statistics, aurora_code, &AURORA_FORMATS, 0)
             });
         match created {
-            Ok(cloud_bake) => pipeline.cloud_bake = cloud_bake,
+            Ok(aurora_layer) => pipeline.aurora_layer = aurora_layer,
             Err(error) => {
                 unsafe { pipeline.destroy(device) };
                 return Err(error);
@@ -5575,10 +6047,12 @@ impl Pipeline {
 
     unsafe fn destroy(&self, device: &Device) {
         self.post.destroy(device);
+        self.between.destroy(device);
         self.meter.destroy(device);
         device.destroy_pipeline(self.cloud_layer, None);
         device.destroy_pipeline(self.cloud_layer_volume, None);
         device.destroy_pipeline(self.cloud_bake, None);
+        device.destroy_pipeline(self.aurora_layer, None);
         self.cloud_shared.destroy(device);
         self.body_points_shared.destroy(device);
         device.destroy_pipeline(self.stars_procedural, None);
@@ -5605,7 +6079,7 @@ enum Blend {
     Transmittance,
 }
 
-/// The cloud pre-pass and the volume's bake: the Earth's full-screen
+/// The cloud pre-pass, the volume's bake and the aurora: the Earth's full-screen
 /// triangle with the shared layout (they read sets 0 and 1 as the Earth
 /// pass does), writing their attachments opaque. `volume` is constant_id 0
 /// (cloud_volume.glsl VOLUME_PIPELINE).
@@ -6632,10 +7106,17 @@ impl PinnedDayColorTextures {
         Ok(())
     }
 
-    fn lamp_mix_texture(device: &Device, resources: &StarTextureResources) -> RendererResult<PinnedBgraTexture> {
+    /// The lamp mix, with the season's gone green in its unused blue when the
+    /// max look asks for it.
+    fn lamp_mix_texture(device: &Device, resources: &StarTextureResources, season_of: Option<i64>) -> RendererResult<PinnedBgraTexture> {
+        let mut texels = include_bytes!("../assets/lamp-mix.bgra").to_vec();
+        if let Some(gone) = season_of
+            .and_then(|day| crate::ground_today::gone_green_on(day, LAMP_MIX_WIDTH as usize, LAMP_MIX_HEIGHT as usize)) {
+            texels.chunks_exact_mut(4).zip(gone).for_each(|(texel, gone)| texel[0] = gone);
+        }
         PinnedBgraTexture::create(device, resources, LINEAR_PREVIEW_FORMAT,
             vk::SamplerAddressMode::REPEAT, LAMP_MIX_WIDTH, LAMP_MIX_HEIGHT,
-            include_bytes!("../assets/lamp-mix.bgra"), "street-lamp sodium share")
+            &texels, "street-lamp sodium share")
     }
 
     fn atmosphere_lut(device: &Device, resources: &StarTextureResources) -> RendererResult<PinnedBgraTexture> {
@@ -6986,7 +7467,7 @@ impl PinnedDayColorTextures {
                 return Err(error);
             }
         }
-        let lamp_mix = match Self::lamp_mix_texture(device, resources) {
+        let lamp_mix = match Self::lamp_mix_texture(device, resources, None) {
             Ok(texture) => texture,
             Err(error) => {
                 unsafe { for texture in textures { texture.destroy(device); } }
@@ -7632,7 +8113,7 @@ impl PinnedDayColorTextures {
             cloud_props: None,
             cloud_detail: None,
             snow: None,
-            lamp_mix: Self::lamp_mix_texture(device, resources)?,
+            lamp_mix: Self::lamp_mix_texture(device, resources, None)?,
             descriptor_set,
             earth_resident: true,
         };
@@ -8140,6 +8621,55 @@ mod render_scale_tests {
         });
     }
 
+    /// How often each pixel is drawn.
+    fn times_drawn(scissors: &[vk::Rect2D], raster: vk::Extent2D) -> Vec<u8> {
+        let mut times = vec![0u8; (raster.width * raster.height) as usize];
+        for rect in scissors {
+            for y in rect.offset.y as u32..rect.offset.y as u32 + rect.extent.height {
+                for x in rect.offset.x as u32..rect.offset.x as u32 + rect.extent.width {
+                    times[(y * raster.width + x) as usize] += 1;
+                }
+            }
+        }
+        times
+    }
+
+    #[test]
+    fn a_partial_frame_draws_no_pixel_twice() {
+        // Two windows above each other on the turned 1080x2560 monitor, less
+        // their rounded corners: what shows is the bar's strip, the columns
+        // beside them and the strips between and below. Widened, the columns
+        // and the strips overlapped by 34x28 px at the windows' corners.
+        let output = vk::Extent2D { width: 1080, height: 2560 };
+        let shows = [
+            [0, 0, 1080, 56],
+            [0, 56, 20, 1227], [1060, 56, 20, 1227],
+            [0, 1283, 1080, 30],
+            [0, 1313, 20, 1227], [1060, 1313, 20, 1227],
+            [0, 2540, 1080, 20],
+        ];
+        for (scale, margin) in [(1.0, 0), (1.0, VIEW_RECT_MARGIN_PX), (1.0, 14), (0.75, 14), (0.5, 60)] {
+            let scene = scaled_render_extent(output, scale);
+            let whole = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: scene };
+            // A still is drawn in strips: each clips them anew.
+            let strip = vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: scene.height as i32 / 3 },
+                extent: vk::Extent2D { width: scene.width, height: scene.height / 3 },
+            };
+            for bounds in [whole, strip] {
+                let scissors = view_scissors(&shows, margin, output, scene, bounds);
+                let times = times_drawn(&scissors, scene);
+                assert_eq!(times.iter().max(), Some(&1), "scale {scale}, margin {margin}");
+                // And all that shows is drawn, with its margin.
+                let one_by_one: Vec<vk::Rect2D> = shows.iter()
+                    .flat_map(|rect| view_scissors(&[*rect], margin, output, scene, bounds)).collect();
+                let wanted = times_drawn(&one_by_one, scene);
+                assert!(times.iter().zip(&wanted).all(|(&drawn, &wanted)| (drawn > 0) == (wanted > 0)));
+                assert!(margin == 0 || wanted.iter().any(|&times| times > 1), "the widened rectangles do overlap");
+            }
+        }
+    }
+
     #[test]
     fn scene_coordinate_scaling_preserves_projection_and_pixel_footprint() {
         let output = vk::Extent2D { width: 3441, height: 1441 };
@@ -8240,13 +8770,12 @@ impl OutputTarget {
         let formats = unsafe {
             surface_loader.get_physical_device_surface_formats(device.physical_device, surface)?
         };
-        let surface_format = formats
+        let offered = |wanted: vk::Format| formats
             .iter()
             .copied()
-            .find(|format| {
-                format.format == vk::Format::B8G8R8A8_SRGB
-                    && format.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
-            })
+            .find(|format| format.format == wanted && format.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR);
+        let surface_format = device.deep_colour.then(|| offered(DEEP_FORMAT)).flatten()
+            .or_else(|| offered(vk::Format::B8G8R8A8_SRGB))
             .or_else(|| formats.first().copied())
             .ok_or("the Wayland surface has no Vulkan color format")?;
         let present_modes = unsafe {
@@ -8284,11 +8813,11 @@ impl OutputTarget {
         let capture_supported = capabilities.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC);
         let image_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
             | if capture_supported { vk::ImageUsageFlags::TRANSFER_SRC } else { vk::ImageUsageFlags::empty() };
-        // FIFO already provides compositor pacing; asking for an extra image
-        // duplicates a full-resolution BGRA surface per output and increases
-        // VRAM without improving image quality. Use the surface minimum while
-        // respecting the implementation's advertised bounds.
-        let min_image_count = capabilities.min_image_count.max(1).min(
+        // One more than the surface's minimum: with two, the compositor
+        // holds one on screen and the other until its next frame, and every
+        // acquire waited for it (5.3 ms a frame in a nested Hyprland,
+        // against 1.2 ms with three).
+        let min_image_count = (capabilities.min_image_count.max(1) + 1).min(
             if capabilities.max_image_count > 0 {
                 capabilities.max_image_count
             } else {
@@ -8348,12 +8877,12 @@ impl OutputTarget {
             output_name: debug_output_name.unwrap_or("output").to_owned(),
             capture_supported,
             query_base: None,
-            last_gpu_ticks: [0; 5],
+            last_gpu_ticks: [0; 4],
             // Presented-frame counter; queries are written+read only when
-            // `query_clock % TIMESTAMP_SAMPLE_EVERY == 0`, otherwise the last
+            // `query_clock % timestamp_sample_every() == 0`, otherwise the last
             // sample is reused by status_fields.
             query_clock: 0,
-            query_pending: false,
+            query_pending: 0,
             slow_waits: SlowWaitTracker::default(),
             hdr: None,
             cloud: None,
@@ -8365,10 +8894,23 @@ impl OutputTarget {
             scene_complete: false,
             drawn_share: 1.0,
             retry_at: None,
+            depth: 8,
+            stills: None,
+            still_commands: Vec::new(),
+            still_view: None,
+            still_margin: VIEW_RECT_MARGIN_PX,
+            still_grain: 0.0,
+            still_clock: 0,
+            shows: Vec::new(),
+            show_clock: 0,
+            show_timed: None,
+            last_show_ticks: 0,
+            stale_images: Vec::new(),
         };
         let built = (|| -> RendererResult<()> {
             unsafe {
                 target.images = device.swapchain_loader.get_swapchain_images(swapchain)?;
+                target.stale_images = vec![true; target.images.len()];
                 for &image in &target.images {
                     let subresource_range = vk::ImageSubresourceRange::default()
                         .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -8468,11 +9010,134 @@ impl OutputTarget {
         self.render_finished.clear();
         self.in_flight = vk::Fence::null();
         self.hdr = None;
+        self.cloud = None;
+        self.bodies = None;
+        self.stills = None;
+        self.still_commands.clear();
+        self.shows.clear();
+        self.show_timed = None;
         self.last_meter = None;
-        self.query_pending = false;
+        self.query_pending = 0;
         self.needs_recreate = true;
     }
 
+    /// Waits for this output's last picture, reads back what the GPU left
+    /// for it, and makes the targets the next one is drawn into. False: skip
+    /// this one.
+    unsafe fn begin_picture(&mut self, device: &DeviceState, pipeline: &Pipeline, still: bool) -> RendererResult<bool> {
+        // Fast path: the previous frame finished long before this tick,
+        // so poll without blocking first. Healthy frames skip the 3 s
+        // kernel wait and both clock reads; only a genuinely unsignaled
+        // fence pays for Instant + the bounded blocking wait below.
+        match device.device.wait_for_fences(&[self.in_flight], true, 0) {
+            Ok(()) => {
+                self.slow_waits.record(0.0);
+            }
+            Err(vk::Result::TIMEOUT) => {
+                let fence_wait_started = Instant::now();
+                match device
+                    .device
+                    .wait_for_fences(&[self.in_flight], true, 3_000_000_000)
+                {
+                    Ok(()) => {
+                        let fence_wait_ms =
+                            fence_wait_started.elapsed().as_secs_f32() * 1000.0;
+                        if self.slow_waits.record(fence_wait_ms) {
+                            eprintln!(
+                                "earth-native: slow fence wait {:.0} ms ({}x{}); compositor/GPU starved the fence",
+                                fence_wait_ms, self.extent.width, self.extent.height
+                            );
+                        }
+                    }
+                    Err(vk::Result::TIMEOUT) => {
+                        self.slow_waits.record(3000.0);
+                        eprintln!(
+                            "earth-native: GPU fence timeout ({}x{}, ticks {:?}); skipping frame",
+                            self.extent.width, self.extent.height, self.last_gpu_ticks
+                        );
+                        return Ok(false);
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+        // The fence guarantees this output's previous submission (the one
+        // that wrote these queries) has completed, so the prior frame's
+        // GPU timing can be read back before this frame reuses the slots.
+        // Sampled 1/N frames (and every still); in between the last sample
+        // stays put.
+        let mut ticks = [0u64; (SCENE_QUERIES * MAX_STILL_STEPS) as usize];
+        let timed = &mut ticks[..(SCENE_QUERIES * self.query_pending) as usize];
+        if let (Some(query_base), false) = (self.query_base, timed.is_empty()) {
+            if device
+                .device
+                .get_query_pool_results(device.timestamp_pool, query_base, timed, vk::QueryResultFlags::TYPE_64)
+                .is_ok()
+            {
+                self.last_gpu_ticks = stage_ticks(timed);
+                self.query_pending = 0;
+            }
+        }
+        // The same fence covers the last frame's metering copy.
+        if let Some(hdr) = self.hdr.as_mut() {
+            if hdr.pending_preexposure.is_some() {
+                hdr.meter_preexposure = hdr.pending_preexposure;
+                hdr.meter_moon = hdr.pending_moon;
+                hdr.meter_min_share = hdr.pending_min_share;
+                self.last_meter = hdr.read_meter();
+            }
+        }
+        if self.hdr.as_ref().map(|hdr| hdr.extent) != Some(self.scene_extent) {
+            if let Some(old) = self.hdr.take() {
+                old.destroy(&device.device);
+            }
+            self.hdr = Some(HdrTarget::create(&device.device, device.memory_properties, &pipeline.post, self.scene_extent)?);
+            self.last_meter = None;
+            self.scene_complete = false;
+        }
+        if self.cloud.as_ref().map(|cloud| cloud.extent) != Some(self.scene_extent) {
+            if let Some(old) = self.cloud.take() {
+                old.destroy(&device.device);
+            }
+            self.cloud = Some(CloudLayer::create(&device.device, device.memory_properties, &pipeline.cloud_shared, self.scene_extent)?);
+        }
+        if self.bodies.is_none() {
+            self.bodies = Some(BodyPointsBuffer::create(&device.device, device.memory_properties, &pipeline.body_points_shared)?);
+        }
+        if self.slow_waits.take_self_heal() {
+            // A run of slow waits means the sync state behind this
+            // swapchain is confused (driver/compositor starvation). A
+            // rebuild recreates fences and sync objects from scratch -
+            // the same recovery a service restart gives, without losing
+            // the session. Checked before acquiring: an acquired image
+            // would be left unpresented, with `image_available` holding
+            // a pending signal when the rebuild destroys it.
+            eprintln!(
+                "earth-native: self-healing swapchain for {}x{} after repeated slow GPU waits",
+                self.extent.width, self.extent.height
+            );
+            self.needs_recreate = true;
+            return Ok(false);
+        }
+        if still {
+            if self.stills.as_ref().map(|stills| stills.extent) != Some(self.extent) {
+                if let Some(old) = self.stills.take() {
+                    old.destroy(&device.device);
+                }
+                self.stills = Some(Stills::create(&device.device, device.memory_properties, &pipeline.between, self.extent)?);
+            }
+            if self.still_commands.is_empty() {
+                self.still_commands = device.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default()
+                    .command_pool(device.command_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(MAX_STILL_STEPS))?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Draws the scene into `goal`; false when it could not (yet).
     fn render(
         &mut self,
         device: &DeviceState,
@@ -8480,143 +9145,41 @@ impl OutputTarget {
         uniforms: FrameUniforms,
         body_selector: f32,
         camera: &CameraSettings,
+        goal: Goal,
     ) -> RendererResult<bool> {
         unsafe {
-            let capture_buffer = self.debug_capture.as_mut().and_then(|capture| {
+            let (still, step, steps) = match goal {
+                Goal::Screen => (None, 0, 1),
+                Goal::Still { shot, step, plan } => (Some((shot, plan)), step, plan.steps.clamp(1, MAX_STILL_STEPS)),
+            };
+            let (first, last) = (step == 0, step + 1 == steps);
+            // The part of the canvas the picture samples: a still's lies a
+            // fraction of a pixel aside.
+            let area = still.map_or(self.viewport, |(shot, _)| shot.viewport(self.viewport, self.extent));
+            // The strip of the scene this submission draws (none: the camera
+            // stage alone).
+            let strips = (steps - 1).max(1);
+            let strip = (step < strips).then(|| scene_strip(self.scene_extent, step, strips));
+            let capture_buffer = self.debug_capture.as_mut().filter(|_| still.is_none()).and_then(|capture| {
                 capture.is_due().then_some(capture.buffer)
             });
-            // Fast path: the previous frame finished long before this tick,
-            // so poll without blocking first. Healthy frames skip the 3 s
-            // kernel wait and both clock reads; only a genuinely unsignaled
-            // fence pays for Instant + the bounded blocking wait below.
-            match device.device.wait_for_fences(&[self.in_flight], true, 0) {
-                Ok(()) => {
-                    self.slow_waits.record(0.0);
-                }
-                Err(vk::Result::TIMEOUT) => {
-                    let fence_wait_started = Instant::now();
-                    match device
-                        .device
-                        .wait_for_fences(&[self.in_flight], true, 3_000_000_000)
-                    {
-                        Ok(()) => {
-                            let fence_wait_ms =
-                                fence_wait_started.elapsed().as_secs_f32() * 1000.0;
-                            if self.slow_waits.record(fence_wait_ms) {
-                                eprintln!(
-                                    "earth-native: slow fence wait {:.0} ms ({}x{}); compositor/GPU starved the fence",
-                                    fence_wait_ms, self.extent.width, self.extent.height
-                                );
-                            }
-                        }
-                        Err(vk::Result::TIMEOUT) => {
-                            self.slow_waits.record(3000.0);
-                            eprintln!(
-                                "earth-native: GPU fence timeout ({}x{}, ticks {:?}); skipping frame",
-                                self.extent.width, self.extent.height, self.last_gpu_ticks
-                            );
-                            return Ok(false);
-                        }
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-                Err(error) => return Err(error.into()),
-            }
-            // The fence guarantees this output's previous submission (the one
-            // that wrote these queries) has completed, so the prior frame's
-            // GPU timing can be read back before this frame reuses the slots.
-            // Sampled 1/N frames; in between the last sample stays put.
-            let query_base = self.query_base.unwrap_or(0);
-            let sample_gpu = self.query_base.is_some() && self.query_clock % TIMESTAMP_SAMPLE_EVERY == 0;
-            let mut ticks = [0u64; TIMESTAMP_QUERIES_PER_OUTPUT as usize];
-            if self.query_pending
-                && device
-                .device
-                .get_query_pool_results(
-                    device.timestamp_pool,
-                    query_base,
-                    &mut ticks,
-                    vk::QueryResultFlags::TYPE_64,
-                )
-                .is_ok()
-            {
-                self.last_gpu_ticks = ticks;
-                self.query_pending = false;
-            }
-            // The same fence covers the last frame's metering copy.
-            if let Some(hdr) = self.hdr.as_mut() {
-                if hdr.pending_preexposure.is_some() {
-                    hdr.meter_preexposure = hdr.pending_preexposure;
-                    hdr.meter_moon = hdr.pending_moon;
-                    hdr.meter_min_share = hdr.pending_min_share;
-                    self.last_meter = hdr.read_meter();
-                }
-            }
-            if self.hdr.as_ref().map(|hdr| hdr.extent) != Some(self.scene_extent) {
-                if let Some(old) = self.hdr.take() {
-                    old.destroy(&device.device);
-                }
-                self.hdr = Some(HdrTarget::create(&device.device, device.memory_properties, &pipeline.post, self.scene_extent)?);
-                self.last_meter = None;
-                self.scene_complete = false;
-            }
-            if self.cloud.as_ref().map(|cloud| cloud.extent) != Some(self.scene_extent) {
-                if let Some(old) = self.cloud.take() {
-                    old.destroy(&device.device);
-                }
-                self.cloud = Some(CloudLayer::create(&device.device, device.memory_properties, &pipeline.cloud_shared, self.scene_extent)?);
-            }
-            if self.bodies.is_none() {
-                self.bodies = Some(BodyPointsBuffer::create(&device.device, device.memory_properties, &pipeline.body_points_shared)?);
-            }
-            if self.slow_waits.take_self_heal() {
-                // A run of slow waits means the sync state behind this
-                // swapchain is confused (driver/compositor starvation). A
-                // rebuild recreates fences and sync objects from scratch -
-                // the same recovery a service restart gives, without losing
-                // the session. Checked before acquiring: an acquired image
-                // would be left unpresented, with `image_available` holding
-                // a pending signal when the rebuild destroys it.
-                eprintln!(
-                    "earth-native: self-healing swapchain for {}x{} after repeated slow GPU waits",
-                    self.extent.width, self.extent.height
-                );
-                self.needs_recreate = true;
+            if first && !self.begin_picture(device, pipeline, still.is_some())? {
                 return Ok(false);
             }
-            // Non-blocking acquire: timeout 0 polls the compositor for an
-            // image without stalling the render thread or churning the
-            // swapchain. When the compositor is starving (not releasing
-            // images - a known NVIDIA + Hyprland explicit-sync pattern) the
-            // frame is skipped and retried on the next timer tick.
-            //
-            // Recreating the swapchain on mere starvation was a leak: each
-            // rebuild allocated a fresh image set that the compositor keeps
-            // holding, so VRAM accumulated to ~9 GiB over a long session.
-            // Only a genuine surface change (OUT_OF_DATE) rebuilds now.
-            let acquired = device.swapchain_loader.acquire_next_image(
-                self.swapchain,
-                0,
-                self.image_available,
-                vk::Fence::null(),
-            );
-            let (image_index, suboptimal) = match acquired {
-                Ok(image) => image,
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                    self.needs_recreate = true;
-                    return Ok(false);
+            let query_base = self.query_base.unwrap_or(0) + SCENE_QUERIES * step;
+            let sample_gpu = self.query_base.is_some()
+                && (still.is_some() || self.query_clock % timestamp_sample_every() == 0);
+            let (command_buffer, image_index) = if still.is_some() {
+                (self.still_commands[step as usize], 0)
+            } else {
+                match self.acquire(device, self.image_available)? {
+                    Some(image_index) => (self.command_buffers[image_index as usize], image_index),
+                    None => return Ok(false),
                 }
-                Err(vk::Result::NOT_READY) | Err(vk::Result::TIMEOUT) => {
-                    // Compositor is holding all images; skip this frame and
-                    // report it unpresented so the caller keeps the frame
-                    // dirty and the next timer tick acquires again.
-                    return Ok(false);
-                }
-                Err(error) => return Err(error.into()),
             };
-            self.needs_recreate |= suboptimal;
-            device.device.reset_fences(&[self.in_flight])?;
-            let command_buffer = self.command_buffers[image_index as usize];
+            if first {
+                device.device.reset_fences(&[self.in_flight])?;
+            }
             device
                 .device
                 .reset_command_buffer(command_buffer, vk::CommandBufferResetFlags::empty())?;
@@ -8632,11 +9195,13 @@ impl OutputTarget {
                     command_buffer,
                     device.timestamp_pool,
                     query_base,
-                    TIMESTAMP_QUERIES_PER_OUTPUT,
+                    SCENE_QUERIES,
                 );
+                // (Not the top of the pipe: another output's frame may still
+                // be drawing ahead of this one.)
                 device.device.cmd_write_timestamp(
                     command_buffer,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
                     device.timestamp_pool,
                     query_base,
                 );
@@ -8647,7 +9212,7 @@ impl OutputTarget {
                 .level_count(1)
                 .base_array_layer(0)
                 .layer_count(1);
-            let mut shader_frame = ShaderFrame::from_uniforms(uniforms, self.viewport, body_selector);
+            let mut shader_frame = ShaderFrame::from_uniforms(uniforms, area, body_selector);
             scale_scene_coordinates(&mut shader_frame, self.extent, self.scene_extent);
             // The otherwise unused .w lane carries the camera pre-exposure.
             shader_frame.camera_position_distance[3] = camera.preexposure;
@@ -8658,6 +9223,11 @@ impl OutputTarget {
             } else {
                 night_lane(shader_frame.material_state[1], camera.night_ev, camera.preexposure)
             };
+            let aurora = uniforms.live_cloud_unreal && body_selector < 1.0
+                && aurora_in_view(uniforms.camera_position, [shader_frame.sun_direction[0], shader_frame.sun_direction[1], shader_frame.sun_direction[2]]);
+            if aurora {
+                shader_frame.material_state[0] += AURORA_DRAWN;
+            }
             // The aurora rides on the night gain; it keeps its display brightness.
             shader_frame.material_state[2] *= aurora_display_gain(nadir_moonlight(&shader_frame))
                 * aurora_night_compensation(camera.night_ev, camera.preexposure);
@@ -8672,7 +9242,7 @@ impl OutputTarget {
             // The cloud pre-pass, over the Earth's own scissor, before every
             // textured Earth draw: that pipeline reads its cloud shadows
             // from set 2 (the meter's draws work theirs out inline).
-            let earth_scissor = self.earth_scissor(uniforms, body_selector)
+            let earth_scissor = self.earth_scissor(uniforms, area, body_selector)
                 .map(|output_scissor| (output_scissor, scaled_render_scissor(output_scissor, self.extent, self.scene_extent)));
             let textured_sets = match (device.day_color_textures.as_ref(), device.virtual_texture.as_ref()) {
                 (Some(textures), Some(virtual_texture)) if body_selector < 1.0 => Some([textures.descriptor_set, virtual_texture.descriptor_set]),
@@ -8682,25 +9252,76 @@ impl OutputTarget {
             // windows; the scene target keeps the rest of the last complete
             // frame (the camera stage still fills the whole swapchain image).
             let whole_scene = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: self.scene_extent };
-            let view_rects: Option<Vec<[i32; 4]>> = match (forced_view(), &self.view) {
-                // The test hook's region holds for readbacks too: they are
-                // how a partial frame is looked at.
-                (Some(rects), _) if self.scene_complete && self.query_clock % FORCED_VIEW_WHOLE_EVERY != 0 => Some(rects.to_vec()),
-                (None, OutputView::Region(rects)) if self.scene_complete && capture_buffer.is_none() => Some(rects.clone()),
-                _ => None,
+            // (What windows cover is asked for whole now and then, and when no
+            // still has it while a swapchain image waits for it.)
+            let whole_still = still.is_some_and(|(_, plan)| plan.whole)
+                || still.is_some() && self.stale_images.contains(&true)
+                    && self.stills.as_ref().is_none_or(|stills| stills.whole().is_none());
+            let view_rects: Option<Vec<[i32; 4]>> = if first {
+                match (forced_view(), &self.view) {
+                    _ if whole_still => None,
+                    // The test hook's region holds for readbacks too: they are
+                    // how a partial frame is looked at.
+                    (Some(rects), _) if self.scene_complete && self.query_clock % FORCED_VIEW_WHOLE_EVERY != 0 => Some(rects.to_vec()),
+                    (None, OutputView::Region(rects)) if self.scene_complete && capture_buffer.is_none() => Some(rects.clone()),
+                    _ => None,
+                }
+            } else {
+                // One picture, one region, whatever has moved since it began.
+                self.still_view.clone()
             };
+            if let Some((_, plan)) = still.filter(|_| first) {
+                self.still_view = view_rects.clone();
+                self.still_margin = VIEW_RECT_MARGIN_PX.max(plan.reach_px.clamp(0.0, 400.0).ceil() as i32 + 3);
+            }
+            let margin = if still.is_some() { self.still_margin } else { VIEW_RECT_MARGIN_PX };
+            let (extent, scene_extent, dither_step) = (self.extent, self.scene_extent, self.dither_step());
             let scissors_within = |bounds: vk::Rect2D| match view_rects.as_deref() {
-                Some(rects) => view_scissors(rects, self.extent, self.scene_extent, bounds),
+                Some(rects) => view_scissors(rects, margin, extent, scene_extent, bounds),
                 None => vec![bounds],
             };
             let cloud_set = match (self.cloud.as_mut(), textured_sets, earth_scissor) {
+                // Drawn with the first strip, for all of them.
+                (Some(cloud), Some(_), Some(_)) if !first => Some(cloud.descriptor_set),
                 (Some(cloud), Some(sets), Some((_, scissor))) => {
                     let material_bits = shader_frame.material_state[0] as u32;
                     if (material_bits & 1024) != 0 {
                         // Standalone IncredibleEarth80K mode shades its 32K cloud
                         // shell directly inside the Earth pass: skip both cloud
-                        // pre-passes completely to save GPU time.
+                        // pre-passes completely to save GPU time. Its aurora,
+                        // where there is one, has a small pass of its own.
                         cloud.record_idle(&device.device, command_buffer);
+                        if aurora {
+                            cloud.ensure_aurora(&device.device, device.memory_properties)?;
+                            device.device.cmd_bind_descriptor_sets(
+                                command_buffer,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                pipeline.layout,
+                                0,
+                                &[sets[0], sets[1], cloud.descriptor_set],
+                                &[],
+                            );
+                            device.device.cmd_push_constants(command_buffer, pipeline.layout, vk::ShaderStageFlags::FRAGMENT, 0,
+                                std::slice::from_raw_parts((&shader_frame as *const ShaderFrame).cast::<u8>(), size_of::<ShaderFrame>()));
+                            cloud.record_aurora_begin(&device.device, command_buffer);
+                            let layer = cloud.aurora_extent;
+                            device.device.cmd_set_viewport(command_buffer, 0, &[vk::Viewport {
+                                x: 0.0, y: 0.0, width: layer.width as f32, height: layer.height as f32, min_depth: 0.0, max_depth: 1.0,
+                            }]);
+                            device.device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipeline.aurora_layer);
+                            for rect in scissors_within(scissor) {
+                                // (With the neighbours the Earth pass reads between.)
+                                let wide = vk::Rect2D {
+                                    offset: vk::Offset2D { x: rect.offset.x - 2, y: rect.offset.y - 2 },
+                                    extent: vk::Extent2D { width: rect.extent.width + 4, height: rect.extent.height + 4 },
+                                };
+                                device.device.cmd_set_scissor(command_buffer, 0, &[scaled_render_scissor(wide, scene_extent, layer)]);
+                                device.device.cmd_draw(command_buffer, 3, 1, 0, 0);
+                            }
+                            cloud.record_aurora_end(&device.device, command_buffer);
+                        } else {
+                            cloud.record_aurora_idle(&device.device, command_buffer);
+                        }
                         Some(cloud.descriptor_set)
                     } else {
                         // Close enough for the cloud volume (cloud_volume.glsl
@@ -8741,6 +9362,8 @@ impl OutputTarget {
                         } else {
                             cloud.record_bake_idle(&device.device, command_buffer);
                         }
+                        cloud.drop_aurora(&device.device, device.memory_properties)?;
+                        cloud.record_aurora_idle(&device.device, command_buffer);
                         cloud.ensure_layers(&device.device, device.memory_properties)?;
                         cloud.record_begin(&device.device, command_buffer);
                         device.device.cmd_set_viewport(command_buffer, 0, &viewport);
@@ -8764,76 +9387,185 @@ impl OutputTarget {
                     query_base + 1,
                 );
             }
-            let scene_scissors = scissors_within(whole_scene);
+            let strip_within = |bounds: vk::Rect2D| strip.and_then(|strip| intersection(bounds, strip))
+                .map_or_else(Vec::new, scissors_within);
+            let scene_scissors = strip_within(whole_scene);
             let skip_star_pass = body_selector < 0.5
                 && view_rects.is_none()
                 && earth_scissor.is_some()
-                && earth_covers_viewport(&uniforms, self.viewport);
+                && earth_covers_viewport(&uniforms, area);
+            let run_meter = !(uniforms.live_cloud_unreal && body_selector < 0.5);
             let hdr = self.hdr.as_mut().expect("HDR target created above");
-            hdr.record_begin(&device.device, command_buffer, view_rects.is_some());
-            // The opaque star pass overwrites every pixel of the scene target,
-            // so DONT_CARE skips a clear; when the opaque Earth disc fills 100%
-            // of the viewport, skipping both star passes and hardware-clearing
-            // to black saves ~1.1 ms at 3440x1440 with bit-identical pixels.
-            let color_attachment = [vk::RenderingAttachmentInfo::default()
-                .image_view(hdr.attachment_view)
-                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .load_op(if view_rects.is_some() {
-                    vk::AttachmentLoadOp::LOAD
-                } else if skip_star_pass {
-                    vk::AttachmentLoadOp::CLEAR
-                } else {
-                    vk::AttachmentLoadOp::DONT_CARE
-                })
-                .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] } })
-                .store_op(vk::AttachmentStoreOp::STORE)];
-            let rendering_info = vk::RenderingInfo::default()
-                .render_area(vk::Rect2D {
+            if first {
+                hdr.record_begin(&device.device, command_buffer, view_rects.is_some());
+            } else {
+                hdr.record_continue(&device.device, command_buffer);
+            }
+            if let Some(strip) = strip {
+                // The opaque star pass overwrites every pixel of the scene target,
+                // so DONT_CARE skips a clear; when the opaque Earth disc fills 100%
+                // of the viewport, skipping both star passes and hardware-clearing
+                // to black saves ~1.1 ms at 3440x1440 with bit-identical pixels.
+                let color_attachment = [vk::RenderingAttachmentInfo::default()
+                    .image_view(hdr.attachment_view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(if view_rects.is_some() {
+                        vk::AttachmentLoadOp::LOAD
+                    } else if skip_star_pass {
+                        vk::AttachmentLoadOp::CLEAR
+                    } else {
+                        vk::AttachmentLoadOp::DONT_CARE
+                    })
+                    .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] } })
+                    .store_op(vk::AttachmentStoreOp::STORE)];
+                let rendering_info = vk::RenderingInfo::default()
+                    .render_area(strip)
+                    .layer_count(1)
+                    .color_attachments(&color_attachment);
+                device
+                    .device
+                    .cmd_begin_rendering(command_buffer, &rendering_info);
+                let scissor = [vk::Rect2D {
                     offset: vk::Offset2D { x: 0, y: 0 },
                     extent: self.scene_extent,
-                })
-                .layer_count(1)
-                .color_attachments(&color_attachment);
-            device
-                .device
-                .cmd_begin_rendering(command_buffer, &rendering_info);
-            let scissor = [vk::Rect2D {
-                offset: vk::Offset2D { x: 0, y: 0 },
-                extent: self.scene_extent,
-            }];
-            let bytes = std::slice::from_raw_parts(
-                (&shader_frame as *const ShaderFrame).cast::<u8>(),
-                size_of::<ShaderFrame>(),
-            );
-            device.device.cmd_push_constants(
-                command_buffer,
-                pipeline.layout,
-                vk::ShaderStageFlags::FRAGMENT,
-                0,
-                bytes,
-            );
-            device.device.cmd_set_viewport(command_buffer, 0, &viewport);
-            device.device.cmd_set_scissor(command_buffer, 0, &scissor);
-            if !skip_star_pass {
-                let star_pipeline = if let Some(texture) = device.star_texture.as_ref() {
-                    device.device.cmd_bind_descriptor_sets(
+                }];
+                let bytes = std::slice::from_raw_parts(
+                    (&shader_frame as *const ShaderFrame).cast::<u8>(),
+                    size_of::<ShaderFrame>(),
+                );
+                device.device.cmd_push_constants(
+                    command_buffer,
+                    pipeline.layout,
+                    vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    bytes,
+                );
+                device.device.cmd_set_viewport(command_buffer, 0, &viewport);
+                device.device.cmd_set_scissor(command_buffer, 0, &scissor);
+                if !skip_star_pass {
+                    let star_pipeline = if let Some(texture) = device.star_texture.as_ref() {
+                        device.device.cmd_bind_descriptor_sets(
+                            command_buffer,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            pipeline.layout,
+                            0,
+                            &[texture.descriptor_set],
+                            &[],
+                        );
+                        // The other bodies in view (set 3), written after this
+                        // output's fence: the GPU is done with last frame's.
+                        if let Some(bodies) = self.bodies.as_ref() {
+                            // Which maps are resident only the renderer knows.
+                            let (mut drawn, mut companion) = (uniforms.drawn_body, uniforms.companion);
+                            drawn.look[0] = if texture.planets.albedo_is_map { 1.0 } else { 0.0 };
+                            if texture.planets.companion_is_map {
+                                companion.colour[3] += 4.0;
+                            }
+                            bodies.write(&uniforms.body_points[..(uniforms.body_point_count as usize).min(MAX_BODY_POINTS)], drawn, companion);
+                            device.device.cmd_bind_descriptor_sets(
+                                command_buffer,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                pipeline.layout,
+                                3,
+                                &[bodies.descriptor_set],
+                                &[],
+                            );
+                        }
+                        pipeline.stars_textured
+                    } else {
+                        pipeline.stars_procedural
+                    };
+                    device.device.cmd_bind_pipeline(
                         command_buffer,
                         vk::PipelineBindPoint::GRAPHICS,
-                        pipeline.layout,
-                        0,
-                        &[texture.descriptor_set],
-                        &[],
+                        star_pipeline,
                     );
-                    // The other bodies in view (set 3), written after this
-                    // output's fence: the GPU is done with last frame's.
-                    if let Some(bodies) = self.bodies.as_ref() {
-                        // Which maps are resident only the renderer knows.
-                        let (mut drawn, mut companion) = (uniforms.drawn_body, uniforms.companion);
-                        drawn.look[0] = if texture.planets.albedo_is_map { 1.0 } else { 0.0 };
-                        if texture.planets.companion_is_map {
-                            companion.colour[3] += 4.0;
+                    for rect in &scene_scissors {
+                        device.device.cmd_set_scissor(command_buffer, 0, &[*rect]);
+                        device.device.cmd_draw(command_buffer, 3, 1, 0, 0);
+                    }
+                    // Catalogue stars: one additive quad each, on top of the sky and
+                    // under the planet (whose opaque disc covers them).
+                    if let Some(texture) = device.star_texture.as_ref().filter(|texture| texture.star_count > 0) {
+                        let star_frame = StarFrame::from_uniforms(uniforms, area, self.extent.width, self.scene_extent.width, body_selector, shader_frame.camera_position_distance[3]);
+                        if star_frame.params[2] > 0.0 {
+                            if let Some(union_rect) = union_scissor(&scene_scissors) {
+                                let star_bytes = std::slice::from_raw_parts(
+                                    (&star_frame as *const StarFrame).cast::<u8>(),
+                                    size_of::<StarFrame>(),
+                                );
+                                device.device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipeline.star_points);
+                                device.device.cmd_bind_descriptor_sets(
+                                    command_buffer,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    pipeline.star_points_layout,
+                                    0,
+                                    &[texture.descriptor_set],
+                                    &[],
+                                );
+                                device.device.cmd_push_constants(
+                                    command_buffer,
+                                    pipeline.star_points_layout,
+                                    vk::ShaderStageFlags::VERTEX,
+                                    0,
+                                    star_bytes,
+                                );
+                                device.device.cmd_set_scissor(command_buffer, 0, &[union_rect]);
+                                device.device.cmd_draw(command_buffer, texture.star_count * 6, 1, 0, 0);
+                                // Different push-constant ranges make the layouts
+                                // incompatible: restore set 0 and push constants.
+                                device.device.cmd_bind_descriptor_sets(
+                                    command_buffer,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    pipeline.layout,
+                                    0,
+                                    &[texture.descriptor_set],
+                                    &[],
+                                );
+                                device.device.cmd_push_constants(
+                                    command_buffer,
+                                    pipeline.layout,
+                                    vk::ShaderStageFlags::FRAGMENT,
+                                    0,
+                                    bytes,
+                                );
+                            }
                         }
-                        bodies.write(&uniforms.body_points[..(uniforms.body_point_count as usize).min(MAX_BODY_POINTS)], drawn, companion);
+                    }
+                }
+                if sample_gpu {
+                    device.device.cmd_write_timestamp(
+                        command_buffer,
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        device.timestamp_pool,
+                        query_base + 2,
+                    );
+                }
+                let mut meter_draw = None;
+                if let Some((output_scissor, earth_scissor)) = earth_scissor {
+                    // Jupiter has no virtual-texture bundle and renders the
+                    // procedural gas-giant material, as does a missing bundle.
+                    let earth_pipeline = if let (Some([textures, virtual_texture]), Some(cloud)) = (textured_sets, cloud_set) {
+                        device.device.cmd_bind_descriptor_sets(
+                            command_buffer,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            pipeline.layout,
+                            0,
+                            &[textures, virtual_texture, cloud],
+                            &[],
+                        );
+                        if uniforms.live_cloud_unreal {
+                            pipeline.earth_textured_unreal
+                        } else {
+                            pipeline.earth_textured
+                        }
+                    } else {
+                        pipeline.earth_procedural
+                    };
+                    // earth.frag reads the bodies' block (set 3: the drawn
+                    // body's parameters); the catalogue stars' own layout
+                    // disturbed every set, so bind it again here.
+                    if let Some(bodies) = self.bodies.as_ref() {
                         device.device.cmd_bind_descriptor_sets(
                             command_buffer,
                             vk::PipelineBindPoint::GRAPHICS,
@@ -8843,159 +9575,63 @@ impl OutputTarget {
                             &[],
                         );
                     }
-                    pipeline.stars_textured
-                } else {
-                    pipeline.stars_procedural
-                };
-                device.device.cmd_bind_pipeline(
-                    command_buffer,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    star_pipeline,
-                );
-                for rect in &scene_scissors {
-                    device.device.cmd_set_scissor(command_buffer, 0, &[*rect]);
-                    device.device.cmd_draw(command_buffer, 3, 1, 0, 0);
+                    device.device.cmd_bind_pipeline(
+                        command_buffer,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        earth_pipeline,
+                    );
+                    for rect in strip_within(earth_scissor) {
+                        device.device.cmd_set_scissor(command_buffer, 0, &[rect]);
+                        device.device.cmd_draw(command_buffer, 3, 1, 0, 0);
+                    }
+                    let meter_pipelines = if earth_pipeline == pipeline.earth_textured {
+                        pipeline.meter.textured
+                    } else {
+                        pipeline.meter.procedural
+                    };
+                    meter_draw = Some((meter_pipelines, output_scissor));
                 }
-                // Catalogue stars: one additive quad each, on top of the sky and
-                // under the planet (whose opaque disc covers them).
-                if let Some(texture) = device.star_texture.as_ref().filter(|texture| texture.star_count > 0) {
-                    let star_frame = StarFrame::from_uniforms(uniforms, self.viewport, self.extent.width, self.scene_extent.width, body_selector, shader_frame.camera_position_distance[3]);
-                    if star_frame.params[2] > 0.0 {
-                        if let Some(union_rect) = union_scissor(&scene_scissors) {
-                            let star_bytes = std::slice::from_raw_parts(
-                                (&star_frame as *const StarFrame).cast::<u8>(),
-                                size_of::<StarFrame>(),
-                            );
-                            device.device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipeline.star_points);
-                            device.device.cmd_bind_descriptor_sets(
-                                command_buffer,
-                                vk::PipelineBindPoint::GRAPHICS,
-                                pipeline.star_points_layout,
-                                0,
-                                &[texture.descriptor_set],
-                                &[],
-                            );
-                            device.device.cmd_push_constants(
-                                command_buffer,
-                                pipeline.star_points_layout,
-                                vk::ShaderStageFlags::VERTEX,
-                                0,
-                                star_bytes,
-                            );
-                            device.device.cmd_set_scissor(command_buffer, 0, &[union_rect]);
-                            device.device.cmd_draw(command_buffer, texture.star_count * 6, 1, 0, 0);
-                            // Different push-constant ranges make the layouts
-                            // incompatible: restore set 0 and push constants.
-                            device.device.cmd_bind_descriptor_sets(
-                                command_buffer,
-                                vk::PipelineBindPoint::GRAPHICS,
-                                pipeline.layout,
-                                0,
-                                &[texture.descriptor_set],
-                                &[],
-                            );
-                            device.device.cmd_push_constants(
-                                command_buffer,
-                                pipeline.layout,
-                                vk::ShaderStageFlags::FRAGMENT,
-                                0,
-                                bytes,
-                            );
+                device.device.cmd_end_rendering(command_buffer);
+                // The meter sees the whole Earth, once per picture.
+                if run_meter && step + 1 == strips {
+                    hdr.ensure_meter_image(&device.device, device.memory_properties)?;
+                    // The exposure meter's own small draws of the Earth (post.rs
+                    // read_meter), with the descriptor sets the Earth pass bound.
+                    // Without the Earth in frame they leave the meter empty.
+                    hdr.record_meter_begin(&device.device, command_buffer);
+                    if let Some((meter_pipelines, output_scissor)) = meter_draw {
+                        let meter_extent = hdr.meter_render_extent();
+                        device.device.cmd_set_viewport(command_buffer, 0, &[vk::Viewport {
+                            x: 0.0, y: 0.0,
+                            width: meter_extent.width as f32, height: meter_extent.height as f32,
+                            min_depth: 0.0, max_depth: 1.0,
+                        }]);
+                        device.device.cmd_set_scissor(command_buffer, 0,
+                            &[scaled_render_scissor(output_scissor, self.extent, meter_extent)]);
+                        let mut meter_frame = ShaderFrame::from_uniforms(uniforms, area, body_selector);
+                        scale_scene_coordinates(&mut meter_frame, self.extent, meter_extent);
+                        meter_frame.camera_position_distance[3] = camera.preexposure;
+                        meter_frame.material_state[1] = night_lane(meter_frame.material_state[1], camera.night_ev, camera.preexposure);
+                        meter_frame.material_state[2] *= aurora_display_gain(nadir_moonlight(&meter_frame));
+                        let meter_bytes = std::slice::from_raw_parts(
+                            (&meter_frame as *const ShaderFrame).cast::<u8>(),
+                            size_of::<ShaderFrame>(),
+                        );
+                        device.device.cmd_push_constants(command_buffer, pipeline.layout, vk::ShaderStageFlags::FRAGMENT, 0, meter_bytes);
+                        for meter_pipeline in meter_pipelines {
+                            device.device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, meter_pipeline);
+                            device.device.cmd_draw(command_buffer, 3, 1, 0, 0);
                         }
                     }
+                    hdr.record_meter_end(&device.device, command_buffer);
                 }
-            }
-            if sample_gpu {
+            } else if sample_gpu {
                 device.device.cmd_write_timestamp(
                     command_buffer,
                     vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
                     device.timestamp_pool,
                     query_base + 2,
                 );
-            }
-            let mut meter_draw = None;
-            if let Some((output_scissor, earth_scissor)) = earth_scissor {
-                // Jupiter has no virtual-texture bundle and renders the
-                // procedural gas-giant material, as does a missing bundle.
-                let earth_pipeline = if let (Some([textures, virtual_texture]), Some(cloud)) = (textured_sets, cloud_set) {
-                    device.device.cmd_bind_descriptor_sets(
-                        command_buffer,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        pipeline.layout,
-                        0,
-                        &[textures, virtual_texture, cloud],
-                        &[],
-                    );
-                    if uniforms.live_cloud_unreal {
-                        pipeline.earth_textured_unreal
-                    } else {
-                        pipeline.earth_textured
-                    }
-                } else {
-                    pipeline.earth_procedural
-                };
-                // earth.frag reads the bodies' block (set 3: the drawn
-                // body's parameters); the catalogue stars' own layout
-                // disturbed every set, so bind it again here.
-                if let Some(bodies) = self.bodies.as_ref() {
-                    device.device.cmd_bind_descriptor_sets(
-                        command_buffer,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        pipeline.layout,
-                        3,
-                        &[bodies.descriptor_set],
-                        &[],
-                    );
-                }
-                device.device.cmd_bind_pipeline(
-                    command_buffer,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    earth_pipeline,
-                );
-                for rect in scissors_within(earth_scissor) {
-                    device.device.cmd_set_scissor(command_buffer, 0, &[rect]);
-                    device.device.cmd_draw(command_buffer, 3, 1, 0, 0);
-                }
-                let meter_pipelines = if earth_pipeline == pipeline.earth_textured {
-                    pipeline.meter.textured
-                } else {
-                    pipeline.meter.procedural
-                };
-                meter_draw = Some((meter_pipelines, output_scissor));
-            }
-            device.device.cmd_end_rendering(command_buffer);
-            let run_meter = !(uniforms.live_cloud_unreal && body_selector < 0.5);
-            if run_meter {
-                hdr.ensure_meter_image(&device.device, device.memory_properties)?;
-                // The exposure meter's own small draws of the Earth (post.rs
-                // read_meter), with the descriptor sets the Earth pass bound.
-                // Without the Earth in frame they leave the meter empty.
-                hdr.record_meter_begin(&device.device, command_buffer);
-                if let Some((meter_pipelines, output_scissor)) = meter_draw {
-                    let meter_extent = hdr.meter_render_extent();
-                    device.device.cmd_set_viewport(command_buffer, 0, &[vk::Viewport {
-                        x: 0.0, y: 0.0,
-                        width: meter_extent.width as f32, height: meter_extent.height as f32,
-                        min_depth: 0.0, max_depth: 1.0,
-                    }]);
-                    device.device.cmd_set_scissor(command_buffer, 0,
-                        &[scaled_render_scissor(output_scissor, self.extent, meter_extent)]);
-                    let mut meter_frame = ShaderFrame::from_uniforms(uniforms, self.viewport, body_selector);
-                    scale_scene_coordinates(&mut meter_frame, self.extent, meter_extent);
-                    meter_frame.camera_position_distance[3] = camera.preexposure;
-                    meter_frame.material_state[1] = night_lane(meter_frame.material_state[1], camera.night_ev, camera.preexposure);
-                    meter_frame.material_state[2] *= aurora_display_gain(nadir_moonlight(&meter_frame));
-                    let meter_bytes = std::slice::from_raw_parts(
-                        (&meter_frame as *const ShaderFrame).cast::<u8>(),
-                        size_of::<ShaderFrame>(),
-                    );
-                    device.device.cmd_push_constants(command_buffer, pipeline.layout, vk::ShaderStageFlags::FRAGMENT, 0, meter_bytes);
-                    for meter_pipeline in meter_pipelines {
-                        device.device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, meter_pipeline);
-                        device.device.cmd_draw(command_buffer, 3, 1, 0, 0);
-                    }
-                }
-                hdr.record_meter_end(&device.device, command_buffer);
             }
             if sample_gpu {
                 device.device.cmd_write_timestamp(
@@ -9005,73 +9641,99 @@ impl OutputTarget {
                     query_base + 3,
                 );
             }
-            hdr.record_resolve(&device.device, command_buffer);
-            hdr.record_bloom(&device.device, command_buffer, &pipeline.post);
-            let to_color = vk::ImageMemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::empty())
-                .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-                .old_layout(vk::ImageLayout::UNDEFINED)
-                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .image(self.images[image_index as usize])
-                .subresource_range(range);
-            device.device.cmd_pipeline_barrier(
-                command_buffer,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[to_color],
-            );
-            let present_attachment = [vk::RenderingAttachmentInfo::default()
-                .image_view(self.views[image_index as usize])
-                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .load_op(vk::AttachmentLoadOp::DONT_CARE)
-                .store_op(vk::AttachmentStoreOp::STORE)];
-            let present_info = vk::RenderingInfo::default()
-                .render_area(vk::Rect2D {
-                    offset: vk::Offset2D { x: 0, y: 0 },
-                    extent: self.extent,
-                })
-                .layer_count(1)
-                .color_attachments(&present_attachment);
-            device.device.cmd_begin_rendering(command_buffer, &present_info);
-            // The camera and procedural sensor noise run at final output
-            // resolution; the scene sampler provides bilinear reconstruction.
-            device.device.cmd_set_viewport(command_buffer, 0, &[vk::Viewport {
-                width: self.extent.width as f32, height: self.extent.height as f32,
-                ..viewport[0]
-            }]);
-            device.device.cmd_set_scissor(command_buffer, 0, &[vk::Rect2D {
-                offset: vk::Offset2D { x: 0, y: 0 }, extent: self.extent,
-            }]);
-            let mut post_frame = camera.post;
-            post_frame.projection = [uniforms.tan_half_fov_x, uniforms.tan_half_fov_y, uniforms.focus_x, uniforms.focus_y];
-            post_frame.canvas = [uniforms.canvas.x, uniforms.canvas.y, uniforms.canvas.width, uniforms.canvas.height];
-            post_frame.viewport = [self.viewport.x, self.viewport.y, self.viewport.width, self.viewport.height];
-            let post_pipeline = if uniforms.live_cloud_unreal && body_selector < 0.5 {
-                pipeline.post.pipeline_unreal
-            } else {
-                pipeline.post.pipeline
-            };
-            device.device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, post_pipeline);
-            device.device.cmd_bind_descriptor_sets(
-                command_buffer,
-                vk::PipelineBindPoint::GRAPHICS,
-                pipeline.post.layout,
-                0,
-                &[hdr.descriptor_set],
-                &[],
-            );
-            device.device.cmd_push_constants(
-                command_buffer,
-                pipeline.post.layout,
-                vk::ShaderStageFlags::FRAGMENT,
-                0,
-                std::slice::from_raw_parts((&post_frame as *const PostFrame).cast::<u8>(), size_of::<PostFrame>()),
-            );
-            device.device.cmd_draw(command_buffer, 3, 1, 0, 0);
-            device.device.cmd_end_rendering(command_buffer);
+            if last {
+                hdr.record_resolve(&device.device, command_buffer);
+                hdr.record_bloom(&device.device, command_buffer, &pipeline.post);
+                // The camera stage fills the swapchain image whole; of a still it
+                // redraws what shows, as the scene did.
+                let mut camera_scissors = vec![vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: self.extent }];
+                let mut kept = false;
+                let view = if let Some(stills) = self.stills.as_ref().filter(|_| still.is_some()) {
+                    let slot = stills.next();
+                    kept = stills.record_begin(&device.device, command_buffer, slot, view_rects.is_some());
+                    if kept {
+                        let all = camera_scissors[0];
+                        camera_scissors = view_scissors(view_rects.as_deref().unwrap_or_default(), margin, self.extent, self.extent, all);
+                    }
+                    stills.view(slot)
+                } else {
+                    let to_color = vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::empty())
+                        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .image(self.images[image_index as usize])
+                        .subresource_range(range);
+                    device.device.cmd_pipeline_barrier(
+                        command_buffer,
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[to_color],
+                    );
+                    self.views[image_index as usize]
+                };
+                let present_attachment = [vk::RenderingAttachmentInfo::default()
+                    .image_view(view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(if kept { vk::AttachmentLoadOp::LOAD } else { vk::AttachmentLoadOp::DONT_CARE })
+                    .store_op(vk::AttachmentStoreOp::STORE)];
+                let present_info = vk::RenderingInfo::default()
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: self.extent,
+                    })
+                    .layer_count(1)
+                    .color_attachments(&present_attachment);
+                device.device.cmd_begin_rendering(command_buffer, &present_info);
+                // The camera and procedural sensor noise run at final output
+                // resolution; the scene sampler provides bilinear reconstruction.
+                device.device.cmd_set_viewport(command_buffer, 0, &[vk::Viewport {
+                    width: self.extent.width as f32, height: self.extent.height as f32,
+                    ..viewport[0]
+                }]);
+                let mut post_frame = camera.post;
+                post_frame.projection = [uniforms.tan_half_fov_x, uniforms.tan_half_fov_y, uniforms.focus_x, uniforms.focus_y];
+                post_frame.canvas = [uniforms.canvas.x, uniforms.canvas.y, uniforms.canvas.width, uniforms.canvas.height];
+                post_frame.viewport = [area.x, area.y, area.width, area.height];
+                let unreal = uniforms.live_cloud_unreal && body_selector < 0.5;
+                let post_pipeline = if still.is_some() {
+                    // Resampled and blended before it is shown: kept finer than
+                    // the display, without the noise that belongs to a frame.
+                    post_frame.finish = [1.0, 1.0 / 1023.0, between::SHARPEN, 0.0];
+                    self.still_grain = if unreal { 0.0 } else { post_frame.tone[3] };
+                    post_frame.tone[3] = 0.0;
+                    pipeline.post.still[usize::from(unreal)]
+                } else {
+                    // (A readback is an 8-bit picture, whatever the display.)
+                    let step = if capture_buffer.is_some() { 1.0 / 255.0 } else { dither_step };
+                    post_frame.finish = [if is_srgb_format(self.format) { 0.0 } else { 1.0 }, step, 0.0, 0.0];
+                    if unreal { pipeline.post.pipeline_unreal } else { pipeline.post.pipeline }
+                };
+                device.device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, post_pipeline);
+                device.device.cmd_bind_descriptor_sets(
+                    command_buffer,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    pipeline.post.layout,
+                    0,
+                    &[hdr.descriptor_set],
+                    &[],
+                );
+                device.device.cmd_push_constants(
+                    command_buffer,
+                    pipeline.post.layout,
+                    vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    std::slice::from_raw_parts((&post_frame as *const PostFrame).cast::<u8>(), size_of::<PostFrame>()),
+                );
+                for scissor in camera_scissors {
+                    device.device.cmd_set_scissor(command_buffer, 0, &[scissor]);
+                    device.device.cmd_draw(command_buffer, 3, 1, 0, 0);
+                }
+                device.device.cmd_end_rendering(command_buffer);
+            }
             if sample_gpu {
                 device.device.cmd_write_timestamp(
                     command_buffer,
@@ -9079,6 +9741,29 @@ impl OutputTarget {
                     device.timestamp_pool,
                     query_base + 4,
                 );
+            }
+            if let Some((shot, _)) = still {
+                if let Some(stills) = self.stills.as_ref().filter(|_| last) {
+                    stills.record_end(&device.device, command_buffer, stills.next());
+                }
+                device.device.end_command_buffer(command_buffer)?;
+                let command_buffers = [command_buffer];
+                let submit = [vk::SubmitInfo::default().command_buffers(&command_buffers)];
+                // The last submission's fence stands for all of them.
+                device.device.queue_submit(device.queue, &submit, if last { self.in_flight } else { vk::Fence::null() })?;
+                if last {
+                    self.finish_picture(uniforms, body_selector, camera, run_meter, sample_gpu, steps);
+                    self.drawn_share = view_rects.as_ref().map_or(1.0, |_| covered_share(&scissors_within(whole_scene), self.scene_extent));
+                    if let Some(stills) = self.stills.as_mut() {
+                        stills.drawn(stills.next(), shot, view_rects.is_none());
+                    }
+                    if view_rects.is_none() {
+                        // What windows cover is fresh again: let every
+                        // swapchain image have it.
+                        self.stale_images.iter_mut().for_each(|stale| *stale = true);
+                    }
+                }
+                return Ok(true);
             }
             if let Some(capture_buffer) = capture_buffer {
                 let to_transfer = vk::ImageMemoryBarrier::default()
@@ -9176,47 +9861,12 @@ impl OutputTarget {
             device
                 .device
                 .queue_submit(device.queue, &submit, self.in_flight)?;
-            if let Some(hdr) = self.hdr.as_mut() {
-                if run_meter {
-                    hdr.pending_preexposure = Some(camera.preexposure);
-                    hdr.pending_moon = moon_meter(&uniforms, self.viewport, body_selector < 0.5);
-                    let distance = uniforms.camera_position.iter().map(|c| c * c).sum::<f32>().sqrt() / SCENE_EARTH_RADIUS;
-                    hdr.pending_min_share = 0.02 - 0.019 * smoothstep(12.0, 30.0, distance);
-                } else {
-                    hdr.pending_preexposure = None;
-                }
+            self.finish_picture(uniforms, body_selector, camera, run_meter, sample_gpu, 1);
+            self.drawn_share = view_rects.as_ref().map_or(1.0, |_| covered_share(&scene_scissors, self.scene_extent));
+            if let Some(stale) = self.stale_images.get_mut(image_index as usize) {
+                *stale = false;
             }
-            self.query_clock = self.query_clock.wrapping_add(1);
-            self.query_pending |= sample_gpu;
-            // Whole or in part, the scene target now holds a complete frame.
-            self.scene_complete = true;
-            self.drawn_share = match view_rects.as_ref() {
-                Some(_) => scene_scissors.iter()
-                    .map(|rect| f64::from(rect.extent.width) * f64::from(rect.extent.height)).sum::<f64>() as f32
-                    / (self.scene_extent.width.max(1) as f32 * self.scene_extent.height.max(1) as f32),
-                None => 1.0,
-            };
-            let swapchains = [self.swapchain];
-            let image_indices = [image_index];
-            let present_info = vk::PresentInfoKHR::default()
-                .wait_semaphores(&signal_semaphores)
-                .swapchains(&swapchains)
-                .image_indices(&image_indices);
-            // ash reports SUBOPTIMAL_KHR as `Ok(true)`, never as an error.
-            let presented = match device
-                .swapchain_loader
-                .queue_present(device.queue, &present_info)
-            {
-                Ok(suboptimal) => {
-                    self.needs_recreate |= suboptimal;
-                    true
-                }
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                    self.needs_recreate = true;
-                    false
-                }
-                Err(error) => return Err(error.into()),
-            };
+            let presented = self.present(device, image_index, None)?;
             if capture_buffer.is_some() {
                 match device
                     .device
@@ -9248,7 +9898,240 @@ impl OutputTarget {
         }
     }
 
-    fn earth_scissor(&self, uniforms: FrameUniforms, body_selector: f32) -> Option<vk::Rect2D> {
+    /// The picture is submitted: what its meter and timings need later.
+    fn finish_picture(&mut self, uniforms: FrameUniforms, body_selector: f32, camera: &CameraSettings, metered: bool, timed: bool, steps: u32) {
+        let moon = moon_meter(&uniforms, self.viewport, body_selector < 0.5);
+        if let Some(hdr) = self.hdr.as_mut() {
+            if metered {
+                hdr.pending_preexposure = Some(camera.preexposure);
+                hdr.pending_moon = moon;
+                let distance = uniforms.camera_position.iter().map(|c| c * c).sum::<f32>().sqrt() / SCENE_EARTH_RADIUS;
+                hdr.pending_min_share = 0.02 - 0.019 * smoothstep(12.0, 30.0, distance);
+            } else {
+                hdr.pending_preexposure = None;
+            }
+        }
+        self.query_clock = self.query_clock.wrapping_add(1);
+        if timed {
+            self.query_pending = steps;
+        }
+        // Whole or in part, the scene target now holds a complete frame.
+        self.scene_complete = true;
+    }
+
+    /// One step of what shows this output's pixels: the monitor's depth where
+    /// the swapchain can carry it.
+    fn dither_step(&self) -> f32 {
+        if self.depth >= 10 && self.format == DEEP_FORMAT { 1.0 / 1023.0 } else { 1.0 / 255.0 }
+    }
+
+    /// The next swapchain image, `ready` signalled once it may be drawn
+    /// into. None: the compositor holds them all, skip this frame.
+    ///
+    /// The wait is short but not zero. With a timeout of 0 the driver only
+    /// looks at the releases it has already read, and reads no new ones:
+    /// images the compositor had long given back stayed "not ready", and
+    /// frames were dropped for as long as nothing else made it look (a
+    /// frozen wallpaper that went on counting frames).
+    ///
+    /// Recreating the swapchain on mere starvation was a leak: each rebuild
+    /// allocated a fresh image set that the compositor keeps holding, so
+    /// VRAM accumulated to ~9 GiB over a long session. Only a genuine
+    /// surface change (OUT_OF_DATE) rebuilds now.
+    unsafe fn acquire(&mut self, device: &DeviceState, ready: vk::Semaphore) -> RendererResult<Option<u32>> {
+        match device.swapchain_loader.acquire_next_image(self.swapchain, ACQUIRE_TIMEOUT_NS, ready, vk::Fence::null()) {
+            Ok((image_index, suboptimal)) => {
+                self.needs_recreate |= suboptimal;
+                Ok(Some(image_index))
+            }
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                self.needs_recreate = true;
+                Ok(None)
+            }
+            Err(vk::Result::NOT_READY | vk::Result::TIMEOUT) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Shows what `shot` sees, made from the stills around its moment (or
+    /// from the last one, up to `past` seconds after it).
+    fn show(&mut self, device: &DeviceState, pipeline: &Pipeline, shot: &Shot, past: f64) -> RendererResult<Shown> {
+        let Some(stills) = self.stills.as_ref().filter(|stills| stills.extent == self.extent) else { return Ok(Shown::NoStill) };
+        let Some(around) = stills.around(shot.at, past) else { return Ok(Shown::NoStill) };
+        // What windows cover comes from a still drawn whole, for a swapchain
+        // image that has not had it yet; what shows is always the two around.
+        let under = if stills.is_whole(&around) { Some(around) } else { stills.whole() };
+        let all_shows = !matches!(self.view, OutputView::Region(_));
+        if (all_shows && !stills.is_whole(&around)) || (under.is_none() && self.stale_images.contains(&true)) {
+            return Ok(Shown::NoStill);
+        }
+        unsafe {
+            if self.shows.is_empty() {
+                self.create_shows(device)?;
+            }
+            let index = self.show_clock as usize % self.shows.len();
+            let ShowSlot { commands, acquired, done } = self.shows[index];
+            match device.device.wait_for_fences(&[done], true, 0) {
+                Ok(()) => {}
+                // Every slot is still queued on the GPU: this frame is late
+                // already, let it catch up.
+                Err(vk::Result::TIMEOUT) => return Ok(Shown::Skipped),
+                Err(error) => return Err(error.into()),
+            }
+            let timing = self.query_base.map(|base| base + SCENE_QUERIES * MAX_STILL_STEPS);
+            if self.show_timed == Some(index) {
+                let mut ticks = [0u64; 2];
+                if let Some(timing) = timing {
+                    if device.device.get_query_pool_results(device.timestamp_pool, timing, &mut ticks, vk::QueryResultFlags::TYPE_64).is_ok() {
+                        self.last_show_ticks = ticks[1].saturating_sub(ticks[0]);
+                    }
+                }
+                self.show_timed = None;
+            }
+            let Some(image_index) = self.acquire(device, acquired)? else { return Ok(Shown::Skipped) };
+            let image = image_index as usize;
+            device.device.reset_fences(&[done])?;
+            device.device.reset_command_buffer(commands, vk::CommandBufferResetFlags::empty())?;
+            device.device.begin_command_buffer(commands, &vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            let timing = timing.filter(|_| self.show_timed.is_none() && self.show_clock % timestamp_sample_every() == 0);
+            if let Some(timing) = timing {
+                device.device.cmd_reset_query_pool(commands, device.timestamp_pool, timing, 2);
+                device.device.cmd_write_timestamp(commands, vk::PipelineStageFlags::BOTTOM_OF_PIPE, device.timestamp_pool, timing);
+                self.show_timed = Some(index);
+            }
+            // Under windows the image keeps what it last had there, once it
+            // has had all of a fresh still.
+            let all = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: self.extent };
+            let showing = match &self.view {
+                OutputView::Region(rects) => Some(view_scissors(rects, 0, self.extent, self.extent, all)),
+                _ => None,
+            };
+            let part = showing.as_deref().filter(|_| !self.stale_images[image]);
+            let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+            let access = vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::COLOR_ATTACHMENT_READ;
+            let to_color = vk::ImageMemoryBarrier::default()
+                .dst_access_mask(access)
+                .old_layout(if part.is_some() { vk::ImageLayout::PRESENT_SRC_KHR } else { vk::ImageLayout::UNDEFINED })
+                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .image(self.images[image])
+                .subresource_range(range);
+            let attachments = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+            device.device.cmd_pipeline_barrier(commands, attachments, attachments, vk::DependencyFlags::empty(), &[], &[], &[to_color]);
+            let attachment = [vk::RenderingAttachmentInfo::default()
+                .image_view(self.views[image])
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(if part.is_some() { vk::AttachmentLoadOp::LOAD } else { vk::AttachmentLoadOp::DONT_CARE })
+                .store_op(vk::AttachmentStoreOp::STORE)];
+            device.device.cmd_begin_rendering(commands, &vk::RenderingInfo::default()
+                .render_area(all).layer_count(1).color_attachments(&attachment));
+            let finish = between::Finish { encoded: !is_srgb_format(self.format), step: self.dither_step(), grain: self.still_grain };
+            let seed = (self.show_clock % 4096) as f32;
+            if let Some(stills) = self.stills.as_ref() {
+                let draw = |around: &between::Around, scissors: &[vk::Rect2D]| stills.record_between(
+                    &device.device, commands, &pipeline.between, shot, around, self.viewport, finish, seed, scissors);
+                if let (None, Some(under)) = (part, under) {
+                    draw(&under, &[all]);
+                }
+                if part.is_some() || under != Some(around) {
+                    draw(&around, showing.as_deref().unwrap_or(std::slice::from_ref(&all)));
+                }
+            }
+            device.device.cmd_end_rendering(commands);
+            let to_present = vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+                .image(self.images[image])
+                .subresource_range(range);
+            device.device.cmd_pipeline_barrier(commands, attachments, vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::DependencyFlags::empty(), &[], &[], &[to_present]);
+            if let Some(timing) = timing {
+                device.device.cmd_write_timestamp(commands, vk::PipelineStageFlags::BOTTOM_OF_PIPE, device.timestamp_pool, timing + 1);
+            }
+            device.device.end_command_buffer(commands)?;
+            let (waits, stages, buffers, signals) = ([acquired], [attachments], [commands], [self.render_finished[image]]);
+            device.device.queue_submit(device.queue, &[vk::SubmitInfo::default()
+                .wait_semaphores(&waits)
+                .wait_dst_stage_mask(&stages)
+                .command_buffers(&buffers)
+                .signal_semaphores(&signals)], done)?;
+            self.show_clock = self.show_clock.wrapping_add(1);
+            let changed = part.map(<[vk::Rect2D]>::to_vec);
+            if changed.is_none() {
+                self.stale_images[image] = false;
+            }
+            Ok(if self.present(device, image_index, changed.as_deref())? { Shown::Yes } else { Shown::Skipped })
+        }
+    }
+
+    unsafe fn create_shows(&mut self, device: &DeviceState) -> RendererResult<()> {
+        let commands = device.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default()
+            .command_pool(device.command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(SHOW_SLOTS))?;
+        // Stored at once, so whatever an error leaves is released with them.
+        self.shows = commands.into_iter()
+            .map(|commands| ShowSlot { commands, acquired: vk::Semaphore::null(), done: vk::Fence::null() }).collect();
+        let made = self.shows.iter_mut().try_for_each(|slot| -> Result<(), vk::Result> {
+            slot.acquired = device.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
+            slot.done = device.device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)?;
+            Ok(())
+        });
+        if let Err(error) = made {
+            self.destroy_shows(&device.device, device.command_pool);
+            self.shows.clear();
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    unsafe fn destroy_shows(&self, device: &Device, command_pool: vk::CommandPool) {
+        for slot in &self.shows {
+            device.destroy_semaphore(slot.acquired, None);
+            device.destroy_fence(slot.done, None);
+            device.free_command_buffers(command_pool, &[slot.commands]);
+        }
+    }
+
+    /// Hands image `image_index` to the compositor once `render_finished`
+    /// signals; `changed`: only these parts of it differ from the last one.
+    unsafe fn present(&mut self, device: &DeviceState, image_index: u32, changed: Option<&[vk::Rect2D]>) -> RendererResult<bool> {
+        let (waits, swapchains, images) = ([self.render_finished[image_index as usize]], [self.swapchain], [image_index]);
+        let rects: Vec<vk::RectLayerKHR> = changed.unwrap_or_default().iter()
+            .map(|rect| vk::RectLayerKHR { offset: rect.offset, extent: rect.extent, layer: 0 }).collect();
+        let regions = [vk::PresentRegionKHR::default().rectangles(&rects)];
+        let mut regions = vk::PresentRegionsKHR::default().regions(&regions);
+        let mut present = vk::PresentInfoKHR::default().wait_semaphores(&waits).swapchains(&swapchains).image_indices(&images);
+        if device.incremental_present && !rects.is_empty() {
+            present = present.push_next(&mut regions);
+        }
+        // ash reports SUBOPTIMAL_KHR as `Ok(true)`, never as an error.
+        match device.swapchain_loader.queue_present(device.queue, &present) {
+            Ok(suboptimal) => {
+                self.needs_recreate |= suboptimal;
+                Ok(true)
+            }
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                self.needs_recreate = true;
+                Ok(false)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Where the next still samples the scene: up to half a pixel of the
+    /// scene's raster aside, in the output's pixels.
+    fn next_aside(&mut self) -> [f64; 2] {
+        self.still_clock = self.still_clock.wrapping_add(1);
+        let [x, y] = between::aside(self.still_clock);
+        let step = |output: u32, scene: u32| f64::from(output) / f64::from(scene.max(1));
+        [x * step(self.extent.width, self.scene_extent.width), y * step(self.extent.height, self.scene_extent.height)]
+    }
+
+    /// The part of the output the body and its air can be in; `area` is the
+    /// part of the canvas the output shows.
+    fn earth_scissor(&self, uniforms: FrameUniforms, area: LogicalRect, body_selector: f32) -> Option<vk::Rect2D> {
         // Saturn's ring extends beyond two equatorial radii.
         // the scissor is normally sized for. Use a ring-sized radius so the
         // ring isn't cut off at a square box around the planet.
@@ -9268,17 +10151,17 @@ impl OutputTarget {
         // beside the Moon the Earth is off-centre (the box was once centred
         // on the projection centre, sized by distance alone).
         let [left, right, top, bottom] = projected_sphere_rect(&uniforms, [0.0; 3], scissor_radius)?;
-        let local_left = ((left - self.viewport.x) / self.viewport.width * self.extent.width as f32)
+        let local_left = ((left - area.x) / area.width * self.extent.width as f32)
             .floor()
             .clamp(0.0, self.extent.width as f32) as u32;
-        let local_right = ((right - self.viewport.x) / self.viewport.width
+        let local_right = ((right - area.x) / area.width
             * self.extent.width as f32)
             .ceil()
             .clamp(0.0, self.extent.width as f32) as u32;
-        let local_top = ((top - self.viewport.y) / self.viewport.height * self.extent.height as f32)
+        let local_top = ((top - area.y) / area.height * self.extent.height as f32)
             .floor()
             .clamp(0.0, self.extent.height as f32) as u32;
-        let local_bottom = ((bottom - self.viewport.y) / self.viewport.height
+        let local_bottom = ((bottom - area.y) / area.height
             * self.extent.height as f32)
             .ceil()
             .clamp(0.0, self.extent.height as f32) as u32;
@@ -9293,6 +10176,52 @@ impl OutputTarget {
             },
         })
     }
+}
+
+/// Ticks per stage (cloud pre-pass, stars, Earth, camera) of a picture's
+/// submissions, each timed at its top and after every stage.
+fn stage_ticks(queries: &[u64]) -> [u64; 4] {
+    let mut stages = [0; 4];
+    for submission in queries.chunks_exact(SCENE_QUERIES as usize) {
+        if submission.is_sorted() {
+            stages.iter_mut().enumerate().for_each(|(i, stage)| *stage += submission[i + 1] - submission[i]);
+        }
+    }
+    stages
+}
+
+/// Strip `index` of `count` across the scene raster, top to bottom.
+fn scene_strip(extent: vk::Extent2D, index: u32, count: u32) -> vk::Rect2D {
+    let row = |i: u32| (u64::from(extent.height) * u64::from(i) / u64::from(count.max(1))) as u32;
+    vk::Rect2D {
+        offset: vk::Offset2D { x: 0, y: row(index) as i32 },
+        extent: vk::Extent2D { width: extent.width, height: row(index + 1) - row(index) },
+    }
+}
+
+fn intersection(a: vk::Rect2D, b: vk::Rect2D) -> Option<vk::Rect2D> {
+    let (left, top) = (a.offset.x.max(b.offset.x), a.offset.y.max(b.offset.y));
+    let right = (a.offset.x + a.extent.width as i32).min(b.offset.x + b.extent.width as i32);
+    let bottom = (a.offset.y + a.extent.height as i32).min(b.offset.y + b.extent.height as i32);
+    (right > left && bottom > top).then(|| vk::Rect2D {
+        offset: vk::Offset2D { x: left, y: top },
+        extent: vk::Extent2D { width: (right - left) as u32, height: (bottom - top) as u32 },
+    })
+}
+
+/// How much of the raster `rects` (apart from each other) cover.
+fn covered_share(rects: &[vk::Rect2D], raster: vk::Extent2D) -> f32 {
+    let area: f64 = rects.iter().map(|rect| f64::from(rect.extent.width) * f64::from(rect.extent.height)).sum();
+    (area / (f64::from(raster.width.max(1)) * f64::from(raster.height.max(1)))) as f32
+}
+
+/// The swapchain of a 10-bit desktop: its dark gradients need no dither of a
+/// visible size.
+const DEEP_FORMAT: vk::Format = vk::Format::A2B10G10R10_UNORM_PACK32;
+
+/// The attachment encodes linear light by itself.
+fn is_srgb_format(format: vk::Format) -> bool {
+    matches!(format, vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_SRGB | vk::Format::A8B8G8R8_SRGB_PACK32)
 }
 
 /// True when the opaque Earth sphere strictly covers every pixel of `viewport`
@@ -9375,6 +10304,13 @@ impl OutputTarget {
         if let Some(bodies) = self.bodies.as_ref() {
             bodies.destroy(device);
         }
+        if let Some(stills) = self.stills.as_ref() {
+            stills.destroy(device);
+        }
+        if !self.still_commands.is_empty() {
+            device.free_command_buffers(command_pool, &self.still_commands);
+        }
+        self.destroy_shows(device, command_pool);
         device.destroy_fence(self.in_flight, None);
         device.destroy_semaphore(self.image_available, None);
         for semaphore in &self.render_finished {
@@ -9873,6 +10809,58 @@ mod tests {
     }
 
     #[test]
+    fn the_aurora_pass_agrees_with_the_earth_pass_and_the_renderer() {
+        let earth = include_str!("../shaders/earth_textured.frag");
+        let pass = include_str!("../shaders/aurora_layer.frag");
+        let aurora = include_str!("../shaders/unreal_aurora.glsl");
+        let profile = include_str!("../shaders/unreal_profile.glsl");
+        let value = |source: &str, name: &str| -> String {
+            let start = source.find(&format!("const {name} = ")).unwrap_or_else(|| panic!("{name} missing"));
+            source[start..].split(" = ").nth(1).unwrap().split(';').next().unwrap().to_owned()
+        };
+        for name in ["float surface_radius", "float KM_PER_UNIT", "float PI"] {
+            assert_eq!(value(pass, name), value(earth, name), "{name}");
+        }
+        let block = |source: &str| {
+            let start = source.find("uniform FrameData {").unwrap();
+            source[start..start + source[start..].find("} frame;").unwrap()]
+                .lines().map(|line| line.split("//").next().unwrap().trim().to_owned())
+                .filter(|line| !line.is_empty()).collect::<Vec<_>>()
+        };
+        assert_eq!(block(pass), block(earth));
+        // Where the renderer thinks the ovals are is where the shader draws them.
+        let [x, y, z] = AURORA_DIPOLE;
+        assert_eq!(value(aurora, "vec3 UNREAL_DIPOLE"), format!("vec3({x}, {y}, {z})"));
+        assert_eq!(value(aurora, "float UNREAL_AURORA_REACH").parse::<f32>().unwrap(), AURORA_REACH);
+        let km = |name: &str| value(profile, name).parse::<f32>().unwrap();
+        assert_eq!(km("float UP_AURORA_BOTTOM_KM") + km("float UP_AURORA_HEIGHT_KM"), AURORA_TOP_KM);
+        assert!(earth.contains(&format!("(uint(frame.material_state.x) & {AURORA_DRAWN}u) != 0u")));
+    }
+
+    #[test]
+    fn the_aurora_is_drawn_only_where_an_oval_can_be_in_view() {
+        let over = |lat: f32, lon: f32, km: f32| {
+            let (lat, lon) = (lat.to_radians(), lon.to_radians());
+            let r = REFERENCE_SURFACE_RADIUS * (1.0 + km / crate::atmosphere::EARTH_RADIUS_KM);
+            [r * lat.cos() * lon.cos(), -r * lat.cos() * lon.sin(), r * lat.sin()]
+        };
+        let night = |camera: [f32; 3]| camera.map(|v| -v);
+        // From the station's height at night: Canada, the Baltic and south of
+        // Australia have one, Arabia, India and the equator none.
+        for (lat, lon) in [(51.0, -100.0), (51.0, 15.0), (-48.0, 135.0)] {
+            let camera = over(lat, lon, 420.0);
+            assert!(aurora_in_view(camera, night(camera)), "{lat} {lon}");
+            assert!(!aurora_in_view(camera, camera), "by day over {lat} {lon}");
+        }
+        for (lat, lon) in [(26.3, 43.9), (20.0, 78.0), (0.0, 0.0)] {
+            let camera = over(lat, lon, 420.0);
+            assert!(!aurora_in_view(camera, night(camera)), "{lat} {lon}");
+        }
+        // From far out both ovals are.
+        assert!(aurora_in_view(over(0.0, 0.0, 30_000.0), night(over(0.0, 0.0, 1.0))));
+    }
+
+    #[test]
     fn clouds_come_from_imagery_and_stars_are_independent_of_weather() {
         let earth = earth_with_includes();
         let earth = earth.as_str();
@@ -10186,9 +11174,9 @@ mod tests {
             output_name: "test".to_owned(),
             capture_supported: false,
             query_base: None,
-            last_gpu_ticks: [0; 5],
+            last_gpu_ticks: [0; 4],
             query_clock: 0,
-            query_pending: false,
+            query_pending: 0,
             slow_waits: SlowWaitTracker::default(),
             hdr: None,
             cloud: None,
@@ -10200,6 +11188,18 @@ mod tests {
             scene_complete: false,
             drawn_share: 1.0,
             retry_at: None,
+            depth: 8,
+            stills: None,
+            still_commands: Vec::new(),
+            still_view: None,
+            still_margin: VIEW_RECT_MARGIN_PX,
+            still_grain: 0.0,
+            still_clock: 0,
+            shows: Vec::new(),
+            show_clock: 0,
+            show_timed: None,
+            last_show_ticks: 0,
+            stale_images: Vec::new(),
         }
     }
 

@@ -598,7 +598,7 @@ pub fn irradiance_uv(r: f64, mu_s: f64) -> (f64, f64) {
 
 /// `f(0..count)` on all cores in contiguous chunks (texels are
 /// independent); the same values as a serial map, in order.
-fn parallel_map<T: Send + Default + Clone, F: Fn(usize) -> T + Sync>(count: usize, f: F) -> Vec<T> {
+pub(crate) fn parallel_map<T: Send + Default + Clone, F: Fn(usize) -> T + Sync>(count: usize, f: F) -> Vec<T> {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(count.max(1));
     let chunk = count.div_ceil(threads);
     let mut out = vec![T::default(); count];

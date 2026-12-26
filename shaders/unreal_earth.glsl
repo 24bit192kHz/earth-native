@@ -6,7 +6,59 @@
 
 const float UNREAL_TEXEL_KM = 40075.0 / 32768.0;
 const float UNREAL_CLOUD_RELIEF = 3.6;
-const float UNREAL_CLOUD_GAIN = 1.0;
+const float UNREAL_CLOUD_GAIN = 1.4;
+const float UNREAL_DETAIL_GAIN = 0.08;
+const float UNREAL_DETAIL_RELIEF = 0.06;
+// How much wider than a pixel the detail is read: at 1 it was grain.
+const float UNREAL_DETAIL_SOFTNESS = 1.8;
+
+// The look doubles its ground map (Blend_Overlay in M_EarthGround80K) and clips
+// it at 1, which printed the Sahara as one flat yellow and the Tibetan plateau
+// as orange speckle: red ran out first. Dark ground is doubled still; bright
+// ground by UNREAL_GROUND_BRIGHT of that, which keeps all of its contrast under
+// the clip, and only snow and salt ease into white. The brightest channel is
+// what is scaled, so the hue holds (ISS075-E-31051 beside the same view).
+const float UNREAL_GROUND_BRIGHT = 0.72;
+// The look's floor under the ground map, 0.02, in the hue of what is that dark:
+// forest. The grey one left the taiga and the Congo navy under the blue air.
+const vec3 UNREAL_GROUND_FLOOR = vec3(0.014, 0.0225, 0.010);
+const float UNREAL_GROUND_SATURATION = 0.72;
+// The sea's own colour. Mapped like the land (doubled over a grey floor) it
+// held 1.6 times the red of the crew's wide frames beside the same white cloud
+// ((77, 112, 156) for (46, 89, 138) in ISS075-E-200251): a milky sea.
+const float UNREAL_SEA_GAIN = 1.3;
+const vec3 UNREAL_SEA_LIGHT = vec3(0.020, 0.036, 0.008);
+vec3 unreal_sea_albedo(vec3 map) {
+    return map * UNREAL_SEA_GAIN + UNREAL_SEA_LIGHT;
+}
+
+// How high the clouds stand that shade the ground, and how much of the sea's
+// light their shadow takes (the air's own light stays).
+const float UNREAL_SHADOW_CLOUD_KM = 4.0;
+const float UNREAL_SHADOW_SEA = 0.45;
+
+vec3 unreal_ground_albedo(vec3 base) {
+    vec3 doubled = 2.0 * mix(vec3(dot(base, vec3(0.2126, 0.7152, 0.0722))), base, UNREAL_GROUND_SATURATION);
+    float peak = max(max(doubled.r, doubled.g), max(doubled.b, 1.0e-4));
+    float held = peak * mix(1.0, UNREAL_GROUND_BRIGHT, smoothstep(0.15, 0.6, peak));
+    float over = max(held - 0.75, 0.0);
+    return doubled * ((min(held, 0.75) + over / (1.0 + over / 0.22)) / peak);
+}
+
+// The haze over land, thickest where it is dry: this look's air is clean, and
+// blue air over orange ground made Arabia and the Sahara mauve toward the
+// horizon, where the crew's pictures show them under pale dust
+// (ISS075-E-31051). The dust's albedo, and how much of the ground it hides;
+// `around` is the ground of the 10 km around (alpha 1: not known).
+const vec3 UNREAL_DUST = vec3(0.68, 0.74, 0.56);
+float unreal_dust(vec4 around, float view_cos, float mu_sun) {
+    float dry = 0.0;
+    if (around.a < 0.9) {
+        dry = smoothstep(0.04, 0.16, dot(around.rgb, vec3(0.2126, 0.7152, 0.0722)) / (1.0 - around.a))
+            * smoothstep(1.02, 1.25, around.r / max(around.g, 1.0e-4));
+    }
+    return (1.0 - exp(-mix(0.02, 0.09, dry) / (view_cos + 0.04))) * smoothstep(-0.05, 0.1, mu_sun);
+}
 
 bool unreal_cloud_vt_enabled() {
     return (uint(frame.material_state.x) & 2048u) != 0u;
@@ -28,21 +80,6 @@ vec4 unreal_masks_sample(vec2 muv) {
 vec4 unreal_aux_sample(vec2 muv) {
     float half_v = 0.5 / float(textureSize(cloud_props_map, 0).y);
     return textureLod(cloud_props_map, vec2(muv.x, clamp(0.5 + 0.5 * muv.y, 0.5 + half_v, 1.0 - half_v)), 0.0);
-}
-
-vec2 unreal_lamp_powers(float x) {
-    if (x <= 0.0) return UP_LAMP_ZERO;
-    float f = clamp((log2(x) + 5.5) * 2.0, 0.0, 19.0);
-    int i = min(int(f), 18);
-    float t = f - float(i);
-    return vec2(mix(UP_LAMP_L125[i], UP_LAMP_L125[i + 1], t),
-                mix(UP_LAMP_L4[i], UP_LAMP_L4[i + 1], t));
-}
-
-float unreal_street_e3(float mip) {
-    float f = clamp(mip, 0.0, 10.0);
-    int i = min(int(f), 9);
-    return mix(UP_STREET_E3[i], UP_STREET_E3[i + 1], f - float(i));
 }
 
 bool unreal_cloud_tile_coords(vec2 uv, int mip, uint cols, out vec2 origin_px, out vec2 local_px) {
@@ -88,6 +125,63 @@ float unreal_cloud_bspline(sampler2D tex, vec2 origin_px, vec2 local_px, vec2 in
                  + g1.x * textureLod(tex, vec2(uv1.x, uv0.y), 0.0).r)
          + g1.y * (g0.x * textureLod(tex, vec2(uv0.x, uv1.y), 0.0).r
                  + g1.x * textureLod(tex, vec2(uv1.x, uv1.y), 0.0).r);
+}
+
+// The ground of today: how white it is, NOAA's daily chart of snow and ice
+// (pipeline/snow_cover.py write_white) on an equal-area map of the north seen
+// from over the pole, 22 N in the middle of its edges, 2.8 km cells.
+const float UNREAL_WHITE_REACH = 0.79082;
+const float UNREAL_WHITE_KM = 2.78;
+const vec3 UNREAL_SNOW = vec3(0.80, 0.82, 0.86);
+const float UNREAL_SNOW_DEPTH = 0.9;
+
+float unreal_white(vec3 normal, float pixel_km) {
+    if (!live_snow() || normal.z < 0.3) return 0.0;
+    vec2 uv = 0.5 + normal.xy * (0.5 / UNREAL_WHITE_REACH) * inversesqrt(1.0 + normal.z);
+    float white = textureLod(snow_cover, uv, log2(max(pixel_km / UNREAL_WHITE_KM, 1.0))).r;
+    // Smooth along the snow's edge, where its cells would show.
+    if (white > 0.0 && white < 1.0 && pixel_km < UNREAL_WHITE_KM) {
+        vec2 size = vec2(textureSize(snow_cover, 0));
+        white = unreal_cloud_bspline(snow_cover, vec2(0.0), uv * size, 1.0 / size);
+    }
+    return white;
+}
+
+// How much of a texel of the summer map its snow hides. `white` is the share
+// of the ground it covers around here, measured from orbit; within that it
+// takes the texels that are open and bright, or that `first` favours, before
+// dark trees, so its edge follows the land and not the map's cells. A canopy
+// (dark and green) hides most of the snow under it, and streets are cleared
+// (`lamps`): the crew see white plains with grey towns and dark woods
+// (iss075e0327335, iss068e044249).
+float unreal_snow_cover(float white, vec3 map, float first, float lamps) {
+    float bright = smoothstep(0.006, 0.06, dot(map, vec3(0.2126, 0.7152, 0.0722)));
+    float trees = (1.0 - bright) * smoothstep(0.0, 0.12, (map.g - map.r) / max(map.g + map.r, 1.0e-4));
+    first = clamp(first + (1.0 - trees) * (1.0 + bright) - 1.6, -1.0, 1.0);
+    float lying = clamp(white + 2.2 * first * white * (1.0 - white), 0.0, 1.0);
+    return lying * (1.0 - 0.7 * trees) * (1.0 - 0.5 * smoothstep(0.4, 3.0, lamps));
+}
+
+// Long streaks as the wind draws them on water, in standard deviations about
+// 0: the cloud tile's height, read 3 km wide and 15 long and bent by the
+// cloud map's own large shapes.
+const mat2 UNREAL_WIND_LATTICE = mat2(41.0, 3.0, -4.0, 9.0);
+float unreal_streaks(vec2 uv, vec2 dx, vec2 dy, out float bend) {
+    bend = textureLod(clouds_ba, uv * 3.0 + vec2(0.37, 0.11), 5.5).r;
+    mat2 footprint = UNREAL_WIND_LATTICE * mat2(dx, dy) * UNREAL_DETAIL_SOFTNESS;
+    return 8.0 * (textureGrad(tiling_noise, UNREAL_WIND_LATTICE * uv + bend * vec2(0.06, 0.16),
+        footprint[0], footprint[1]).r - 128.0 / 255.0);
+}
+
+// The season: `gone` is the share of the place's summer green that is gone
+// today (src/ground_today.rs). Green texels turn toward what is left when the
+// leaves are: dry grass and stubble reflect about 3.2, 1.5 and 2.2 times a
+// green field's red, green and blue, bare branches and litter 2.2, 1.0 and 1.5
+// times a canopy's. Rock, soil and towns stay as they are.
+vec3 unreal_season(vec3 map, float gone) {
+    float bright = smoothstep(0.006, 0.06, dot(map, vec3(0.2126, 0.7152, 0.0722)));
+    float green = (map.g - map.r) / max(map.g + map.r, 1.0e-4);
+    return map * (1.0 + (mix(vec3(2.2, 1.0, 1.5), vec3(3.2, 1.5, 2.2), bright) - 1.0) * (gone * smoothstep(0.0, 0.2, green)));
 }
 
 // 32K tiled BC4 cache + 8x anisotropic 8K tail (1 tap at native ISS scale;
@@ -180,22 +274,56 @@ float unreal_field_sample(
     return eq;
 }
 
+// Cloud structure finer than the 32K map's 0.6 km texels, which the ISS views
+// (0.15-0.35 km a pixel) magnify into blur: x the height of the map's own
+// structure at a finer scale (src/cloud_detail_tile.rs) in standard
+// deviations, yz its slope per km eastward and southward. The lattice turns the
+// tile 26 degrees off the map's rows and repeats it a whole number of times
+// around the globe.
+const mat2 UNREAL_DETAIL_LATTICE = mat2(230.0, 114.0, -57.0, 115.0);
+vec3 unreal_cloud_detail(vec2 uv, vec2 dx, vec2 dy) {
+    mat2 footprint = UNREAL_DETAIL_LATTICE * mat2(dx, dy) * UNREAL_DETAIL_SOFTNESS;
+    vec3 s = textureGrad(tiling_noise, UNREAL_DETAIL_LATTICE * uv, footprint[0], footprint[1]).rgb - 128.0 / 255.0;
+    return vec3(8.0 * s.x, 16.0 * (0.896 * s.y + 0.444 * s.z), 16.0 * (0.896 * s.z - 0.444 * s.y));
+}
+
+// Ice on a sea or a lake: how much of the water it covers, and how much of the
+// ground is as white as snow with it. `white` holds the ice's share of the
+// water around, from a half up (pipeline/snow_cover.py white_map), `open_sea`
+// the water's share of the 40 km around. Fast to the shore or on a lake it is
+// one white sheet. In the open it drifts, torn into floes and drawn out into
+// eddies and tongues, grey where it is thin (iss012e15918, STS099-722-077,
+// iss030e162344): shapes that the cloud map has, read 16 times as small.
+vec2 unreal_ice(float white, float open_sea, vec2 uv, vec2 dx, vec2 dy) {
+    float edge = clamp(2.0 - 2.0 * white, 0.0, 1.0);
+    float pack = smoothstep(0.55, 0.95, open_sea);
+    float drift = sqrt(textureGrad(clouds_ba, 16.0 * uv + vec2(0.37, 0.11), 16.0 * dx, 16.0 * dy).r);
+    float cover = smoothstep(-0.07, 0.09, drift - mix(-0.09, 0.05, pack) - edge * (0.30 + 0.60 * edge * edge));
+    if (cover <= 0.0) return vec2(0.0);
+    float cracks = smoothstep(-1.0, -1.9, unreal_cloud_detail(uv, dx, dy).x);
+    float bright = mix(0.92, 0.30 + 0.90 * drift, pack) * (1.0 - 0.5 * pack * cracks);
+    return cover * vec2(1.0, clamp(bright, 0.2, 0.95));
+}
+
 // Fast 1-direction neighbor tap reusing centre masks & desert (zero atan/asin,
-// samples >= mip 1 for smooth, L2-friendly relief gradient).
+// samples >= mip 1 for smooth, L2-friendly relief gradient). It fades into the
+// polar field as the clouds do: a switch halfway lit them two ways along a
+// straight line at 67 degrees.
 float unreal_field_neighbor(vec2 uv, vec3 n, float footprint_km, vec4 masks, float desert) {
     float pole_w = smoothstep(UP_POLE_LAT_START, UP_POLE_LAT_END, abs(n.z));
-    if (pole_w > 0.5) {
-        return unreal_pole_field(n, max(footprint_km, 2.5), vec2(0.0), false);
+    float eq = 0.0;
+    if (pole_w < 0.999 && desert > 0.001) {
+        float base_lod = max(log2(max(footprint_km / UNREAL_TEXEL_KM, 1.0e-4)), 0.5);
+        float lod1 = base_lod + log2(UP_TILING.x);
+        float lod2 = base_lod + log2(UP_TILING.y);
+        float c1 = masks.r > 0.001 ? unreal_pow15(unreal_cloud_tap(fract(UP_TILING.x * uv + UP_OFFSET1), lod1, false)) : 0.0;
+        float c2 = masks.g > 0.001 ? unreal_pow15(unreal_cloud_tap(fract(UP_TILING.y * uv + UP_OFFSET2), lod2, false)) : 0.0;
+        float l1 = UP_FORMATION.x * masks.r * c1;
+        float l12 = l1 + UP_FORMATION.y * masks.g * (max(c2, l1) - l1);
+        eq = desert * (l12 + masks.a * (max(masks.b, l12) - l12));
     }
-    if (desert <= 0.001) return 0.0;
-    float base_lod = max(log2(max(footprint_km / UNREAL_TEXEL_KM, 1.0e-4)), 0.5);
-    float lod1 = base_lod + log2(UP_TILING.x);
-    float lod2 = base_lod + log2(UP_TILING.y);
-    float c1 = masks.r > 0.001 ? unreal_pow15(unreal_cloud_tap(fract(UP_TILING.x * uv + UP_OFFSET1), lod1, false)) : 0.0;
-    float c2 = masks.g > 0.001 ? unreal_pow15(unreal_cloud_tap(fract(UP_TILING.y * uv + UP_OFFSET2), lod2, false)) : 0.0;
-    float l1 = UP_FORMATION.x * masks.r * c1;
-    float l12 = l1 + UP_FORMATION.y * masks.g * (max(c2, l1) - l1);
-    return desert * (l12 + masks.a * (max(masks.b, l12) - l12));
+    if (pole_w <= 0.001) return eq;
+    return mix(eq, unreal_pole_field(n, max(footprint_km, 2.5), vec2(0.0), false), pole_w);
 }
 
 float unreal_opacity(float m, float sun_mu, float view_mu) {
@@ -207,67 +335,128 @@ float unreal_opacity(float m, float sun_mu, float view_mu) {
          * max(1.0 - UP_HORIZON_EDGE * pow(1.0 - clamp(view_mu, 0.0, 1.0), UP_HORIZON_CONTRAST), 0.0);
 }
 
-// UE5 BRDF.ush GGX / Smith / Schlick specular with exact F90 = saturate(50 * F0).
-vec3 unreal_ground_specular(vec3 normal, vec3 sun, vec3 ray, vec3 sun_beam, float water, float unreal_shadow) {
-    float view_cos = max(dot(normal, -ray), 0.0);
-    float r52 = mix(UP_GROUND_REFLECTION, 1.0, water);
-    float r69 = -UP_GROUND_REFLECTION + r52 * (1.0 + UP_GROUND_REFLECTION) / 0.7;
-    float smooth_ = UP_WATER_SPREAD * mix(r52, r69, UP_RIVER_LAKES);
-    float ocean_shadow = unreal_shadow * UP_SHADOW_OCEAN;
-    float rough = clamp(1.0 - (smooth_ - ocean_shadow * ocean_shadow * ocean_shadow), UP_SPEC_SIZE, 1.0);
-    float f0 = 0.08 * clamp(smooth_ - ocean_shadow, 0.0, 1.0);
-    vec3 h = normalize(sun - ray);
-    float nh = max(dot(normal, h), 0.0);
-    float nl = max(dot(normal, sun), 0.0);
-    float nv = max(view_cos, 1.0e-3);
-    float r2 = rough * rough;
-    float a2 = r2 * r2;
-    float denom = nh * nh * (a2 - 1.0) + 1.0;
-    float d = a2 / (PI * denom * denom);
-    float k = r2 * 0.5;
-    float vis = 0.25 / ((nl * (1.0 - k) + k) * (nv * (1.0 - k) + k));
-    float f90 = clamp(50.0 * f0, 0.0, 1.0);
-    float fc = pow(1.0 - max(dot(sun, h), 0.0), 5.0);
-    return sun_beam * (PI * d * vis * (f0 + (f90 - f0) * fc) * nl);
+// Sunglint on the sea, white ground under a zenith Sun being 1: Cox and Munk's
+// waves. The look's own water (GGX, roughness 0.63) laid a flat mauve sheen
+// over whole seas; the crew's frames show a silver patch with long streaks in
+// it, where the wind drops or freshens: a calm streak is brighter in the middle
+// of the glint and darker at its edge.
+const float UNREAL_GLINT = 0.6;
+float unreal_sunglint(vec3 normal, vec3 sun, vec3 ray, vec2 map_uv, vec2 map_dx, vec2 map_dy) {
+    float nh = dot(normal, normalize(sun - ray));
+    // Past slopes of 0.6 no wind here leaves a thousandth of the glint.
+    if (nh < 0.857) return 0.0;
+    float bend;
+    float gusts = unreal_streaks(map_uv, map_dx, map_dy, bend);
+    float wind = clamp(4.4 + 2.0 * bend + 0.45 * gusts, 2.5, 9.0);
+    return UNREAL_GLINT * cox_munk_glint(normal, sun, ray, 0.003 + 0.00512 * wind);
 }
 
-// M_EarthGround80K night city lights + subtle regional lamp variation (reuses shared uaux).
-vec3 unreal_ground_night_emissive(
-    vec2 map_uv, vec2 map_dx, vec2 map_dy, vec3 normal, vec3 shading_normal,
-    vec3 sun, float water, vec4 uaux, float cloud_field, float sun_irradiance
-) {
-    float ud = dot(normal, sun);
-    float ushift = ud - dot(normal, UP_GLOW_SHIFT);
-    float uon = pow(clamp(1.0 - (ud + 0.08 + UP_CITY_TURN_ON), 0.0, 1.0), UP_LAMP_EXP);
-    uon = uon > 1.0e-4 ? uon : 0.0;
-    float uappear = -(ushift + UP_CLOUD_GLOW_APPEAR);
-    if (uon <= 0.0 && uappear <= 0.0) return vec3(0.0);
-    vec3 ulamps = vec3(0.0);
-    if (uon > 0.0) {
-        float raw_l = nasa_lights(sample_static(static_night_atlas, night_emission, map_uv, map_dx, map_dy).r);
-        vec2 lp = unreal_lamp_powers(raw_l);
-        float s3 = unreal_street_e3(log2(max(max(length(map_dx), length(map_dy)) * UP_STREET_SCALE * 1024.0, 1.0)));
-        // Subtle regional sodium/LED variation + warm-white megacity core lift.
-        vec2 shares = textureLod(lamp_mix, map_uv, 0.0).rg;
-        vec3 city_tint = mix(UP_CITY_COLOR, vec3(1.0, 0.84, 0.58), clamp(shares.y * 0.35 + smoothstep(0.70, 0.95, lp.y) * 0.25, 0.0, 0.5));
-        vec3 unmasked = UP_UNMASKED * clamp(lp.x - water, 0.0, 1.0) * UP_UNMASKED_COLOR;
-        vec3 masked = lp.y * UP_CITY_BRIGHTNESS * city_tint * (clamp(s3 - 0.1 * water, 0.0, 1.0) * 500.0);
-        ulamps = max(unmasked, masked) + clamp((1.0 - ushift) / 5.0 * min(uaux.b, 0.45) * UP_NIGHT_GLOW_COLOR, 0.0, 1.0) * UP_NIGHT_GLOW;
+// City lights: the measured radiance (VIIRS, 1 = 25 nW cm-2 sr-1), which this
+// look's exposure happens to take as it is. The film curve does the rest, as in
+// the crew's cameras: a lamp's orange is orange where it is faint, gold in a
+// suburb, white in a city's heart. The look's own two masks (Black Marble to
+// the 1.25th and 4th power) left every town one flat clipped yellow with a hard
+// edge and no village at all.
+const vec3 UNREAL_SODIUM = vec3(1.0, 0.47, 0.08);
+const vec3 UNREAL_WHITE_LAMP = vec3(1.0, 0.72, 0.42);
+const vec3 UNREAL_COOL_LAMP = vec3(0.86, 1.0, 0.86);
+// What a cloud deck over a city gives back upward of its light, and the clear
+// air over it.
+const float UNREAL_LAMP_CLOUD = 0.22;
+const float UNREAL_LAMP_AIR = 0.012;
+
+// Street lamps come on as the Sun sets and are all lit with it 4 degrees down.
+float unreal_lamps_on(float mu_sun) {
+    return 1.0 - smoothstep(-0.07, 0.0, mu_sun);
+}
+
+vec3 unreal_lamp_colour(vec2 kind) {
+    return UNREAL_WHITE_LAMP + (UNREAL_SODIUM - UNREAL_WHITE_LAMP) * kind.x + (UNREAL_COOL_LAMP - UNREAL_WHITE_LAMP) * kind.y;
+}
+
+// The night map between its texels. It stores logarithms, and blending those
+// shrank a village to a spark finer than a pixel: a lens blends the light.
+float unreal_lamp_level(vec2 uv, int mip) {
+    uint slot;
+    vec2 local;
+    if (!static_page(uv, mip, slot, local)) return nasa_lights(textureLod(night_emission, uv, 0.0).r);
+    vec2 size = vec2(textureSize(static_night_atlas, 0));
+    uint cols = max(uint(size.x) / 264u, 1u);
+    vec2 at = vec2(float(slot % cols), float(slot / cols)) * 264.0 + local * 256.0 + 3.5;
+    vec2 f = fract(at);
+    vec4 s = textureGather(static_night_atlas, (floor(at) + 1.0) / size);
+    return mix(mix(nasa_lights(s.w), nasa_lights(s.z), f.x), mix(nasa_lights(s.x), nasa_lights(s.y), f.x), f.y);
+}
+
+float unreal_lamp_map(vec2 uv, vec2 dx, vec2 dy) {
+    dx.x -= round(dx.x);
+    dy.x -= round(dy.x);
+    int mips = int(svt.base_dimensions_mip_count_enabled.z);
+    float level = max(static_lod(dx, dy), 0.0);
+    if (!static_vt() || level >= float(mips)) return nasa_lights(textureGrad(night_emission, uv, dx, dy).r);
+    int first = int(level);
+    float fine = unreal_lamp_level(uv, first);
+    float blend = level - float(first);
+    if (blend < 1.0 / 256.0) return fine;
+    float coarse = first + 1 < mips ? unreal_lamp_level(uv, first + 1) : nasa_lights(textureLod(night_emission, uv, 0.0).r);
+    return mix(fine, coarse, blend);
+}
+
+vec3 unreal_city_lights(vec2 map_uv, vec2 dx, vec2 dy, float mu_sun, float water) {
+    float lit = unreal_lamp_map(map_uv, dx, dy);
+    vec2 shares = lamp_shares(map_uv);
+    vec3 light = vec3(0.0);
+    if (lit > 0.0) {
+        // Streets and squares finer than the map's 0.6 km (the pattern's mean
+        // is 1, and its mips fade to that): alpha of the cloud tile.
+        mat2 footprint = UNREAL_DETAIL_LATTICE * mat2(dx, dy);
+        float streets = 4.0 * textureGrad(tiling_noise, UNREAL_DETAIL_LATTICE * map_uv, footprint[0], footprint[1]).a;
+        light = unreal_lamp_colour(lamp_district(map_uv, dx, dy, shares)) * (lit * streets * (1.0 - 0.85 * water));
     }
-    vec3 ucloud = vec3(0.0);
-    if (uappear > 0.0 && uaux.b > 0.0 && cloud_field > 0.01) {
-        ucloud = min(uappear, 0.3) * pow(uaux.b * 6.0, 3.0) * unreal_pow15(UP_MASTER_OPACITY * cloud_field)
-               * UP_CLOUD_CITY_GLOW * UP_CLOUD_CITY_GLOW_COLOR;
-    }
-    float umountain = pow(mix(UP_NIGHT_MOUNTAIN, 1.0, clamp(dot(shading_normal, normal), 0.0, 1.0)), 15.0);
-    vec3 uemissive = (ulamps * uon * UP_TOTAL_CITY_GLOW + uaux.r * ucloud) * umountain
-        + uaux.r * ucloud * UP_CLOUD_GLOW_ON_MOUNTAINS
-        + uon * UP_CITY_CENTER_GLOW * uaux.a * uaux.g * UP_CITY_CENTER_COLOR;
-    return max(uemissive * (PI / UP_SUN_LUX) * sun_irradiance, 0.0);
+    light += unreal_lamp_colour(shares) * (UNREAL_LAMP_AIR * city_glow_at(map_uv, 1.0));
+    return light * unreal_lamps_on(mu_sun);
+}
+
+// The same light through a cloud deck: a soft glow ~10 km wide over each town.
+vec3 unreal_city_cloud_glow(vec2 map_uv, float mu_sun, float cloud) {
+    vec2 size = vec2(textureSize(night_emission, 0));
+    float around = nasa_glow(unreal_cloud_bspline(night_emission, vec2(0.0), fract(map_uv) * size, 1.0 / size));
+    return unreal_lamp_colour(lamp_shares(map_uv))
+        * (UNREAL_LAMP_CLOUD * unreal_lamps_on(mu_sun) * around * cloud * (1.0 - 0.5 * cloud));
 }
 
 // Single-pass M_Clouds shading with smooth 1-tap sunward relief, atmospheric
 // terminator reddening, and subtle tight megacity underglow (returns shared uaux).
+// What the look paints its clouds with by day, for a cloud `um` thick: under
+// the Sun, and (`shade`) out of it.
+vec3 unreal_day_paint(float um, float mu, out vec3 shade) {
+    float ud = clamp(mu / UP_DAY_LINE + UP_DAY_REACH, 0.0, 0.4);
+    vec3 uc = UP_DAY_CLOUDS_RAW * (UP_DAY_BRIGHTNESS - mu / UP_DAY_LINE * 0.5);
+    vec3 us = clamp(vec3(1.0, 0.420223, 0.0) * 1500.0
+        * (clamp(mu + UP_SUNSET_REACH_NIGHT, 0.0, 1.0) * 0.25)
+        * max((mu + UP_SUNSET_REACH_DAY) * -0.25, 0.0), 0.0, 1.0);
+    vec3 usun = max(us - UP_SUNSET_LOW_CUT, vec3(0.0)) / (1.0 - UP_SUNSET_LOW_CUT) * um * UP_SUNSET_COLOR;
+    vec3 udc = um * ud * uc;
+    shade = UP_DAY_CLOUDS_RAW * um * ud * UP_SHADOW_TINT_BRIGHTNESS * UP_SHADOW_TINT;
+    return (clamp((usun + udc) * (UP_SUNSET_HIGHLIGHT * clamp(mu, 0.0, 1.0)), 0.0, 1.0) + udc) * 0.5;
+}
+
+// The daylight a snow field sends up. In the crew's pictures snow and cloud
+// under one Sun are equally white (iss074e0603570), so it takes the light this
+// look gives a thick cloud, through the air above the ground: by the plain
+// cosine it lay mud-brown beside clouds four times as bright. Its slopes
+// (`slope_dot`) share that light out by the cosine, as real ones do: a low Sun
+// draws every ridge.
+vec3 unreal_snow_light(float mu_sun, float slope_dot, vec3 beam) {
+    vec3 shade;
+    vec3 lit = unreal_day_paint(UNREAL_SNOW_DEPTH, mu_sun, shade);
+    float slope = clamp(slope_dot / max(mu_sun, 0.08), 0.0, 2.4);
+    vec3 snow = lit * mix(vec3(1.0), beam, smoothstep(0.35, -0.02, mu_sun))
+            * ((0.40 + 0.25 * mu_sun) * mix(1.0, slope, smoothstep(-0.02, 0.06, mu_sun)))
+        + shade * (PI / UP_SUN_LUX);
+    return mix(vec3(dot(snow, vec3(0.2126, 0.7152, 0.0722))), snow, 0.55) * UNREAL_CLOUD_GAIN;
+}
+
 vec4 unreal_cloud_layer_eval(
     vec3 cloud_normal, vec2 cloud_uv, vec2 udx, vec2 udy, float view_mu, float cloud_mu,
     vec3 sun, vec3 moon, vec3 aurora_bounce, float sun_irradiance,
@@ -278,24 +467,28 @@ vec4 unreal_cloud_layer_eval(
                     length(vec2(udy.x * 40075.0 * ucl, udy.y * 20037.5)));
     vec4 masks;
     float um = clamp(unreal_field_sample(cloud_uv, udx, udy, cloud_normal, ukm, vec2(0.0), true, masks, aux_out), 0.0, 1.0);
+    // Fine structure where a pixel is finer than the map: it frays edges and
+    // breaks up decks, and leaves clear sky clear. By moonlight it read as
+    // feathery strokes on clouds that are soft there, so it ends at dusk.
+    float detail_w = (1.0 - smoothstep(0.45, 1.3, ukm)) * smoothstep(0.06, 0.45, um)
+        * (1.0 - smoothstep(0.80, 0.92, abs(cloud_normal.z))) * smoothstep(-0.07, 0.0, cloud_mu);
+    vec3 detail = vec3(0.0);
+    if (detail_w > 0.0) {
+        detail = detail_w * unreal_cloud_detail(cloud_uv, udx, udy);
+    }
+    float smooth_um = um;
+    um = clamp(um + UNREAL_DETAIL_GAIN * detail.x, 0.0, 1.0);
     cloud_field_out = um;
     float opacity = unreal_opacity(um, cloud_mu, view_mu);
     if (opacity <= 1.0e-4) {
         return vec4(0.0);
     }
 
-    float ud = clamp(cloud_mu / UP_DAY_LINE + UP_DAY_REACH, 0.0, 0.4);
-    vec3 uc = UP_DAY_CLOUDS_RAW * (UP_DAY_BRIGHTNESS - cloud_mu / UP_DAY_LINE * 0.5);
-    vec3 us = clamp(vec3(1.0, 0.420223, 0.0) * 1500.0
-        * (clamp(cloud_mu + UP_SUNSET_REACH_NIGHT, 0.0, 1.0) * 0.25)
-        * max((cloud_mu + UP_SUNSET_REACH_DAY) * -0.25, 0.0), 0.0, 1.0);
-    vec3 usun = max(us - UP_SUNSET_LOW_CUT, vec3(0.0)) / (1.0 - UP_SUNSET_LOW_CUT) * um * UP_SUNSET_COLOR;
-    vec3 udc = um * ud * uc;
-    vec3 ubase = (clamp((usun + udc) * (UP_SUNSET_HIGHLIGHT * clamp(cloud_mu, 0.0, 1.0)), 0.0, 1.0) + udc) * 0.5;
+    vec3 ushade;
+    vec3 ubase = unreal_day_paint(um, cloud_mu, ushade);
     float moon_lift = 0.28 + 0.72 * clamp(dot(cloud_normal, moon) + 0.15, 0.0, 1.0);
     float night_weight = unreal_night_weight(cloud_mu);
-    vec3 uemis = (UP_DAY_CLOUDS_RAW * um * ud
-            + 0.3 * sqrt(um) * UP_NIGHT_CLOUDS * UP_NIGHT_CLOUDS_COLOR * moon_lift * (1.0 - night_weight))
+    vec3 uemis = ushade + 0.3 * sqrt(um) * UP_NIGHT_CLOUDS * UP_NIGHT_CLOUDS_COLOR * moon_lift * (1.0 - night_weight)
         * UP_SHADOW_TINT_BRIGHTNESS * UP_SHADOW_TINT;
 
     // Smoothly ramped 1-direction analytic slope relief toward the light (zero edge
@@ -321,11 +514,13 @@ vec4 unreal_cloud_layer_eval(
             vec3 ev = cross(cloud_normal, eu);
             vec2 duv = vec2(dot(s_tan, eu) * inv_c * (ustep / 40075.0), dot(s_tan, ev) * (ustep / 20037.5));
             float u_ahead = clamp(unreal_field_neighbor(cloud_uv + duv, n_step, ukm, masks, aux_out.r), 0.0, 1.0);
-            float slope_s = clamp(UNREAL_CLOUD_RELIEF * (u_ahead - um), -0.55, 0.55) * relief_w;
+            float slope = UNREAL_CLOUD_RELIEF * (u_ahead - smooth_um)
+                + UNREAL_DETAIL_RELIEF * dot(detail.yz, vec2(dot(s_tan, eu), dot(s_tan, ev)));
+            float slope_s = clamp(slope, -0.55, 0.55) * relief_w;
             vec3 unormal = normalize(cloud_normal - s_tan * slope_s);
             key_dot = dot(unormal, key);
             float low_key = 1.0 - smoothstep(0.05, 0.45, key_mu);
-            self_shadow = 1.0 - 0.28 * relief_w * low_key * smoothstep(0.06, 0.45, u_ahead - um);
+            self_shadow = 1.0 - 0.28 * relief_w * low_key * smoothstep(0.06, 0.45, u_ahead - smooth_um);
         }
     }
     float sun_dot = by_moon ? cloud_mu : key_dot;
@@ -351,22 +546,6 @@ vec4 unreal_cloud_layer_eval(
         colour += night * (night_weight * UNREAL_NIGHT_CLOUD_ALBEDO * sqrt(um) * unreal_night_gain(flat_light));
     }
     return vec4(colour, opacity);
-}
-
-// M_Atmosphere translucent rim shell around the planet limb (exact UE5 match).
-vec3 unreal_atmosphere_rim(vec3 camera, vec3 ray, vec3 sun, float earth_distance, float sun_irradiance) {
-    float rim_r = surface_radius * (1.0 + UP_RIM_KM / 6378.137);
-    float rim_t = sphere_intersection(camera, ray, rim_r);
-    if (rim_t <= 0.0 || (earth_distance > 0.0 && rim_t >= earth_distance)) return vec3(0.0);
-    vec3 rn = normalize(camera + ray * rim_t);
-    float nv = clamp(dot(rn, -ray), 0.0, 1.0);
-    float nl = dot(rn, sun);
-    float f_grad = clamp(pow(1.0 - nv, UP_RIM_EXP) * UP_RIM_FRESNEL, 0.0, 1.0);
-    float f_edge = clamp(pow(1.0 - nv, UP_RIM_EXP_EDGE) * UP_RIM_FRESNEL_EDGE, 0.0, 1.0);
-    float mask = clamp(nl / max(UP_RIM_CONTRAST, 1.0e-4) + UP_RIM_LINE, UP_RIM_OPACITY, 1.0);
-    vec3 rim = (UP_RIM_GRADIENT_COLOR * UP_RIM_BRIGHTNESS * f_grad
-              + UP_RIM_EDGE_COLOR * UP_RIM_BRIGHTNESS_EDGE * f_edge) * mask;
-    return rim * (PI / UP_SUN_LUX) * sun_irradiance;
 }
 
 #endif

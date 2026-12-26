@@ -1,196 +1,300 @@
-// IncredibleEarth80K Aurora V2 volumetric raymarcher (standalone, zero live
-// OVATION sync and zero tiling_noise VRAM dependency). Uses analytical inner/
-// outer shell intersection [98..321 km], hoisted rotations, day-side early-out,
-// crisp sparse folded curtains with high-frequency vertical ray flutes, and
-// physical N2+ pink-magenta / 557.7 nm emerald / 630 nm crimson emission.
+// The max look's aurora: curtains along the auroral oval, without any data.
+//
+// A curtain is a sheet a few kilometres thick that stands on the magnetic
+// field, so a line of sight meets it at one point. The march looks for those
+// points: `unreal_aurora_sheets` is a smooth function of the place whose whole
+// numbers are the arcs, and from its values at the two ends of a step follow
+// the arc in between, where it is crossed and how much of it is seen. Height,
+// colour and rays are read there. (Sampled 170 km apart from a dithered start,
+// the curtains were a dotted net with hard steps in it. Against 1200 samples a
+// stretch this is off by 3 of 255, with at most 20 steps.)
+//
+// Drawn ahead of the Earth in a pass of its own (aurora_layer.frag), at half
+// the picture's width and height: a curtain is several pixels thick at the very
+// least, and only a picture with an oval above its horizon pays for it.
+//
+// Colours and layers as the crew photograph them (ISS075-E-35551, -36001,
+// -38251, -236701): green bands with a sharp lower edge near 100 km, rays that
+// fade within 100 km, and a tall deep red haze over the whole oval.
 #ifndef UNREAL_AURORA_GLSL
 #define UNREAL_AURORA_GLSL
 
 const float UNREAL_AURORA_BOT_R = surface_radius * (1.0 + UP_AURORA_BOTTOM_KM / 6378.137);
 const float UNREAL_AURORA_TOP_R = surface_radius * (1.0 + (UP_AURORA_BOTTOM_KM + UP_AURORA_HEIGHT_KM) / 6378.137);
 
-float unreal_aurora_hash(vec2 p) {
-    p = fract(p * vec2(0.1031, 0.1030));
-    p += dot(p, p.yx + 33.33);
-    return fract((p.x + p.y) * p.x);
+// The geomagnetic pole (80.9 N, 72.8 W; IGRF-14 for 2026) in the globe's frame,
+// whose longitude is mirrored, and two axes across it. The oval lies around it
+// and not around the pole of rotation: overhead in Canada and south of
+// Australia, beyond the horizon in Siberia.
+const vec3 UNREAL_DIPOLE = vec3(0.04677, 0.15109, 0.98741);
+const vec3 UNREAL_DIPOLE_X = normalize(vec3(UNREAL_DIPOLE.z, 0.0, -UNREAL_DIPOLE.x));
+const vec3 UNREAL_DIPOLE_Y = cross(UNREAL_DIPOLE, UNREAL_DIPOLE_X);
+const float UNREAL_AURORA_REACH = 0.49;    // the furthest from the magnetic pole it comes, in sine
+const float UNREAL_AURORA_ARC = 0.030;     // from one arc to the next: 190 km
+const float UNREAL_AURORA_SHEET = 0.030;   // an arc's half width, of that: 6 km
+const vec3 UNREAL_AURORA_GREEN = vec3(0.24, 1.0, 0.20);
+const vec3 UNREAL_AURORA_RED = vec3(1.0, 0.13, 0.12);
+const vec3 UNREAL_AURORA_FRINGE = vec3(1.0, 0.30, 0.85);
+
+// In whole numbers: both cells at a corner must get the same value, and a
+// `fract` of a large product, rounded two ways, drew lines up the curtains.
+float unreal_aurora_hash(ivec2 p) {
+    uint h = uint(p.x) * 0x9E3779B1u + uint(p.y) * 0x85EBCA77u;
+    h = (h ^ (h >> 15)) * 0x2C1B3C6Du;
+    return float((h ^ (h >> 13)) >> 8) * (1.0 / 16777216.0);
 }
 
 float unreal_aurora_vnoise(vec2 p) {
-    vec2 i = floor(p);
-    vec2 f = p - i;
+    ivec2 i = ivec2(floor(p));
+    vec2 f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
     float a = unreal_aurora_hash(i);
-    float b = unreal_aurora_hash(i + vec2(1.0, 0.0));
-    float c = unreal_aurora_hash(i + vec2(0.0, 1.0));
-    float d = unreal_aurora_hash(i + vec2(1.0, 1.0));
+    float b = unreal_aurora_hash(i + ivec2(1, 0));
+    float c = unreal_aurora_hash(i + ivec2(0, 1));
+    float d = unreal_aurora_hash(i + ivec2(1, 1));
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
-// Sparse, razor-thin folded auroral curtains striated with fine field-aligned
-// vertical ray pillars (100% procedural — frees 21.3 MiB tiling-noise VRAM).
-float unreal_aurora_curtains(
-    vec3 n, float time_s, mat2 rot1, mat2 rot2, float u_alt, float footprint_km
-) {
-    float hemi = n.z >= 0.0 ? 1.0 : -1.0;
-    vec2 pr1 = rot1 * (n.xy * 2.85) + vec2(0.35 * hemi, -0.22 * hemi);
-    vec2 pr2 = rot2 * (n.xy * 4.60) + vec2(-0.41 * hemi, 0.57 * hemi);
-
-    // Sinuous domain warp producing folded ISS-like auroral arcs.
-    float w1 = unreal_aurora_vnoise(pr1 * 1.45 + vec2(0.0, time_s * 0.010));
-    float w2 = unreal_aurora_vnoise(pr1 * 2.85 - vec2(time_s * 0.009, 0.0) + 4.7);
-    vec2 warp = vec2(w1 - 0.5, w2 - 0.5) * 1.30;
-
-    float f1 = unreal_aurora_vnoise(pr1 * 2.35 + warp);
-    float f2 = unreal_aurora_vnoise(pr2 * 1.75 - warp * 0.65 + 11.3);
-    // Sharp narrow ribbon folds (leaving dark starry sky between curtains like UE5).
-    float r1 = 1.0 - abs(2.0 * f1 - 1.0);
-    float r2 = 1.0 - abs(2.0 * f2 - 1.0);
-    float r1_4 = r1 * r1; r1_4 *= r1_4;
-    float r2_4 = r2 * r2; r2_4 *= r2_4;
-    float ribbon1 = r1_4 * r1_4 * r1_4; // r1^12 — crisp luminous curtain sheet
-    float ribbon2 = r2_4 * r2_4 * r2_4 * r2_4; // r2^16 — secondary fine arc
-    float patch_mask = smoothstep(0.24, 0.70, unreal_aurora_vnoise(pr1 * 1.15 - vec2(time_s * 0.005, 2.3)));
-    float ribbons = smoothstep(0.08, 0.60, max(ribbon1, 0.85 * ribbon2)) * patch_mask;
-    if (ribbons <= 0.001) return 0.0;
-
-    // Fine magnetic-field-aligned vertical ray pillars (strictly independent of
-    // altitude r, faded cleanly with footprint_km to prevent globe aliasing).
-    float fine_w = 1.0 - smoothstep(10.0, 95.0, footprint_km);
-    float ultra_w = 1.0 - smoothstep(4.0, 40.0, footprint_km);
-    vec2 ray_p1 = pr1 * 32.0 + warp * 5.0 + vec2(time_s * 0.04, 0.0);
-    vec2 ray_p2 = pr2 * 56.0 - warp * 4.0 + vec2(0.0, time_s * 0.06);
-    float p1 = unreal_aurora_vnoise(ray_p1);
-    float p2 = unreal_aurora_vnoise(ray_p2);
-    float flutes = mix(1.0, 0.14 + 1.85 * p1 * p1 * sqrt(p1), fine_w)
-                 * mix(1.0, 0.40 + 1.35 * p2 * p2, ultra_w);
-    float contrast = mix(1.10, 1.42, u_alt);
-    return pow(clamp(ribbons * flutes, 0.0, 1.85), contrast);
+// A place over the magnetic poles' plane, in Earth radii: field lines are
+// points there, and both hemispheres show the same aurora.
+vec2 unreal_aurora_place(vec3 n) {
+    return vec2(dot(n, UNREAL_DIPOLE_X), dot(n, UNREAL_DIPOLE_Y));
 }
 
-// Subtle emerald bounce tint for polar night clouds directly beneath the auroral oval.
-vec3 unreal_aurora_cloud_bounce(vec3 n, vec3 sun, float sun_irradiance) {
-    if (abs(n.z) < 0.82) return vec3(0.0);
-    float night_vis = 1.0 - smoothstep(-0.14, -0.02, dot(n, sun));
-    if (night_vis <= 0.0) return vec3(0.0);
-    float pole_sin = length(n.xy);
-    if (pole_sin >= UP_AURORA_OUTER_SIN) return vec3(0.0);
-    float outer = clamp(1.0 - pole_sin / UP_AURORA_OUTER_SIN, 0.0, 1.0);
-    float inner = clamp(1.0 - pole_sin / UP_AURORA_INNER_SIN, 0.0, 1.0);
-    float oval = max(outer * outer * outer - inner * inner * inner, 0.0);
-    return vec3(0.08, 1.0, 0.30) * (oval * night_vis * (PI / UP_SUN_LUX) * sun_irradiance * 0.9);
+// The oval's own centre lies 4 degrees from the magnetic pole toward midnight.
+vec2 unreal_aurora_centre(vec3 sun) {
+    vec2 noon = unreal_aurora_place(sun);
+    return noon * (-0.07 / max(length(noon), 0.2));
 }
 
-void unreal_aurora_march_segment(
-    vec3 camera, vec3 ray, vec3 sun, float seg_t0, float seg_t1, int steps,
-    float jitter, float pixel_angle, float time_s, mat2 rot1, mat2 rot2,
-    inout vec3 accum
-) {
-    if (seg_t1 <= seg_t0 || steps <= 0) return;
-    float dt = (seg_t1 - seg_t0) / float(steps);
-    float step_km = dt * KM_PER_UNIT;
-    for (int i = 0; i < steps; ++i) {
-        float ts = seg_t0 + (float(i) + jitter) * dt;
-        vec3 p = camera + ray * ts;
+// How much of the oval stands over a place `s` from its centre.
+float unreal_aurora_oval(float s, float mu_sun) {
+    return smoothstep(0.42, 0.37, s) * smoothstep(0.26, 0.31, s) * (1.0 - smoothstep(-0.14, -0.02, mu_sun));
+}
+
+// An aurora is a ten-thousandth of a sunlit cloud: a camera over the day side
+// records none, one over the dark side all of it.
+float unreal_aurora_recorded(vec3 camera, vec3 sun) {
+    return 1.0 - smoothstep(-0.10, 0.08, dot(camera, sun) * inversesqrt(dot(camera, camera)));
+}
+
+// The arcs are where this is a whole number: circles around the oval's centre
+// that swell over 900 km and fold over 400. With it, how much it changes when
+// the place moves by `go`. `away` is the place from the centre, `s` its length.
+vec2 unreal_aurora_sheets(vec2 q, vec2 go, vec2 away, float s, float time) {
+    const vec2 SWELL = vec2(31.0, 19.0), SWELL_BY = vec2(-17.0, 41.0);
+    const vec2 FOLD = vec2(-58.0, 83.0), FOLD_BY = vec2(67.0, 35.0);
+    float swell_by = dot(q, SWELL_BY) + 0.0021 * time;
+    float fold_by = dot(q, FOLD_BY) - 0.0047 * time;
+    float swell = dot(q, SWELL) + 0.0013 * time + 0.9 * sin(swell_by);
+    float fold = dot(q, FOLD) + 0.0037 * time + 0.8 * sin(fold_by);
+    return vec2((s - 0.34) * (1.0 / UNREAL_AURORA_ARC) + 0.50 * sin(swell) + 0.17 * sin(fold),
+        dot(away, go) / (max(s, 0.01) * UNREAL_AURORA_ARC)
+            + 0.50 * cos(swell) * (dot(go, SWELL) + 0.9 * cos(swell_by) * dot(go, SWELL_BY))
+            + 0.17 * cos(fold) * (dot(go, FOLD) + 0.8 * cos(fold_by) * dot(go, FOLD_BY)));
+}
+
+// What the oval gives off between its arcs, per kilometre: green in patches,
+// low down, and the red haze of the thin air above.
+vec3 unreal_aurora_haze(vec2 q, float km, float time) {
+    float patches = 0.5 + 0.5 * sin(dot(q, vec2(39.0, -53.0)) + 1.6 * sin(dot(q, vec2(71.0, 44.0)) + 0.003 * time));
+    float up = (km - 225.0) * (1.0 / 75.0);
+    return UNREAL_AURORA_GREEN * (0.018 * patches * patches * smoothstep(98.0, 112.0, km) * exp(-max(km - 112.0, 0.0) * (1.0 / 28.0)))
+        + UNREAL_AURORA_RED * (0.0013 * exp(-up * up));
+}
+
+// A sheet of light, (1 - u*u)^2 bright at u half widths from its middle, seen
+// over the way from `a` to `b`: how bright on average, and how far along that
+// way the middle of its light lies. (Read at a guess of that middle instead,
+// the curtains' rays had rungs like a ladder's.)
+vec2 unreal_aurora_across(float a, float b) {
+    float way = b - a;
+    if (abs(way) < 0.02) {
+        float dim = 1.0 - min(0.25 * (a + b) * (a + b), 1.0);
+        return vec2(dim * dim, 0.5);
+    }
+    vec2 u = clamp(vec2(a, b), -1.0, 1.0);
+    vec2 u2 = u * u;
+    vec2 light = u * (1.0 - u2 * (2.0 / 3.0 - 0.2 * u2));
+    vec2 rim = 1.0 - u2;
+    vec2 moment = rim * rim * rim * (-1.0 / 6.0);
+    float seen = light.y - light.x;
+    float middle = (moment.y - moment.x) / (abs(seen) > 1.0e-9 ? seen : 1.0);
+    return vec2(seen / way, clamp((middle - a) / way, 0.0, 1.0));
+}
+
+// What a sheet gives off per kilometre at `foot`, `km` up. `sheet` tells the
+// arcs apart, `along_km` is how much ground in it the reading stands for.
+vec3 unreal_aurora_light(vec2 foot, float km, float sheet, float along_km, float time) {
+    // Rays, 25 and 7 km apart, along the field and so the same at every height.
+    // A reading that stands for several of them takes their mean.
+    float wide = mix(0.55, unreal_aurora_vnoise(foot * (6371.0 / 25.0) + vec2(0.05 * time, 0.0)), 1.0 - smoothstep(12.0, 50.0, along_km));
+    float fine = mix(0.55, unreal_aurora_vnoise(foot * (6371.0 / 7.0) + vec2(0.0, 0.11 * time)), 1.0 - smoothstep(4.0, 20.0, along_km));
+    float rays = (0.25 + 2.5 * wide * wide) * (0.5 + 1.7 * fine * fine);
+    // An arc is bright for some hundred kilometres and faint for the next.
+    float piece = 0.5 + 0.5 * sin(dot(foot, vec2(23.0, -31.0)) + 2.4 * sheet + 1.5 * sin(dot(foot, vec2(47.0, 29.0)) + 0.002 * time));
+    piece = 0.06 + smoothstep(0.15, 0.9, piece);
+    float green = smoothstep(97.5, 104.0, km) * exp(-max(km - 107.0, 0.0) / (14.0 + 26.0 * wide));
+    float edge = (km - 100.0) * (1.0 / 3.5);
+    float top = smoothstep(130.0, 190.0, km) * exp(-max(km - 200.0, 0.0) * (1.0 / 45.0));
+    return piece * (UNREAL_AURORA_GREEN * (green * rays)
+        + UNREAL_AURORA_FRINGE * (0.25 * exp(-edge * edge) * piece * rays)
+        + UNREAL_AURORA_RED * (0.03 * top * mix(1.0, rays, 0.5)));
+}
+
+// Cuts `from` to `to` down to what lies over the ovals: inside the cones around
+// the magnetic axis, where `cone.x t^2 + 2 cone.y t + cone.z` is above zero.
+bool unreal_aurora_cut(vec3 cone, inout float from, inout float to) {
+    bool from_in = (cone.x * from + 2.0 * cone.y) * from + cone.z > 0.0;
+    bool to_in = (cone.x * to + 2.0 * cone.y) * to + cone.z > 0.0;
+    if (!(from_in && to_in)) {
+        float root = cone.y * cone.y - cone.x * cone.z;
+        if (root <= 0.0 || abs(cone.x) < 1.0e-6) return from_in || to_in;
+        root = sqrt(root);
+        vec2 at = vec2(-cone.y - root, root - cone.y) / cone.x;
+        at = vec2(min(at.x, at.y), max(at.x, at.y));
+        float first = at.x > from ? at.x : at.y;
+        float last = at.y < to ? at.y : at.x;
+        if ((!from_in && first < from) || (!to_in && last > to)) return false;
+        if (!from_in) from = first;
+        if (!to_in) to = last;
+    }
+    return to - from > 1.0e-5;
+}
+
+// The arcs at a point of the ray: the sheets' function there, its slope along
+// the ray, and the phase of a curtain's own curls, 120 km long.
+vec3 unreal_aurora_arcs(vec3 camera, vec3 ray, vec2 ray_place, vec2 centre, float t, float time) {
+    vec3 p = camera + ray * t;
+    float r = length(p);
+    vec3 n = p / r;
+    vec2 q = unreal_aurora_place(n);
+    vec2 away = q - centre;
+    return vec3(unreal_aurora_sheets(q, (ray_place - q * dot(n, ray)) / r, away, length(away), time),
+        dot(q, vec2(310.0, 150.0)) + 0.012 * time);
+}
+
+// The curtains and the haze along `ray` from `from` to `to`, two points of the
+// shell with no hole in it between them. `rising`: the ray climbs on the way.
+vec3 unreal_aurora_stretch(vec3 camera, vec3 ray, vec3 sun, vec2 centre, vec3 cone, float from, float to, bool rising, float pixel_angle, float time) {
+    if (to - from <= 1.0e-5 || !unreal_aurora_cut(cone, from, to)) return vec3(0.0);
+    vec3 first = camera + ray * from;
+    vec3 end = camera + ray * to;
+    // Between two sunlit ends all is sunlit.
+    if (min(dot(first, sun), dot(end, sun)) > 0.0) return vec3(0.0);
+    // Short steps low down, where the curtains have their edge and most of
+    // their light, and three times as long ones at the top.
+    const int PARTS = 7;
+    const float LOWEST = 0.5;
+    float span = to - from;
+    float climb = abs(length(end) - length(first));
+    int steps = int(clamp(ceil(max(span * (KM_PER_UNIT / 85.0), climb * (KM_PER_UNIT / 20.0))), 1.0, 20.0));
+    vec2 ray_place = unreal_aurora_place(ray);
+    vec3 light = vec3(0.0);
+    vec3 last_haze = vec3(0.0);
+    vec3 last_arcs = vec3(0.0);
+    float last_oval = 0.0;
+    float last_t = 0.0;
+    bool last_known = false;
+    for (int i = 0; i <= steps; ++i) {
+        float t = float(rising ? i : steps - i) / float(steps);
+        t *= LOWEST + (1.0 - LOWEST) * t;
+        t = rising ? from + span * t : to - span * t;
+        vec3 p = camera + ray * t;
         float r = length(p);
         vec3 n = p / r;
-        float pole_sin = length(n.xy);
-        if (pole_sin >= UP_AURORA_OUTER_SIN) continue;
-
-        float outer = clamp(1.0 - pole_sin / UP_AURORA_OUTER_SIN, 0.0, 1.0);
-        float inner = clamp(1.0 - pole_sin / UP_AURORA_INNER_SIN, 0.0, 1.0);
-        float oval = max(outer * outer * outer - inner * inner * inner, 0.0);
-        if (oval < 0.005) continue;
-
-        float night_vis = 1.0 - smoothstep(-0.14, -0.02, dot(n, sun));
-        if (night_vis <= 0.0) continue;
-
-        float h = (r - surface_radius) * KM_PER_UNIT;
-        float u = clamp((h - UP_AURORA_BOTTOM_KM) / UP_AURORA_HEIGHT_KM, 0.0, 1.0);
-        float footprint_km = max(ts * pixel_angle * KM_PER_UNIT, step_km * 0.25);
-        float density = unreal_aurora_curtains(n, time_s, rot1, rot2, u, footprint_km);
-        if (density < 0.001) continue;
-
-        // Physical emission spectrum: crisp lower N2+ pink/magenta fringe (98-112 km)
-        // on bright curtain edges -> electric 557.7 nm emerald core -> 630 nm ruby tips.
-        float lower_boost = mix(1.95, 1.0, smoothstep(0.08, 0.24, u));
-        float pink_fringe = (1.0 - smoothstep(0.02, 0.11, u)) * smoothstep(0.35, 1.0, density);
-        vec3 base_col = mix(vec3(0.02, 5.4, 0.20), vec3(2.9, 0.30, 0.95), pink_fringe * 0.48);
-        vec3 mid_col = mix(base_col, vec3(2.2, 1.8, 0.22), smoothstep(0.32, 0.68, u));
-        vec3 col = mix(mid_col, vec3(2.8, 0.24, 0.52), smoothstep(0.65, 1.0, u)) * lower_boost;
-        float v_alpha = smoothstep(0.0, 0.055, u) * pow(max(1.0 - u, 0.0), 0.92);
-
-        accum += col * (density * oval * v_alpha * night_vis * (step_km / UP_AURORA_HEIGHT_KM));
+        vec2 q = unreal_aurora_place(n);
+        float oval = unreal_aurora_oval(length(q - centre), dot(n, sun));
+        vec3 haze = oval > 0.0 ? oval * unreal_aurora_haze(q, (r - surface_radius) * KM_PER_UNIT, time) : vec3(0.0);
+        bool known = i > 0 && oval + last_oval > 0.002;
+        vec3 arcs = last_arcs;
+        if (known) {
+            float dt = t - last_t;
+            float part_km = dt * KM_PER_UNIT * (1.0 / float(PARTS));
+            light += (0.5 * float(PARTS) * part_km) * (haze + last_haze);
+            if (!last_known) last_arcs = unreal_aurora_arcs(camera, ray, ray_place, centre, last_t, time);
+            arcs = unreal_aurora_arcs(camera, ray, ray_place, centre, t, time);
+            // Along the step the function is the cubic through both ends. Each
+            // part of it that meets an arc is read once, at the middle of the
+            // light in it. A pixel wider than the sheet spreads that light.
+            float pixel_km = t * pixel_angle * KM_PER_UNIT;
+            float width = 1.66 * sqrt(UNREAL_AURORA_SHEET * UNREAL_AURORA_SHEET + pixel_km * pixel_km * 1.4e-5);
+            vec2 slope = vec2(last_arcs.y, arcs.y) * dt;
+            // (How far it can come: the ends, the cubic's bulge, the curls.)
+            float slack = 0.085 + width + (4.0 / 27.0) * (abs(slope.x - arcs.x + last_arcs.x) + abs(slope.y - arcs.x + last_arcs.x));
+            bool meets = ceil(min(arcs.x, last_arcs.x) - slack) <= max(arcs.x, last_arcs.x) + slack;
+            float flat_part_km = part_km * sqrt(max(1.0 - dot(n, ray) * dot(n, ray), 0.0));
+            float before = last_arcs.x + 0.085 * sin(last_arcs.z);
+            for (int part = 1; meets && part <= PARTS; ++part) {
+                float x = float(part) * (1.0 / float(PARTS));
+                float after = mix(last_arcs.x, arcs.x, x * x * (3.0 - 2.0 * x))
+                    + x * (1.0 - x) * ((1.0 - x) * slope.x - x * slope.y) + 0.085 * sin(mix(last_arcs.z, arcs.z, x));
+                float arc = round(0.5 * (before + after));
+                vec2 lit = unreal_aurora_across((before - arc) / width, (after - arc) / width);
+                if (lit.x > 1.0e-3) {
+                    float at = x - (1.0 - lit.y) * (1.0 / float(PARTS));
+                    vec3 c = camera + ray * mix(last_t, t, at);
+                    float r_c = length(c);
+                    float along_km = max(pixel_km, flat_part_km * min(1.0, width / max(abs(after - before), 1.0e-4)));
+                    light += (lit.x * part_km * (1.66 * UNREAL_AURORA_SHEET) / width * mix(last_oval, oval, at))
+                        * unreal_aurora_light(unreal_aurora_place(c / r_c), (r_c - surface_radius) * KM_PER_UNIT, mix(last_arcs.x, arcs.x, at), along_km, time);
+                }
+                before = after;
+            }
+        }
+        last_haze = haze;
+        last_arcs = arcs;
+        last_oval = oval;
+        last_t = t;
+        last_known = known;
     }
+    return light;
 }
 
-// Volumetric march strictly within the [98..321 km] auroral shell (zero wasted steps
-// inside the empty 0..98 km inner cavity).
-vec3 unreal_aurora_emission(vec3 camera, vec3 ray, vec3 sun, float surface_hit, float sun_irradiance) {
+// The green an aurora overhead casts on the clouds under it.
+vec3 unreal_aurora_cloud_bounce(vec3 n, vec3 sun, float sun_irradiance) {
+    vec2 q = unreal_aurora_place(n);
+    if (dot(q, q) > UNREAL_AURORA_REACH * UNREAL_AURORA_REACH) return vec3(0.0);
+    return UNREAL_AURORA_GREEN * (0.10 * unreal_aurora_oval(length(q - unreal_aurora_centre(sun)), dot(n, sun))
+        * (PI / UP_SUN_LUX) * sun_irradiance);
+}
+
+// The aurora along `ray`, in two parts: up to the point where the ray is lowest,
+// and from there on, which the Earth hides from the rays that meet it.
+void unreal_aurora_layers(vec3 camera, vec3 ray, vec3 sun, float pixel_angle, out vec3 front, out vec3 behind) {
+    front = behind = vec3(0.0);
     float b = dot(camera, ray);
     float cam2 = dot(camera, camera);
     float disc_top = b * b - (cam2 - UNREAL_AURORA_TOP_R * UNREAL_AURORA_TOP_R);
-    if (disc_top <= 0.0) return vec3(0.0);
+    if (disc_top <= 0.0) return;
     float root_top = sqrt(disc_top);
     float t0 = max(-b - root_top, 0.0);
     float t1 = -b + root_top;
-    if (surface_hit > 0.0) t1 = min(t1, surface_hit);
-    if (t1 <= t0) return vec3(0.0);
+    if (t1 <= t0) return;
 
-    // Fast latitude + day-side early-out (skips 100% of mid-latitudes AND sunlit poles).
-    vec3 p0 = normalize(camera + ray * t0);
-    vec3 p1 = normalize(camera + ray * t1);
-    vec3 pm = normalize(camera + ray * (0.5 * (t0 + t1)));
-    if (max(max(abs(p0.z), abs(p1.z)), abs(pm.z)) < 0.72) return vec3(0.0);
-    if (min(min(dot(p0, sun), dot(p1, sun)), dot(pm, sun)) > 0.04) return vec3(0.0);
+    // The oval lies within a cone around the magnetic axis (see the cut).
+    float camera_up = dot(camera, UNREAL_DIPOLE);
+    float ray_up = dot(ray, UNREAL_DIPOLE);
+    const float RIM = 1.0 - UNREAL_AURORA_REACH * UNREAL_AURORA_REACH;
+    vec3 cone = vec3(ray_up * ray_up - RIM, camera_up * ray_up - RIM * b, camera_up * camera_up - RIM * cam2);
 
-    // Intersect the inner 98 km shell so every march step lands inside [98..321 km].
-    float disc_bot = b * b - (cam2 - UNREAL_AURORA_BOT_R * UNREAL_AURORA_BOT_R);
-    float seg1_a = t0, seg1_b = t1;
-    float seg2_a = 0.0, seg2_b = 0.0;
-    if (disc_bot > 0.0) {
-        float root_bot = sqrt(disc_bot);
-        float tb0 = -b - root_bot;
-        float tb1 = -b + root_bot;
-        if (surface_hit > 0.0) {
-            seg1_b = min(t1, max(tb0, t0));
-        } else {
-            seg1_b = min(t1, max(tb0, t0));
-            seg2_a = max(t0, tb1);
-            seg2_b = t1;
-        }
+    // The shell's hole, 98 km up, splits the ray at its lowest point; a ray
+    // that passes over the hole is split there too, so nothing jumps.
+    float hole = sqrt(max(b * b - (cam2 - UNREAL_AURORA_BOT_R * UNREAL_AURORA_BOT_R), 0.0));
+    float time = frame.celestial_state.w;
+    vec2 centre = unreal_aurora_centre(sun);
+    front = unreal_aurora_stretch(camera, ray, sun, centre, cone, t0, min(t1, -b - hole), false, pixel_angle, time);
+    // (A little way below the limb too: the picture reads between pixels.)
+    float low = surface_radius + 3.0 * pixel_angle * min(b, 0.0);
+    if (b >= 0.0 || b * b <= cam2 - low * low) {
+        behind = unreal_aurora_stretch(camera, ray, sun, centre, cone, max(t0, -b + hole), t1, true, pixel_angle, time);
     }
-    float len1 = max(seg1_b - seg1_a, 0.0);
-    float len2 = max(seg2_b - seg2_a, 0.0);
-    float total_km = (len1 + len2) * KM_PER_UNIT;
-    if (total_km <= 0.5) return vec3(0.0);
+}
 
-    // Hoist frame-uniform curtain rotations once per pixel (instead of per step).
-    float time_s = frame.celestial_state.w;
-    float t1a = time_s * 0.007;
-    float t2a = time_s * -0.0045;
-    float c1 = cos(t1a), s1 = sin(t1a);
-    float c2 = cos(t2a), s2 = sin(t2a);
-    mat2 rot1 = mat2(c1, -s1, s1, c1);
-    mat2 rot2 = mat2(c2, -s2, s2, c2);
-
-    vec2 quad = floor(gl_FragCoord.xy * 0.5);
-    vec2 corner = gl_FragCoord.xy - 2.0 * quad - 0.5;
-    float jitter = fract(52.9829189 * fract(dot(quad, vec2(0.06711056, 0.00583715)))
-        + 0.5 * corner.x + 0.25 * corner.y);
-    float pixel_angle = 2.0 * frame.projection_tangents.y / frame.canvas_rect.w;
-
-    int total_steps = int(clamp(ceil(total_km / 30.0), 8.0, 20.0));
-    int steps1 = len2 > 0.0 ? max(int(round(float(total_steps) * (len1 / (len1 + len2)))), 4) : total_steps;
-    int steps2 = len2 > 0.0 ? max(total_steps - steps1, 4) : 0;
-
-    vec3 accum = vec3(0.0);
-    unreal_aurora_march_segment(camera, ray, sun, seg1_a, seg1_b, steps1, jitter, pixel_angle, time_s, rot1, rot2, accum);
-    if (steps2 > 0) {
-        unreal_aurora_march_segment(camera, ray, sun, seg2_a, seg2_b, steps2, jitter, pixel_angle, time_s, rot1, rot2, accum);
-    }
-    vec3 rad = accum * (UP_AURORA_BRIGHTNESS * 0.34 * (PI / UP_SUN_LUX) * sun_irradiance);
-    float rad_y = dot(rad, vec3(0.2126, 0.7152, 0.0722));
-    return rad / (1.0 + 0.18 * rad_y);
+// The layers' light as the picture shows it.
+vec3 unreal_aurora_radiance(vec3 light, vec3 camera, vec3 sun, float sun_irradiance) {
+    light *= unreal_aurora_recorded(camera, sun) * UP_AURORA_BRIGHTNESS * 0.011 * (PI / UP_SUN_LUX) * sun_irradiance;
+    return light / (1.0 + 0.18 * dot(light, vec3(0.2126, 0.7152, 0.0722)));
 }
 
 #endif

@@ -35,6 +35,21 @@ pub(super) fn request(socket: &Path, command: &str) -> Option<Value> {
     serde_json::from_slice(&reply).ok()
 }
 
+/// Bits a colour channel each monitor is driven with, by name; empty when
+/// nobody says.
+pub(super) fn colour_depths() -> Vec<(String, u32)> {
+    socket_path().and_then(|socket| request(&socket, "j/monitors")).map_or_else(Vec::new, |monitors| depths(&monitors))
+}
+
+fn depths(monitors: &Value) -> Vec<(String, u32)> {
+    monitors.as_array().into_iter().flatten().filter_map(|monitor| {
+        let name = monitor.get("name")?.as_str()?;
+        // A DRM format's name: XRGB8888, XBGR2101010, XBGR16161616F...
+        let format = monitor.get("currentFormat")?.as_str()?;
+        Some((name.to_owned(), if format.contains("2101010") { 10 } else if format.contains("16161616") { 16 } else { 8 }))
+    }).collect()
+}
+
 /// The event socket of the same instance: a line `name>>data` per event.
 fn event_socket_path() -> Option<PathBuf> {
     socket_path().map(|path| path.with_file_name(".socket2.sock"))
@@ -82,7 +97,18 @@ pub(super) fn watch_events(changed: impl Fn() -> bool + Send + 'static) -> bool 
 
 #[cfg(test)]
 mod tests {
-    use super::changes_what_shows;
+    use super::{changes_what_shows, depths};
+
+    #[test]
+    fn the_monitors_say_how_deep_their_colour_is() {
+        let monitors = serde_json::json!([
+            { "name": "HDMI-A-2", "currentFormat": "XBGR2101010" },
+            { "name": "DP-1", "currentFormat": "XRGB8888" },
+            { "name": "HEADLESS-1" },
+        ]);
+        assert_eq!(depths(&monitors), [("HDMI-A-2".to_owned(), 10), ("DP-1".to_owned(), 8)]);
+        assert!(depths(&serde_json::Value::Null).is_empty());
+    }
 
     #[test]
     fn only_events_that_can_uncover_the_wallpaper_wake_it() {

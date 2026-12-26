@@ -227,6 +227,8 @@ pub struct PreviewTexture {
     height: u32,
     payload_bytes: u64,
     equirectangular: bool,
+    /// The polar map of today's snow and ice (`ground_today::WHITE_LAYOUT`).
+    pub polar: bool,
     block_format: Option<BlockFormat>,
     mips: Vec<StarPanoramaMip>,
 }
@@ -783,6 +785,7 @@ pub(crate) fn load_preview_texture(
         height: metadata.height,
         payload_bytes: metadata.payload_bytes,
         equirectangular: metadata.layout.as_deref() == Some("equirectangular"),
+        polar: metadata.layout.as_deref() == Some(crate::ground_today::WHITE_LAYOUT),
         block_format: BlockFormat::parse(&metadata.pixel_format),
         mips,
     })
@@ -815,7 +818,7 @@ fn validate_metadata(
         path: path.to_owned(),
     };
     let block_format = BlockFormat::parse(&metadata.pixel_format);
-    if metadata.layout.as_deref().is_some_and(|layout| layout != "equirectangular")
+    if metadata.layout.as_deref().is_some_and(|layout| !["equirectangular", crate::ground_today::WHITE_LAYOUT].contains(&layout))
         || metadata.schema_version != SIDECAR_SCHEMA_VERSION
         || metadata.asset != "earth_native_preview_texture"
         || (metadata.pixel_format != "bgra8" && block_format.is_none())
@@ -830,7 +833,7 @@ fn validate_metadata(
     }
     if let Some(format) = block_format {
         // The 5x5 page remap in map_canonical_payload works on raw texels only.
-        if metadata.layout.as_deref() != Some("equirectangular") {
+        if metadata.layout.is_none() {
             return Err(unsupported());
         }
         return validate_block_mips(metadata, format).ok_or_else(unsupported);
