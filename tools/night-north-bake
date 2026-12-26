@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""Give the far north its city lights back in the static virtual texture.
+
+The annual VIIRS-like product behind the night layer (tools/night-viirs-bake)
+is nearly empty north of 56 N, where summer nights are never dark: 0.5 % of
+the light of St Petersburg, 1 % of Oslo's and Helsinki's, none of Bergen,
+Tallinn, Reykjavik, Murmansk or Norilsk. NASA's Black Marble (VNP46 family,
+NOAA-20 VIIRS, clouds filled in, moonlight and the angle of view taken out)
+has them, as daily pictures through GIBS: this takes the median of a few
+autumn days between the light nights and the snow.
+
+The pictures end at 38.2 nW cm-2 sr-1 and read a little higher than the annual
+product. SEEN and HELD are the medians of both where both have the light (48 to
+54 N, 14 700 texels at the pictures' end): that is the scale, and a city's
+heart, all one white in the pictures, takes what the product holds as deep
+inside such a white patch. Only light that the old map lacks is added, by the
+ratio of the two within 12 km, and moved onto the buildings as everywhere else
+(settle_band). Tiles without new light keep their bytes.
+
+Usage: night-north-bake --static-vt OLD/earth-static.earthvt
+                        --tail OLD/night-tail.bc4 --out DIR [--work DIR]
+                        --radiance WORK/night-mip0.f32 (of night-viirs-bake)
+                        --settlements built-131072.f16
+                        [--days 2026-09-26,...] [--jobs 8]
+       night-north-bake --self-test
+Writes earth-static.earthvt (a copy with the night tiles changed; a reflink
+where the file system has them) and night-tail.bc4(.json) to --out. Downloads
+about 23 MB a day. Needs numpy and pillow; 4 GB of --work, a few minutes.
+"""
+import argparse, importlib.machinery, importlib.util, json, os, re, struct, subprocess, sys, time, urllib.request, warnings, zlib
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from pathlib import Path
+import numpy as np
+
+sys.dont_write_bytecode = True
+_loader = importlib.machinery.SourceFileLoader("night_viirs_bake", str(Path(__file__).resolve().parent / "night-viirs-bake"))
+bake = importlib.util.module_from_spec(importlib.util.spec_from_loader(_loader.name, _loader))
+_loader.exec_module(bake)
+WIDTH, HEIGHT, TILE, log = bake.WIDTH, bake.HEIGHT, bake.TILE, bake.log
+
+GIBS = "https://gibs.earthdata.nasa.gov"
+LAYER = "VIIRS_NOAA20_GapFilled_BRDF_Corrected_DayNightBand_Radiance"
+SCALE = "VIIRS_DayNightBand_At_Sensor_Radiance"         # the colour map of all these layers
+DAYS = "2026-09-26,2026-10-05,2026-10-14,2026-10-23,2026-11-01"
+PX, SPAN, COLS = 512, 2.25, 160         # GIBS tiles of the 500 m level, in degrees
+GIBS_ROWS = range(5, 19)                # 78.75 to 47.25 N
+TOP, END = 7 * TILE, 32 * TILE          # rows of the 65536 x 32768 grid: 80.2 to 45 N
+FADE = (53.0, 55.0)                     # the old map alone south of the first, degrees
+SEEN = (0.0, 1.5, 3.0, 6.0, 12.0, 20.0, 28.0, 35.0, 38.2)
+HELD = (0.0, 1.6, 2.7, 4.5, 8.5, 15.0, 21.6, 29.4, 36.0)
+CLIPPED = 37.9
+DEEP_STOPS = 1.1                        # from the rim of a clipped patch to its middle
+KM_ROW = 20037.5 / HEIGHT
+CELL = 16                               # texels a side of a cell of the comparison
+HALO = 54 + 26                          # settle_band's nested blurs, and the patch depth's
+
+def latitude(row):
+    return 90.0 - row * (180.0 / HEIGHT)
+
+def smoothstep(a, b, x):
+    x = np.clip((x - a) / (b - a), 0.0, 1.0)
+    return x * x * (3.0 - 2.0 * x)
+
+def blur(x, sigma_y, sigma_x):
+    """Separable Gaussian, edges repeated; sigma_x may differ from row to row."""
+    k, r = bake.gaussian_kernel(sigma_y)
+    pad = np.concatenate([x[:1].repeat(r, 0), x, x[-1:].repeat(r, 0)], 0)
+    y = sum(w * pad[i:i + x.shape[0]] for i, w in enumerate(k))
+    out = np.empty_like(y)
+    widths = np.broadcast_to(np.asarray(sigma_x, np.float32), (x.shape[0],))
+    for start in range(0, len(widths), 32):
+        k, r = bake.gaussian_kernel(float(widths[start:start + 32].mean()))
+        rows = np.pad(y[start:start + 32], ((0, 0), (r, r)), mode="edge")
+        out[start:start + 32] = sum(w * rows[:, i:i + x.shape[1]] for i, w in enumerate(k))
+    return out
+
+def calibrated(v, km_col):
+    """The pictures' light on the annual product's scale (nW), v (H, W) with
+    columns km_col wide."""
+    held = np.interp(v, SEEN, HELD).astype(np.float32)
+    clipped = v > CLIPPED
+    if clipped.any():
+        deep = blur(clipped.astype(np.float32), 1.5 / KM_ROW, 1.5 / km_col)
+        held = np.where(clipped, HELD[-1] * np.exp2(DEEP_STOPS * deep), held)
+    return held
+
+def without_speckle(v, built, km_col):
+    """Faint light with nothing built within a few km is snow and airglow."""
+    town = blur(built, 2.0 / KM_ROW, 2.0 / km_col)
+    return v * np.maximum(smoothstep(1.0, 2.0, v), smoothstep(0.0005, 0.002, town))
+
+# ---------------------------------------------------------------- the pictures
+def fetch(url, limit):
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "tile-fetch"}), timeout=40) as reply:
+                data = reply.read(limit + 1)
+            if len(data) > limit:
+                raise ValueError("too long")
+            return data
+        except Exception as error:
+            last = error
+            time.sleep(1.0 + 2.0 * attempt)
+    raise SystemExit(f"{url}: {last}")
+
+def colour_scale(xml):
+    """GIBS colour map -> {rgb: radiance}, the middle of each step (the last
+    is open: its lower end)."""
+    scale = {}
+    for entry in re.findall(r"<ColorMapEntry ([^>]*)/>", xml):
+        a = dict(re.findall(r'(\w+)="([^"]*)"', entry))
+        if a.get("nodata") == "true" or a.get("transparent") == "true" or "value" not in a:
+            continue
+        low, high = (float(x) for x in a["value"].strip("[]()").split(","))
+        scale[tuple(int(x) for x in a["rgb"].split(","))] = low if high > 1.0e5 else 0.5 * (low + high)
+    return scale
+
+def picture(path, scale):
+    """A tile in nW, NaN where nothing was seen."""
+    from PIL import Image
+    with Image.open(path) as image:
+        if image.mode != "P" or image.size != (PX, PX):
+            raise SystemExit(f"{path}: {image.mode} {image.size}")
+        colours, at = image.getpalette(), np.asarray(image)
+        clear = image.info.get("transparency", b"")
+    clear = bytes([255] * clear + [0]) if isinstance(clear, int) else clear
+    value = np.full(256, np.nan, np.float32)
+    for i in range(len(colours) // 3):
+        if i >= len(clear) or clear[i]:
+            value[i] = scale.get(tuple(colours[3 * i:3 * i + 3]), np.nan)
+    return value[at]
+
+def lived_in(built):
+    """The GIBS tiles with buildings in them."""
+    tiles = []
+    for row in GIBS_ROWS:
+        a, b = (int(r * SPAN / 180.0 * HEIGHT) - TOP for r in (row, row + 1))
+        band = np.asarray(built[max(a, 0):b:2], np.float32)
+        for col in range(COLS):
+            across = WIDTH / COLS
+            if (band[:, int(col * across):int((col + 1) * across):2] > 0.02).sum() > 3:
+                tiles.append((row, col))
+    return tiles
+
+def download(tiles, days, folder):
+    scale = folder / "scale.xml"
+    if not scale.exists():
+        scale.write_bytes(fetch(f"{GIBS}/colormaps/v1.3/{SCALE}.xml", 1_000_000))
+    jobs = [(day, row, col) for day in days for row, col in tiles]
+    def one(job):
+        day, row, col = job
+        path = folder / day / f"{row}_{col}.png"
+        if path.exists():
+            return 0
+        data = fetch(f"{GIBS}/wmts/epsg4326/best/{LAYER}/default/{day}/500m/7/{row}/{col}.png", 2_000_000)
+        if data[:4] != b"\x89PNG":
+            raise SystemExit(f"{path.name} of {day} is no picture")
+        partial = path.with_suffix(".part")
+        partial.write_bytes(data)
+        os.replace(partial, path)
+        return len(data)
+    for day in days:
+        (folder / day).mkdir(parents=True, exist_ok=True)
+    with ThreadPoolExecutor(12) as pool:
+        got = sum(pool.map(one, jobs))
+    log(f"pictures: {len(jobs)} of {len(days)} days, {got / 1e6:.0f} MB fetched")
+    steps = colour_scale(scale.read_text(errors="replace"))
+    if len(steps) < 100:
+        raise SystemExit(f"{scale} is no colour map of GIBS")
+    return steps
+
+# ---------------------------------------------------------------- the grid
+def median_band(job):
+    """Rows [start, start + TILE) of the grid from the pictures' median."""
+    start, folder, days, scale, tiles, out = job
+    edges = (90.0 - latitude(np.arange(start, start + TILE + 1))) / SPAN * PX      # in rows of the pictures
+    first, last = int(edges[0] // PX), int(np.ceil(edges[-1] / PX))
+    seen = np.zeros((2, (last - first) * PX, WIDTH), np.float32)
+    columns = np.arange(WIDTH + 1) * (COLS * PX / WIDTH)
+    for row in range(first, last):
+        strip = np.full((PX, COLS * PX), np.nan, np.float32)
+        for r, col in tiles:
+            if r == row:
+                views = np.stack([picture(folder / day / f"{row}_{col}.png", scale) for day in days])
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    strip[:, col * PX:(col + 1) * PX] = np.nanmedian(views, 0)
+        known = ~np.isnan(strip)
+        if known.any():
+            at = np.s_[(row - first) * PX:(row - first + 1) * PX]
+            seen[0, at] = bake.area_resample_axis(np.where(known, strip, 0.0), columns, 1)
+            seen[1, at] = bake.area_resample_axis(known, columns, 1)
+    light, known = (bake.area_resample_axis(s, edges - first * PX, 0) for s in seen)
+    band = np.where(known > 0.3, light / np.maximum(known, 1e-6), 0.0)
+    np.load(out, mmap_mode="r+")[start - TOP:start - TOP + TILE] = band
+    return start
+
+def cells(x):
+    """The mean of every CELL x CELL texels."""
+    h, w = x.shape
+    return x.reshape(h // CELL, CELL, w // CELL, CELL).mean((1, 3))
+
+def missing(old, new):
+    """How much of the pictures' light to add, per cell: all of it where the old map
+    holds less than half of what they have within 12 km, none from 0.85 up."""
+    lat = latitude(TOP + (np.arange(old.shape[0]) + 0.5) * CELL)
+    across = 12.0 / (CELL * KM_ROW * np.cos(np.radians(lat)))
+    here, there = (blur(np.pad(x, ((0, 0), (64, 64)), mode="wrap"), 12.0 / (CELL * KM_ROW), across)[:, 64:-64] for x in (old, new))
+    share = 1.0 - smoothstep(0.5, 0.85, here / np.maximum(there, 1e-6))
+    return (share * (there > 1e-4) * smoothstep(*FADE, lat)[:, None]).astype(np.float32)
+
+def between(grid, rows, cols):
+    """`grid` of cells read at texels, smoothly between cells."""
+    y = np.clip((rows + 0.5) / CELL - 0.5, 0, grid.shape[0] - 1)
+    x = np.mod((cols + 0.5) / CELL - 0.5, grid.shape[1])
+    y0, x0 = np.minimum(y.astype(int), grid.shape[0] - 2), x.astype(int)
+    fy, fx = (y - y0)[:, None], x - x0
+    x1 = (x0 + 1) % grid.shape[1]
+    near, far = (grid[r][:, x0] * (1 - fx) + grid[r][:, x1] * fx for r in (y0, y0 + 1))
+    return (near * (1 - fy) + far * fy).astype(np.float32)
+
+def pyramid(light):
+    """Blocks of a tile's texels at mips 0 to 6 (64 x 64 down to one block)."""
+    out = []
+    for mip in range(7):
+        out.append(bake.bc4_encode_blocks(bake.encode_log(light)))
+        if mip < 6:
+            h, w = light.shape
+            light = light.reshape(h // 2, 2, w // 2, 2).mean((1, 3))
+    return out
+
+def relit(job):
+    """A mip-0 tile's blocks with the north's light in it, or None."""
+    x, y, work, always = job
+    old, new, built, weight = (np.load(work / name, mmap_mode="r") for name in ("old-mip0.npy", "north.npy", "built.npy", "weight.npy"))
+    rows = np.clip(np.arange(-HALO, TILE + HALO) + y * TILE - TOP, 0, END - TOP - 1)
+    cols = np.arange(-HALO, TILE + HALO) + x * TILE
+    share = between(weight, rows, cols)
+    if share.max() <= 0.0 and not always:
+        return x, y, None
+    a, b, across = rows[0], rows[-1] + 1, np.mod(cols, WIDTH)
+    take = lambda grid: np.asarray(grid[a:b], np.float32)[:, across][rows - a]
+    before, built, new = take(old), take(built), take(new)
+    km_col = KM_ROW * float(np.cos(np.radians(latitude((y + 0.5) * TILE))))
+    light = calibrated(without_speckle(new, built, km_col), km_col)
+    light = before + share * (np.maximum(light, before) - before)
+    if np.abs(light - before).max() < 0.02 and not always:
+        return x, y, None
+    settled = bake.settle_band(light, built + bake.SETTLE_EPS)
+    return x, y, pyramid(settled[HALO:HALO + TILE, HALO:HALO + TILE])
+
+# ---------------------------------------------------------------- the files
+def entries(b):
+    """{(layer, mip, x, y): (entry position, payload position, payload size)}."""
+    count = struct.unpack_from("<I", b, 28)[0]
+    index = struct.unpack_from("<Q", b, 40)[0]
+    table = np.frombuffer(b, np.dtype([("layer", "<u2"), ("mip", "<u2"), ("x", "<u4"), ("y", "<u4"), ("zero", "<u4"),
+                                       ("at", "<u8"), ("size", "<u8"), ("crc", "<u4"), ("rest", "V12")]), count, index)
+    return {(int(e["layer"]), int(e["mip"]), int(e["x"]), int(e["y"])): (index + 48 * i, int(e["at"]), int(e["size"]))
+            for i, e in enumerate(table)}
+
+def coarser(blocks):
+    """The next mip's blocks from a mip's, both whole."""
+    light = np.asarray(bake.blocks_to_image(bake.bc4_decode_blocks(blocks)), np.float64)
+    light = np.where(light > 0.0, bake.LOG_FLOOR_NW * np.exp2(light * bake.LOG_STOPS), 0.0)
+    h, w = light.shape
+    light = light.reshape(h // 2, 2, w // 2, 2).mean((1, 3))
+    tall = np.minimum(np.arange(max(h // 2, 4)), h // 2 - 1)      # tiny mips: a whole block
+    wide = np.minimum(np.arange(max(w // 2, 4)), w // 2 - 1)
+    return bake.bc4_encode_blocks(bake.encode_log(light[tall][:, wide]))
+
+def write(vt_path, tail_path, out, tiles):
+    """The new files: `tiles` is {(x, y): pyramid} of the mip-0 tiles that changed."""
+    out.mkdir(parents=True, exist_ok=True)
+    base = [TOP // 4 >> m for m in range(7)]
+    fresh = [np.zeros(((END - TOP) // 4 >> m, WIDTH // 4 >> m, 8), np.uint8) for m in range(7)]
+    is_new = [np.zeros(f.shape[:2], bool) for f in fresh]
+    for (x, y), levels in tiles.items():
+        for m, blocks in enumerate(levels):
+            n = 64 >> m
+            at = np.s_[(y * 64 >> m) - base[m]:(y * 64 >> m) - base[m] + n, x * n:x * n + n]
+            fresh[m][at] = blocks
+            is_new[m][at] = True
+
+    meta = json.loads(Path(f"{tail_path}.json").read_text())
+    tail = np.fromfile(tail_path, np.uint8)
+    levels, first = {}, next(m for m in range(20) if WIDTH >> m == meta["width"])
+    for i, level in enumerate(meta["mips"]):
+        w, h, at = max(level["width"] // 4, 1), max(level["height"] // 4, 1), level["byte_offset"]
+        m, blocks = first + i, tail[at:at + w * h * 8].reshape(h, w, 8)         # (a view: written below)
+        if m <= 6:
+            rows = np.s_[base[m]:base[m] + fresh[m].shape[0]]
+            blocks[rows] = np.where(is_new[m][..., None], fresh[m], blocks[rows])
+        else:
+            blocks[...] = coarser(levels[m - 1])
+        levels[m] = blocks
+    for m in range(max(levels) + 1, bake.full_mips()):
+        levels[m] = coarser(levels[m - 1])[:1, :1]
+    if "+GIBS" not in meta["source_object_path"]:
+        meta["source_object_path"] += "+GIBS-NOAA20-north"
+    (out / "night-tail.bc4").write_bytes(tail.tobytes())
+    (out / "night-tail.bc4.json").write_text(json.dumps(meta, indent=2))
+
+    copy = out / "earth-static.earthvt"
+    subprocess.run(["cp", "--reflink=auto", str(vt_path), str(copy) + ".partial"], check=True)
+    vt = bake.EarthVt(vt_path)
+    night, index, changed = vt.layer(bake.CHANNEL_NIGHT)["id"], entries(vt.b), 0
+    with open(f"{copy}.partial", "r+b") as f:
+        for m in range(bake.full_mips()):
+            across, down = bake.tile_grid(m)
+            for y in range(down):
+                for x in range(across):
+                    entry, at, size = index[(night, m, x, y)]
+                    old = vt.b[at:at + size]
+                    if m <= 6:
+                        rows = np.clip(np.arange(66) + y * 64 - 1, 0, (HEIGHT // 4 >> m) - 1) - base[m]
+                        inside = (rows >= 0) & (rows < fresh[m].shape[0])
+                        if not inside.any():
+                            continue
+                        cols = np.mod(np.arange(66) + x * 64 - 1, WIDTH // 4 >> m)
+                        rows = np.where(inside, rows, 0)
+                        new = is_new[m][rows][:, cols] & inside[:, None]
+                        if not new.any():
+                            continue
+                        payload = np.where(new[..., None], fresh[m][rows][:, cols], np.frombuffer(old, np.uint8).reshape(66, 66, 8)).tobytes()
+                    else:
+                        payload = bake.tile_from_blocks(levels[m], x, y)
+                    if payload != old:
+                        f.seek(at); f.write(payload)
+                        f.seek(entry + 32); f.write(struct.pack("<I", zlib.crc32(payload)))
+                        changed += 1
+    os.replace(f"{copy}.partial", copy)
+    log(f"wrote {copy} ({changed} night tiles changed) and night-tail.bc4")
+
+def pull(path, work, name, dtype, step):
+    """The rows this needs of a big grid (`step` times as fine), as a file here."""
+    out = work / name
+    if not out.exists():
+        grid = np.memmap(path, dtype, "r", shape=(HEIGHT * step, WIDTH * step))
+        here = np.lib.format.open_memmap(out.with_suffix(".part"), "w+", dtype, (END - TOP, WIDTH))
+        for r in range(TOP, END, TILE):
+            band = np.asarray(grid[r * step:(r + TILE) * step], np.float32)
+            here[r - TOP:r - TOP + TILE] = band.reshape(TILE, step, WIDTH, step).mean((1, 3)) if step > 1 else band
+        here.flush()
+        os.replace(out.with_suffix(".part"), out)
+        log(f"{name}: read from {path}")
+    return np.load(out, mmap_mode="r")
+
+def self_test():
+    scale = colour_scale('<ColorMapEntry rgb="0,0,160" transparent="true" value="[-999.9,-999.9]" nodata="true"/>'
+                         '<ColorMapEntry rgb="7,7,7" transparent="false" value="[0,0.1)"/><ColorMapEntry rgb="255,255,255" transparent="false" value="[38.2,999999.0)"/>')
+    assert scale == {(7, 7, 7): 0.05, (255, 255, 255): 38.2}, scale
+    v = np.zeros((64, 64), np.float32); v[20:44, 20:44] = 38.2; v[5, 5] = 12.0
+    held = calibrated(v, KM_ROW)
+    assert held[5, 5] == 8.5 and held[0, 0] == 0.0 and 36.0 < held[20, 20] < 55.0 < held[32, 32] < 80.0, "a city's heart outshines its rim"
+    assert without_speckle(np.full((32, 32), 0.7, np.float32), np.zeros((32, 32), np.float32), KM_ROW).max() == 0.0, "snow is no village"
+    assert without_speckle(np.full((32, 32), 9.0, np.float32), np.zeros((32, 32), np.float32), KM_ROW).min() == 9.0, "a gas flare is light"
+    shape = ((END - TOP) // CELL, WIDTH // CELL)
+    old, new = np.ones(shape, np.float32), np.ones(shape, np.float32); old[:, 1000:2000] = 0.1
+    weight = missing(old, new)
+    lat = latitude(TOP + (np.arange(shape[0]) + 0.5) * CELL)
+    assert weight[lat > 56][:, 1200:1800].min() > 0.99 and weight[:, 2300:].max() == 0.0 and weight[lat < 52.9].max() == 0.0
+    light = np.zeros((TILE, TILE), np.float32); light[100, 100] = 80.0
+    blocks = pyramid(light)
+    assert [b.shape for b in blocks] == [(64 >> m, 64 >> m, 8) for m in range(7)]
+    whole = np.zeros((16, 32, 8), np.uint8); whole[:4, :4] = bake.bc4_encode_blocks(np.full((16, 16), 0.5, np.float32))
+    half = bake.blocks_to_image(bake.bc4_decode_blocks(coarser(whole)))
+    assert half.shape == (32, 64) and abs(half[2, 2] - 0.5) < 0.01 and half[20, 20] == 0.0
+    print("night-north-bake self-test: ok")
+
+def main():
+    if "--self-test" in sys.argv[1:]:
+        self_test(); return
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    for name in ("static-vt", "tail", "radiance", "settlements", "out"):
+        ap.add_argument(f"--{name}", required=True, type=Path)
+    ap.add_argument("--work", type=Path)
+    ap.add_argument("--days", default=DAYS)
+    ap.add_argument("--jobs", type=int, default=8)
+    a = ap.parse_args()
+    work = a.work or a.out / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    for made in (a.out / "earth-static.earthvt", a.out / "night-tail.bc4"):
+        if made.resolve() in (a.static_vt.resolve(), a.tail.resolve()):
+            ap.error("--out must not hold the files it reads")
+    layer = bake.EarthVt(a.static_vt).layer(bake.CHANNEL_NIGHT)
+    if (layer["width"], layer["height"], layer["mips"], layer["format"]) != (WIDTH, HEIGHT, bake.full_mips(), bake.FORMAT_BC4):
+        ap.error("--static-vt has no night layer of night-viirs-bake's")
+    days = a.days.split(",")
+    old = pull(a.radiance, work, "old-mip0.npy", np.float32, 1)
+    built = pull(a.settlements, work, "built.npy", np.float16, 2)
+    tiles = lived_in(built)
+    scale = download(tiles, days, work / "gibs")
+    with ProcessPoolExecutor(a.jobs) as pool:
+        north = work / "north.npy"
+        np.lib.format.open_memmap(north, "w+", np.float32, (END - TOP, WIDTH)).flush()
+        list(pool.map(median_band, [(r, work / "gibs", days, scale, tiles, north) for r in range(TOP, END, TILE)]))
+        log("the pictures' median is on the grid")
+        new = np.load(north, mmap_mode="r")
+        bands = [np.s_[r:r + TILE] for r in range(0, END - TOP, TILE)]
+        have = np.concatenate([cells(np.minimum(old[b], SEEN[-1])) for b in bands])
+        want = np.concatenate([cells(np.interp(new[b], SEEN, HELD)) for b in bands])
+        np.save(work / "weight.npy", missing(have, want))
+        jobs = [(x, y, work, False) for y in range(TOP // TILE, END // TILE) for x in range(WIDTH // TILE)]
+        lit = {(x, y): blocks for x, y, blocks in pool.map(relit, jobs, chunksize=16) if blocks is not None}
+    log(f"{len(lit)} of {len(jobs)} tiles have new light")
+    write(a.static_vt, a.tail, a.out, lit)
+
+if __name__ == "__main__":
+    main()

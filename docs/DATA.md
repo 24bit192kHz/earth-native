@@ -178,6 +178,25 @@ tools/night-viirs-bake --radiance <work>/night-mip0.f32 --settlements built-1310
     --static-vt <texture set>/earth-static.earthvt --out <new set> --work <scratch>
 ```
 
+**City lights in the far north.** The VIIRS-like product is nearly empty north
+of 56° N, where summer nights are never dark: it holds 0.5 % of St Petersburg's
+light, about 1 % of Oslo's and Helsinki's, none of Tallinn, Reykjavik or
+Murmansk. NASA's Black Marble has them (NOAA-20 VIIRS, clouds filled in,
+moonlight and the angle of view taken out; through GIBS, ~23 MB a day):
+
+```sh
+tools/night-north-bake --static-vt <set>/earth-static.earthvt --tail <set>/night-tail.bc4 \
+    --radiance <work>/night-mip0.f32 --settlements built-131072.f16 --out <new set>
+```
+
+It takes the median of five autumn nights, scales it where both maps have the
+light (48-54° N), adds only what the old map lacks, and moves it onto the
+buildings as above. Mean over 12 km, before and after, in nW cm⁻² sr⁻¹: Oslo
+0.2 → 19, Helsinki 0.2 → 16, St Petersburg 0.2 → 37, Stockholm 1.5 → 27,
+Reykjavik 0 → 11, Anchorage 0.2 → 16. South of 53° N nothing changes. The
+pictures end at 38.2 nW, so the hearts of these cities are estimated from how
+deep they lie in the white. About 3 minutes.
+
 Sources: the Blue Marble NG "world" tiles
 (`world.2004MM.3x21600x21600.{A1..D2}.png`, NASA Visible Earth, one record
 per month), the Black Marble 2016 gray tiles
@@ -206,7 +225,13 @@ Sources are cached in `<data dir>/sources` and re-verified by SHA-256.
 `pipeline/data_pipeline.py watch` (the `earth-native-weather` service)
 refreshes at least every 30 minutes by the wall clock (so at once after a
 suspend, which the monotonic clock does not count), and as soon as GMGSI has
-posted an hour newer than the clouds on screen (checked every 5 minutes):
+posted an hour newer than the clouds on screen (checked every 5 minutes).
+While the Max-Realism look is on, which draws none of it, the feed idles: it
+updates only when the clouds on disk are 12 hours old, and is back at full pace
+within 30 seconds of `earth-native clouds live`. Once a day it then fetches that
+look's [snow and ice](#snow-and-ice-for-the-max-realism-look). An update waits
+until the network is up: at boot one used to run before it and replaced good
+data with nothing. It fetches:
 
 - **NOAA GFS 0.25° analysis** (only the needed GRIB2 messages are fetched by
   byte range): cloud fraction × cloud water, CAPE and precipitation (where
@@ -328,19 +353,43 @@ latitude and local time), labelled `SYNTHETIC` in the manifest, to review the
 aurora rendering when the real oval is quiet. The next feed update (at most
 30 minutes) or `data_pipeline.py weather` restores the observation.
 
+### Snow and ice for the Max-Realism look
+
+The one live layer that look has, `weather/ground-white.bc4`: how white the
+ground is and how much of the water is ice, on an equal-area map of the north
+seen from over the pole (22° N in the middle of its edges, 5120² cells of
+2.8 km, 17 MB). `data_pipeline.py ground` writes it, by itself once a day while
+the look is on, from
+
+- **NOAA IMS** (1 km, daily): where snow lies and where water is frozen, and
+- **NOAA-20 VIIRS NDSI snow cover** through NASA GIBS (2 km, daily): how much of
+  the ground the snow covers, from each cell's last clear view. IMS says only
+  snow or not, and calls Tibet and the American West white where crews
+  photograph brown valleys between white ranges.
+
+Yesterday's chart is the newest there is; until it is out it is asked for every
+3 hours, and the last map stays. A day costs 6-8 MB of download, about 25 s of
+one core and 1.4 GB of memory while it runs; the first run downloads ~49 MB. On
+water the map holds the ice's share within 17 km, which the shader draws as
+floes. The southern hemisphere has no such chart: its sea ice is missing.
+`EARTH_NATIVE_NO_SNOW=1` skips the job, and the ground then stays the map's
+summer.
+
 ## Offline Max-Realism clouds
 
 `earth-native clouds unreal` (or `toggle`, `M` in the panel, or
 `EARTH_NATIVE_CLOUD_LOOK=unreal`) switches from live NOAA weather sync to a
-standalone offline look: Unreal-calibrated SkyAtmosphere (`g = 0.8` Mie) and
-ACES film grade, highlight-gated additive bloom, procedural vertical-curtain
-aurora (no OVATION feed or `tiling_noise` texture needed), and two offline
-assets under `<data dir>/unreal/`:
+standalone offline look: Unreal's SkyAtmosphere (`g = 0.8` Mie, air of the
+real thickness) and ACES film grade, highlight-gated additive bloom, procedural
+vertical-curtain aurora (no OVATION feed or `tiling_noise` texture needed), and
+two offline assets under `<data dir>/unreal/`:
 
 - `unreal/unreal-clouds.bc4` (+ `.json`): linear BC4 equirectangular cloud map
   with full mip chain. A `32768×16384` map automatically streams visible 32K/16K
   tiles through a 20.6 MiB packed 2D BC4 cache while keeping only the 21.3 MiB
-  8K mip tail resident.
+  8K mip tail resident. A 5.3 MiB tile of fine cloud structure is cut from that
+  tail at startup (`src/cloud_detail_tile.rs`) and drawn where a pixel is finer
+  than the map's 0.6 km; smaller maps do without it.
 - `unreal/unreal-aux.bgra` (+ `.json`): vertically split linear BGRA atlas
   (top half: 4 cloud-formation masks; bottom half: R desert weight, G land mask,
   B diffused city glow, A city cores).

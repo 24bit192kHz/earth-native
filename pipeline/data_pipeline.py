@@ -47,6 +47,57 @@ WATCH_INTERVAL = 1800
 WATCH_POLL = 300
 WATCH_SLICE = 30
 WATCH_MIN_SPACING = 600
+# The max-realism look draws none of the feed, while an update costs about ten
+# minutes of a core and 4 GB at its peak (2026-12-21: 16 % of a core around
+# the clock, unread). Under it the feed only keeps the clouds young enough to
+# show at once when live is chosen again (the renderer takes them up to 24 h
+# old); the choice itself is seen within WATCH_SLICE.
+WATCH_IDLE_INTERVAL = 12 * 3600
+
+
+def _live_look():
+    """Whether the wallpaper draws live clouds (as src/cloud_look.rs reads it)."""
+    look = os.environ.get("EARTH_NATIVE_CLOUD_LOOK", "").strip().lower()
+    if look in ("live", "realtime", "real-time"):
+        return True
+    if look in ("unreal", "max", "max-realism", "realism"):
+        return False
+    try:
+        path = os.environ.get("EARTH_NATIVE_CLOUD_LOOK_FILE") or _data_dir() / "cloud-look"
+        return Path(path).read_text().strip() != "unreal"
+    except (OSError, ValueError):
+        return True
+
+
+def watch_idle_due(now, last_run, observed_hour):
+    """`watch_due` while nothing on screen comes from the feed: once the
+    clouds on disk are WATCH_IDLE_INTERVAL old, and that long after the last
+    attempt (a failing server is not asked every WATCH_SLICE)."""
+    return all(then is None or now < then or now - then >= WATCH_IDLE_INTERVAL
+               for then in (last_run, observed_hour))
+
+
+# The max look's snow and ice are a daily chart (snow_cover.py), fetched and
+# drawn by a child of their own: half a minute a day, two the first time.
+GROUND_TIMEOUT = 600
+GROUND_RETRY = 3 * 3600
+
+
+def ground_due(now, last_try, held_day):
+    """Whether a newer chart than the one of `held_day` ('20261224', or '' for
+    none) may be had: yesterday's is the newest there can be, and is asked for
+    every GROUND_RETRY until it is out."""
+    yesterday = time.strftime("%Y%m%d", time.gmtime(now - 86400))
+    return held_day < yesterday and (last_try is None or now < last_try or now - last_try >= GROUND_RETRY)
+
+
+def _ground_day():
+    """The day of the chart on disk, or '' without one."""
+    try:
+        sidecar = _data_dir() / "weather" / "ground-white.bc4.json"
+        return json.loads(sidecar.read_text())["source_object_path"].rsplit("/", 1)[1]
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+        return ""
 
 
 def watch_due(now, last_run, newest_hour, observed_hour):
@@ -59,6 +110,15 @@ def watch_due(now, last_run, newest_hour, observed_hour):
     if newest_hour is None or now - last_run < WATCH_MIN_SPACING:
         return False
     return observed_hour is None or newest_hour > observed_hour
+
+
+def _network_up():
+    """Whether names resolve: the feed's servers may be reachable."""
+    try:
+        socket.getaddrinfo("noaa-gfs-bdp-pds.s3.amazonaws.com", 443, type=socket.SOCK_STREAM)
+        return True
+    except OSError:
+        return False
 
 
 def _gmgsi_newest_hour(now):
@@ -81,12 +141,15 @@ def _gmgsi_newest_hour(now):
     return None
 
 
+def _data_dir():
+    return Path(os.environ.get("EARTH_NATIVE_DATA_DIR") or Path(
+        os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "earth-native")
+
+
 def _observed_clouds_hour():
     """Start of the hour the clouds on screen were observed in, or None."""
-    data = Path(os.environ.get("EARTH_NATIVE_DATA_DIR") or Path(
-        os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "earth-native")
     try:
-        observed = json.loads((data / "weather" / "current.json").read_text()).get("clouds_unix_utc")
+        observed = json.loads((_data_dir() / "weather" / "current.json").read_text()).get("clouds_unix_utc")
         return int(observed // 3600) * 3600 if observed else None
     except (OSError, ValueError, TypeError):
         return None
@@ -96,24 +159,38 @@ def _watch_in_children():
     """`watch`: run each update in a fresh child process, before numpy and
     the GRIB/HDF5 readers are imported here, so the ~250 MB an update needs
     goes back to the system in between (the resident loop kept it all)."""
-    last_run = last_poll = None
+    last_run = last_poll = last_ground = None
     newest = None
     while True:
         now = time.time()
-        if last_run is not None and (last_poll is None or now - last_poll >= WATCH_POLL or now < last_poll):
+        live = _live_look()
+        if live and last_run is not None and (last_poll is None or now - last_poll >= WATCH_POLL or now < last_poll):
             newest, last_poll = _gmgsi_newest_hour(now), now
-        if watch_due(now, last_run, newest, _observed_clouds_hour()):
+        due = (watch_due(now, last_run, newest, _observed_clouds_hour()) if live
+               else watch_idle_due(now, last_run, _observed_clouds_hour()))
+        # At boot this runs before the network is up (a user service cannot
+        # wait for it). An update then replaced good data with what is left
+        # without any source, the aurora and the haze off, and the next one
+        # was an interval away. It waits for the next slice instead.
+        if due and _network_up():
             last_run = time.time()
-            try:
-                result = subprocess.run([sys.executable, os.path.abspath(__file__), "weather"],
-                                        timeout=UPDATE_TIMEOUT)
-                if result.returncode != 0:
-                    print(f"Weather update failed (exit {result.returncode}); retaining last good data",
-                          file=sys.stderr, flush=True)
-            except subprocess.TimeoutExpired:
-                print(f"Weather update exceeded {UPDATE_TIMEOUT} s and was stopped; retaining last good data",
-                      file=sys.stderr, flush=True)
+            _update_in_child("weather", UPDATE_TIMEOUT)
+        if not live and ground_due(now, last_ground, _ground_day()) and _network_up():
+            last_ground = time.time()
+            _update_in_child("ground", GROUND_TIMEOUT)
         time.sleep(WATCH_SLICE)
+
+
+def _update_in_child(command, timeout):
+    name = command.capitalize()
+    try:
+        result = subprocess.run([sys.executable, os.path.abspath(__file__), command], timeout=timeout)
+        if result.returncode != 0:
+            print(f"{name} update failed (exit {result.returncode}); retaining last good data",
+                  file=sys.stderr, flush=True)
+    except subprocess.TimeoutExpired:
+        print(f"{name} update exceeded {timeout} s and was stopped; retaining last good data",
+              file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__" and sys.argv[1:] == ["watch"]:
@@ -1907,6 +1984,21 @@ def prune_generations(weather_dir, keep, now=None, settle_seconds=3600):
     return removed
 
 
+def ground_white(now=None):
+    """Today's snow and ice for the max-realism look (snow_cover.py), True
+    when the map changed. An enhancement: without it the last map stays."""
+    if os.environ.get("EARTH_NATIVE_NO_SNOW"):
+        return False
+    try:
+        import snow_cover
+        return snow_cover.write_white(now or datetime.now(timezone.utc), download, DATA / "weather",
+                                      atomic_bytes, atomic_json,
+                                      log=lambda message: print(message, file=sys.stderr, flush=True))
+    except Exception as error:
+        print(f"snow and ice for the max look unavailable, the last map stays: {error}", file=sys.stderr, flush=True)
+        return False
+
+
 def notify_renderer():
     runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/earth-native-{os.getuid()}"
     path = Path(runtime) / "earth-native.sock"
@@ -1922,7 +2014,7 @@ def notify_renderer():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["fetch", "build", "weather", "watch", "test", "verify", "aurora-preview"])
+    parser.add_argument("command", choices=["fetch", "build", "weather", "ground", "watch", "test", "verify", "aurora-preview"])
     parser.add_argument("--width", type=int, choices=[4096, 8192], default=8192)
     parser.add_argument("--kp", type=float, default=7.0, help="storm strength for aurora-preview (0-9)")
     parser.add_argument("--output", help="output (monitor) whose captures verify checks; default: the first reported")
@@ -1945,6 +2037,12 @@ def main():
             notify_renderer()
         except OSError as error:
             print(f"Renderer not notified (not running?): {error}", file=sys.stderr, flush=True)
+    elif args.command == "ground":
+        try:
+            if ground_white():
+                notify_renderer()
+        except OSError as error:
+            print(f"Renderer not notified (not running?): {error}", file=sys.stderr, flush=True)
     elif args.command == "aurora-preview":
         aurora_preview(min(max(args.kp, 0.0), 9.0))
         notify_renderer()
@@ -1952,6 +2050,8 @@ def main():
         while True:
             try:
                 weather()
+                if not _live_look():
+                    ground_white()
                 notify_renderer()
             except Exception as error:
                 print(f"Weather update failed; retaining last good data: {error}", file=sys.stderr, flush=True)

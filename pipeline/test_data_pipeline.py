@@ -297,6 +297,54 @@ class DataPipelineTests(unittest.TestCase):
         self.assertFalse(pipeline.watch_due(hour + 900, hour, hour, hour))
         self.assertFalse(pipeline.watch_due(hour + 900, hour, None, hour))
 
+    def test_the_feed_idles_while_no_live_clouds_are_drawn(self):
+        hour, idle = 1_797_800_400, pipeline.WATCH_IDLE_INTERVAL
+        # Young clouds on disk are kept, also right after a start or a boot.
+        self.assertFalse(pipeline.watch_idle_due(hour + 3600, None, hour))
+        self.assertFalse(pipeline.watch_idle_due(hour + idle - 60, hour, hour))
+        self.assertTrue(pipeline.watch_idle_due(hour + idle, None, hour))
+        self.assertTrue(pipeline.watch_idle_due(hour, None, None))
+        # A failed attempt is not repeated at once.
+        self.assertFalse(pipeline.watch_idle_due(hour + idle + 60, hour + idle, hour))
+        # Back to live after an idle stretch: due at once.
+        self.assertTrue(pipeline.watch_due(hour + idle, hour, None, hour))
+        # They stay younger than the renderer's limit (vulkan.rs,
+        # LIVE_CLOUDS_MAX_AGE_SECONDS: 24 h) with an update's time to spare.
+        self.assertLess(idle + pipeline.UPDATE_TIMEOUT + 3600, 24 * 3600)
+
+    def test_the_look_is_read_as_the_renderer_reads_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            clean = {"EARTH_NATIVE_DATA_DIR": directory, "EARTH_NATIVE_CLOUD_LOOK": "", "EARTH_NATIVE_CLOUD_LOOK_FILE": ""}
+            with patch.dict(os.environ, clean):
+                self.assertTrue(pipeline._live_look())
+                for name, live in (("unreal", False), ("live", True), ("garbage", True)):
+                    Path(directory, "cloud-look").write_text(name)
+                    self.assertIs(pipeline._live_look(), live, name)
+                Path(directory, "cloud-look").write_text("unreal")
+                with patch.dict(os.environ, {"EARTH_NATIVE_CLOUD_LOOK": "live"}):
+                    self.assertTrue(pipeline._live_look())
+                Path(directory, "cloud-look").write_text("live")
+                with patch.dict(os.environ, {"EARTH_NATIVE_CLOUD_LOOK": "max"}):
+                    self.assertFalse(pipeline._live_look())
+
+    def test_watch_runs_an_update_only_when_the_look_needs_one(self):
+        class Stop(Exception):
+            pass
+        for live, age, runs in ((True, 60, 1), (False, 60, 0), (False, 13 * 3600, 1)):
+            now = 1_797_800_400
+            with patch("data_pipeline._live_look", return_value=live), \
+                    patch("data_pipeline._observed_clouds_hour", return_value=now - age), \
+                    patch("data_pipeline._ground_day", return_value="99999999"), \
+                    patch("data_pipeline.time.time", return_value=now), \
+                    patch("data_pipeline.time.sleep", side_effect=[None, Stop]), \
+                    patch("data_pipeline._gmgsi_newest_hour", return_value=None) as poll, \
+                    patch("data_pipeline._network_up", return_value=True), \
+                    patch("data_pipeline.subprocess.run", return_value=unittest.mock.Mock(returncode=0)) as run:
+                with self.assertRaises(Stop):
+                    pipeline._watch_in_children()
+            self.assertEqual(run.call_count, runs, (live, age))
+            self.assertEqual(poll.called, live)
+
     def test_broken_cloud_share_grows_with_brightness(self):
         # A field of small cumulus (in-cloud ~0.45) over sea (0.035) at 25 %
         # cover is ~0.10 brighter than clear: about a quarter cloud.
@@ -657,10 +705,69 @@ class DataPipelineTests(unittest.TestCase):
             pass
         hung = pipeline.subprocess.TimeoutExpired(["weather"], pipeline.UPDATE_TIMEOUT)
         with patch("data_pipeline.subprocess.run", side_effect=hung) as run, \
+                patch("data_pipeline._live_look", return_value=True), \
+                patch("data_pipeline._network_up", return_value=True), \
                 patch("data_pipeline.time.sleep", side_effect=Stop):
             with self.assertRaises(Stop):
                 pipeline._watch_in_children()
         self.assertEqual(run.call_args.kwargs["timeout"], pipeline.UPDATE_TIMEOUT)
+
+    def test_watch_waits_for_the_network(self):
+        class Stop(Exception):
+            pass
+        slept = []
+        def sleep(seconds):
+            slept.append(seconds)
+            if len(slept) == 4:
+                raise Stop
+        # Up from the third slice on: one update, then, and no later than that.
+        with patch("data_pipeline.subprocess.run", return_value=unittest.mock.Mock(returncode=0)) as run, \
+                patch("data_pipeline._live_look", return_value=False), \
+                patch("data_pipeline._ground_day", return_value="99999999"), \
+                patch("data_pipeline._observed_clouds_hour", return_value=None), \
+                patch("data_pipeline._network_up", side_effect=[False, False, True]) as up, \
+                patch("data_pipeline.time.sleep", side_effect=sleep):
+            with self.assertRaises(Stop):
+                pipeline._watch_in_children()
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(up.call_count, 3)
+        with patch("data_pipeline.socket.getaddrinfo", side_effect=pipeline.socket.gaierror(-3, "Temporary failure in name resolution")):
+            self.assertFalse(pipeline._network_up())
+
+    def test_the_snow_chart_is_asked_for_once_a_day(self):
+        noon = 1_798_200_000        # 2026-12-25 12:00 UTC
+        self.assertTrue(pipeline.ground_due(noon, None, ""))
+        self.assertTrue(pipeline.ground_due(noon, None, "20261223"))
+        self.assertFalse(pipeline.ground_due(noon, None, "20261224"))
+        # Not out yet: again in three hours, or after the clock was set back.
+        self.assertFalse(pipeline.ground_due(noon, noon - 3600, "20261223"))
+        self.assertTrue(pipeline.ground_due(noon, noon - 3 * 3600, "20261223"))
+        self.assertTrue(pipeline.ground_due(noon, noon + 60, "20261223"))
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"EARTH_NATIVE_DATA_DIR": directory}):
+            self.assertEqual(pipeline._ground_day(), "")
+            sidecar = Path(directory, "weather", "ground-white.bc4.json")
+            sidecar.parent.mkdir()
+            sidecar.write_text(json.dumps({"source_object_path": "NOAA-NSIDC-G02156/IMS-1km/20261224"}))
+            self.assertEqual(pipeline._ground_day(), "20261224")
+            sidecar.write_text("{")
+            self.assertEqual(pipeline._ground_day(), "")
+
+    def test_only_the_max_look_draws_the_snow_chart(self):
+        class Stop(Exception):
+            pass
+        now = 1_798_200_000
+        for live, commands in ((False, ["ground"]), (True, ["weather"])):
+            with patch("data_pipeline._live_look", return_value=live), \
+                    patch("data_pipeline._ground_day", return_value="20261223"), \
+                    patch("data_pipeline._observed_clouds_hour", return_value=now), \
+                    patch("data_pipeline.time.time", return_value=now), \
+                    patch("data_pipeline.time.sleep", side_effect=[None, Stop]), \
+                    patch("data_pipeline._gmgsi_newest_hour", return_value=None), \
+                    patch("data_pipeline._network_up", return_value=True), \
+                    patch("data_pipeline.subprocess.run", return_value=unittest.mock.Mock(returncode=0)) as run:
+                with self.assertRaises(Stop):
+                    pipeline._watch_in_children()
+            self.assertEqual([call.args[0][-1] for call in run.call_args_list], commands)
 
     def test_weather_verify_resumes_the_feed_it_paused(self):
         import weather_verify
@@ -1038,6 +1145,196 @@ class SnowCoverTests(unittest.TestCase):
         self.assertGreater(int(out[..., 0].max()), 250); self.assertEqual(int(out[..., 1].max()), 0)
         grid[:] = 3                                          # all ice-covered water
         self.assertGreater(int(sc.from_grid(grid)[5, 100, 1]), 250)
+
+
+class GroundWhiteTests(unittest.TestCase):
+    """The max look's snow map, on a chart of 16 km cells instead of 1 km."""
+
+    def setUp(self):
+        import snow_cover
+        self.sc = snow_cover
+        smaller = patch.multiple(snow_cover, N=1536, CELL_M=16000.0, WHITE_SIZE=640)
+        smaller.start(); self.addCleanup(smaller.stop)
+
+    def chart(self, lat, lon, reach_km=300.0, inside=4, outside=2):
+        """A chart of `outside` with `inside` around a place."""
+        at = (np.arange(self.sc.N) + 0.5) * self.sc.CELL_M + self.sc.ORIGIN
+        x, y = self.sc._xy(np.radians(lat), np.radians(lon))
+        near = np.hypot(at[None, :] - x, -at[:, None] - y) < reach_km * 1000.0
+        return np.where(near, inside, outside).astype(np.uint8)
+
+    def texel(self, lat, lon):
+        """Where the shader looks for a place (unreal_white in unreal_earth.glsl)."""
+        lat, lon = np.radians(lat), np.radians(lon)
+        out = np.cos(lat) / np.sqrt(1.0 + np.sin(lat)) / self.sc.white_reach()
+        return (int((0.5 - 0.5 * np.sin(lon) * out) * self.sc.WHITE_SIZE),
+                int((0.5 + 0.5 * np.cos(lon) * out) * self.sc.WHITE_SIZE))
+
+    def tile(self, values):
+        from PIL import Image
+        image = Image.fromarray(np.broadcast_to(np.uint8(values), (512, 512)).copy(), "L").convert("P")
+        image.putdata(np.broadcast_to(np.uint8(values), (512, 512)).ravel().tolist())
+        out = io.BytesIO(); image.save(out, "PNG")
+        return out.getvalue()
+
+    def test_snow_lies_where_the_shader_reads_it(self):
+        for lat, lon in ((46.8, 10.5), (39.0, -106.0), (68.0, 160.0), (36.0, 90.0)):
+            white = self.sc.white_map(self.chart(lat, lon))
+            self.assertEqual(int(white[self.texel(lat, lon)]), 255, (lat, lon))
+            self.assertEqual(int(white[self.texel(lat, -lon)]), 0, (lat, -lon))
+        self.assertGreater(int(self.sc.white_map(self.chart(88.0, 0.0, inside=3, outside=1))[self.texel(88.0, 0.0)]), 250)
+
+    def test_a_lone_snow_line_frays_and_valleys_keep_theirs(self):
+        land = np.full((96, 96), 4, np.uint8)
+        none = np.zeros_like(land)
+        plain = none.copy(); plain[:, 48:] = 4
+        white = self.sc.frayed(plain, land, none)
+        self.assertEqual(float(white[48, 30]), 0.0); self.assertAlmostEqual(float(white[48, 66]), 1.0, places=5)
+        self.assertTrue(0.3 < float(white[48, 46]) < 0.6 and 0.05 < float(white[48, 44]) < 0.3)
+        valleys = np.where(np.arange(96) % 6 < 3, 4, 0).astype(np.uint8) * np.ones((96, 1), np.uint8)
+        np.testing.assert_allclose(self.sc.frayed(valleys, land, none)[20:-20, 20:-20], valleys[20:-20, 20:-20] / 4.0, atol=0.08)
+        # Water next to snow: half white, less than the shader takes for ice.
+        shore = land.copy(); shore[:, 48:] = 0
+        white = self.sc.frayed(shore, shore, none)
+        self.assertAlmostEqual(float(white[48, 40]), 1.0, places=5); self.assertLessEqual(float(white[48, 50]), 0.5)
+        self.assertEqual(float(self.sc.frayed(none, none, land).min()), 1.0)
+
+    def test_water_says_how_close_the_ice_around_it_lies(self):
+        def out_from(chart, lat, lon, reach_km):
+            """The map southward from a place: beyond `reach_km` + 60, and all of it."""
+            white, home = self.sc.white_map(chart), np.array(self.sc._xy(np.radians(lat), np.radians(lon)))
+            line = [(np.hypot(*(np.array(self.sc._xy(np.radians(at), np.radians(lon))) - home)) / 1000.0, int(white[self.texel(at, lon)]))
+                    for at in np.arange(lat, lat - 25.0, -0.1)]
+            return [value for far, value in line if far > reach_km + 60.0], [value for _, value in line]
+        _, pack = out_from(self.chart(85.0, -20.0, 1000.0, inside=3, outside=1), 85.0, -20.0, 1000.0)
+        self.assertEqual((pack[0], pack[-1]), (255, 0))
+        self.assertEqual(pack, sorted(pack, reverse=True))
+        self.assertTrue(all(value == 0 or value >= 128 for value in pack), "no water between ice and none")
+        self.assertGreater(len({value for value in pack if 140 < value < 245}), 4, "the pack opens over many cells")
+        # Beside snow the sea may be half white, and is never ice.
+        sea, _ = out_from(self.chart(70.0, -100.0, 1000.0, inside=4, outside=1), 70.0, -100.0, 1000.0)
+        self.assertTrue(60 < max(sea) < 128, max(sea))
+
+    def test_a_clear_view_counts_only_under_its_own_days_chart(self):
+        from datetime import date
+        sc, asked = self.sc, []
+        grid, bare = self.chart(46.8, 10.5), np.full((sc.N, sc.N), 2, np.uint8)
+        views = {"2026-12-20": 40, "2026-12-21": 0, "2026-12-22": 105, "2026-12-23": 105}
+        def download(url, **_limits):
+            asked.append(url)
+            day = url.split("/default/")[1][:10]
+            if day not in views:
+                raise OSError("not made yet")
+            return self.tile(views[day])
+        def chart(day, _download):
+            return bare if day == date(2026, 12, 21) else grid
+        row = int((90.0 - 46.8) / 9.0 * 512) - 512
+        col = int((180.0 + 10.5) / 9.0 * 512)
+        with tempfile.TemporaryDirectory() as folder, patch.object(sc, "_chart", chart):
+            # Seen at 40 % on the 20th; bare on the 21st, when the chart had no
+            # snow there either; cloud since.
+            value, age = sc.last_seen(grid, date(2026, 12, 23), download, folder)
+            self.assertEqual((int(value[row, col]), int(age[row, col])), (sc.SEEN_BARE, 2))
+            self.assertEqual(int(value[row, 0]), 255)                    # no snow there: not asked for
+            first = len(asked)
+            sc.last_seen(grid, date(2026, 12, 23), download, folder)     # nothing new that day
+            self.assertEqual(len(asked), first)
+            views["2026-12-24"] = 60
+            value, age = sc.last_seen(grid, date(2026, 12, 24), download, folder)
+            self.assertEqual((int(value[row, col]), int(age[row, col])), (60, 0))
+            self.assertTrue(all("2026-12-24" in url for url in asked[first:]))
+            value, age = sc.last_seen(grid, date(2026, 12, 28), download, folder)
+            self.assertEqual((int(value[row, col]), int(age[row, col])), (60, 4))     # no tiles since: it ages
+            # Those days are asked for again: they may only have been late.
+            views["2026-12-27"] = 70
+            value, age = sc.last_seen(grid, date(2026, 12, 28), download, folder)
+            self.assertEqual((int(value[row, col]), int(age[row, col])), (70, 1))
+            # A file that a crash cut to nothing: from the start, not never.
+            (Path(folder) / sc.SEEN_FILE).write_bytes(b"")
+            value, age = sc.last_seen(grid, date(2026, 12, 28), download, folder)
+            self.assertEqual((int(value[row, col]), int(age[row, col])), (70, 1))
+
+    def test_a_first_run_that_is_stopped_goes_on_where_it_was(self):
+        from datetime import date
+        sc, grid = self.sc, self.chart(46.8, 10.5)
+        def until(last):
+            def download(url, **_limits):
+                day = url.split("/default/")[1][:10]
+                if day > last:
+                    raise SystemExit            # (the time limit)
+                asked.add(day)
+                return self.tile(int(day[-2:]))
+            return download
+        row = int((90.0 - 46.8) / 9.0 * 512) - 512
+        col = int((180.0 + 10.5) / 9.0 * 512)
+        with tempfile.TemporaryDirectory() as folder, patch.object(sc, "_chart", lambda *_: grid):
+            asked = set()
+            with self.assertRaises(SystemExit):
+                sc.last_seen(grid, date(2026, 12, 23), until("2026-12-21"), folder)
+            self.assertEqual(max(asked), "2026-12-21")
+            asked = set()
+            value, age = sc.last_seen(grid, date(2026, 12, 23), until("2026-12-23"), folder)
+            self.assertEqual(asked, {"2026-12-22", "2026-12-23"})
+            self.assertEqual((int(value[row, col]), int(age[row, col])), (23, 0))
+
+    def test_a_chart_is_unpacked_once(self):
+        import gzip
+        content = b"II*\0" + bytes(range(256)) * 200_000
+        mapped = self.sc._unpacked(gzip.compress(content, 1))
+        self.assertEqual(bytes(mapped[:]), content)
+        with self.assertRaises(Exception):                               # cut short
+            self.sc._unpacked(gzip.compress(content, 1)[:-9])
+
+    def test_trust_in_a_view_fades_and_gaps_take_their_surroundings(self):
+        sc = self.sc
+        value = np.uint8([0, 40, 100, 255, sc.SEEN_BARE, sc.SEEN_BARE])
+        share, trust = sc.seen_share(value, np.uint8([0] * 6), np.array([1, 1, 1, 1, 1, 0], bool))
+        np.testing.assert_allclose(share, [0.0, 0.57, 1.0, 0.0, 0.0, 0.0], atol=0.001)
+        np.testing.assert_allclose(trust, [1, 1, 1, 0, 0, 1])
+        ages = [int(100 * t) for t in sc.seen_share(np.uint8([40] * 4), np.uint8([3, 6, 9, 30]), np.ones(4, bool))[1]]
+        self.assertEqual(ages, [100, 50, 0, 0])
+        share, trust = np.zeros((2, 160, 160), np.float32)
+        share[:80], trust[:80] = 0.5, 1.0
+        cover = sc.snow_share(share, trust)
+        self.assertAlmostEqual(float(cover[40, 80]), 0.5, places=3)      # seen
+        self.assertAlmostEqual(float(cover[84, 80]), 0.5, places=2)      # unseen beside it
+        self.assertAlmostEqual(float(cover[150, 80]), 1.0, places=3)     # nothing seen around
+
+    def test_the_map_is_written_once_a_day_and_an_old_one_stays(self):
+        from datetime import datetime, timedelta, timezone
+        sc, days = self.sc, []
+        def chart(day, _download):
+            days.append(day.isoformat())
+            if day.isoformat() == "2026-12-24":
+                raise OSError("404")
+            return self.chart(46.8, 10.5)
+        now = datetime(2026, 12, 25, 3, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as folder, patch.object(sc, "_chart", chart), \
+                patch.object(sc, "last_seen", lambda *_: None):
+            write = lambda when: sc.write_white(when, None, folder, pipeline.atomic_bytes, pipeline.atomic_json)
+            self.assertTrue(write(now))
+            sidecar = json.loads((Path(folder) / "ground-white.bc4.json").read_text())
+            # The renderer refuses a sidecar with a key it does not know.
+            self.assertEqual(set(sidecar), {"schema_version", "asset", "width", "height", "row_stride_bytes", "payload_bytes",
+                "pixel_format", "color_space", "origin", "source_object_path", "source_width", "source_height",
+                "source_blocks", "filter", "layout", "mips"})
+            self.assertEqual(sidecar["payload_bytes"], (Path(folder) / "ground-white.bc4").stat().st_size)
+            self.assertTrue(sidecar["source_object_path"].endswith("/20261223"))
+            self.assertFalse(write(now))
+            self.assertEqual(days, ["2026-12-24", "2026-12-23", "2026-12-24"])
+            before = (Path(folder) / "ground-white.bc4").read_bytes()
+            with patch.object(sc, "_chart", unittest.mock.Mock(side_effect=OSError("offline"))):
+                self.assertFalse(write(now + timedelta(days=2)))
+            self.assertEqual((Path(folder) / "ground-white.bc4").read_bytes(), before)
+
+    def test_it_never_fails_the_update(self):
+        with patch.object(self.sc, "write_white", side_effect=RuntimeError("no")) as write, \
+                patch("sys.stderr", io.StringIO()):
+            pipeline.ground_white()
+            write.assert_called_once()
+            with patch.dict(os.environ, {"EARTH_NATIVE_NO_SNOW": "1"}):
+                pipeline.ground_white()
+            write.assert_called_once()
 
 if __name__ == "__main__":
     unittest.main()
