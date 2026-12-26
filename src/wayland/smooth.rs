@@ -184,6 +184,7 @@ impl Smooth {
     }
 
     /// The system clock (its id) that the compositor times frames by.
+    #[cfg(unix)]
     pub fn presented_on(&mut self, clock: u32) {
         self.clock.presented_on(clock as libc::clockid_t);
     }
@@ -207,7 +208,7 @@ impl NativeApp {
     /// nothing else moves it or waits for a frame drawn in full.
     pub(super) fn smooth_applies(&self, now: Instant) -> bool {
         self.smooth.allowed
-            && self.x11.is_none()
+            && self.on_wayland()
             && self.riding_iss()
             && self.iss.tle_epoch_unix_seconds().is_some()
             && (self.time.is_live() || (self.time.is_running() && self.time.rate == 1.0))
@@ -230,9 +231,14 @@ impl NativeApp {
     }
 
     /// Asks the compositor to say when the next frame of an output is seen.
+    #[cfg(windows)]
+    pub(super) fn ask_when_seen(&mut self, _output_id: u32) {}
+
+    /// Asks the compositor to say when the next frame of an output is seen.
+    #[cfg(unix)]
     pub(super) fn ask_when_seen(&mut self, output_id: u32) {
         let (Some(presentation), Some(queue), Some(layer)) =
-            (self.visibility.presentation.as_ref(), self.queue_handle.as_ref(), self.layers.get(&output_id)) else { return };
+            (self.visibility.globals.presentation.as_ref(), self.queue_handle.as_ref(), self.layers.get(&output_id)) else { return };
         presentation.feedback(&layer.surface, queue, FrameToken { output_id });
         self.flow(output_id);
     }

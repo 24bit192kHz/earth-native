@@ -9,7 +9,12 @@ dispatcher has a command this file has no section for.
 ## Transport
 
 - Socket: `$XDG_RUNTIME_DIR/earth-native.sock`. Without `XDG_RUNTIME_DIR` a
-  private directory under `/tmp` is used (`src/ipc.rs` `runtime_dir`).
+  private directory under `/tmp` is used (`src/ipc/unix.rs` `runtime_dir`).
+- On Windows it is a TCP port of this computer alone (`127.0.0.1`). The file
+  `%LOCALAPPDATA%\earth-native\earth-native.sock` holds its number and a
+  secret, `PORT SECRET`; a connection sends the secret and a newline before
+  its first request, so only programs that can read your files are served
+  (`src/ipc/windows.rs`).
 - One request per line, one reply line per request. A line that starts with
   `{` is JSON; anything else is the text protocol of `earth-native <command>`
   (`src/ipc.rs`).

@@ -78,8 +78,11 @@ pub const fn mip_tile_grid(mip: u16) -> (u32, u32) {
 
 pub struct UnrealCloudStreamer {
     req_tx: Option<SyncSender<TileKey>>,
-    done_rx: Receiver<(TileKey, Vec<u8>)>,
+    /// `None`: the tile could not be read.
+    done_rx: Receiver<(TileKey, Option<Vec<u8>>)>,
     in_flight: HashSet<TileKey>,
+    /// Never asked for again; the coarser level stays there.
+    failed: HashSet<TileKey>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -87,27 +90,27 @@ impl UnrealCloudStreamer {
     pub fn spawn(path: &Path, mips: [StarPanoramaMip; 2]) -> io::Result<Self> {
         let file = PackedFile::open(path)?;
         let (req_tx, req_rx) = mpsc::sync_channel::<TileKey>(512);
-        let (done_tx, done_rx) = mpsc::sync_channel::<(TileKey, Vec<u8>)>(UNREAL_UPLOAD_BATCH * 2);
+        let (done_tx, done_rx) = mpsc::sync_channel::<(TileKey, Option<Vec<u8>>)>(UNREAL_UPLOAD_BATCH * 2);
         let worker = thread::Builder::new()
             .name("earth-native-unreal-vt-io".to_string())
             .spawn(move || {
                 let mut buf = [0u8; UNREAL_TILE_BYTES];
                 while let Ok(key) = req_rx.recv() {
-                    let Some(mip) = mips.get(usize::from(key.mip)) else { continue };
-                    if read_wrapped_bc4_tile(&file, mip.byte_offset, mip.width, mip.height, key.x, key.y, &mut buf).is_ok()
-                        && done_tx.send((key, buf.to_vec())).is_err()
-                    {
+                    let read = mips.get(usize::from(key.mip)).is_some_and(|mip| {
+                        read_wrapped_bc4_tile(&file, mip.byte_offset, mip.width, mip.height, key.x, key.y, &mut buf).is_ok()
+                    });
+                    if done_tx.send((key, read.then(|| buf.to_vec()))).is_err() {
                         break;
                     }
                 }
             })?;
-        Ok(Self { req_tx: Some(req_tx), done_rx, in_flight: HashSet::new(), worker: Some(worker) })
+        Ok(Self { req_tx: Some(req_tx), done_rx, in_flight: HashSet::new(), failed: HashSet::new(), worker: Some(worker) })
     }
 
     pub fn request_tiles(&mut self, wanted: &[TileKey], resident_check: impl Fn(TileKey) -> bool) {
         let Some(tx) = self.req_tx.as_ref() else { return };
         for &key in wanted {
-            if resident_check(key) || self.in_flight.contains(&key) {
+            if resident_check(key) || self.in_flight.contains(&key) || self.failed.contains(&key) {
                 continue;
             }
             match tx.try_send(key) {
@@ -119,13 +122,28 @@ impl UnrealCloudStreamer {
     }
 
     pub fn poll_ready(&mut self) -> Option<(TileKey, Vec<u8>)> {
-        match self.done_rx.try_recv() {
-            Ok((key, payload)) => {
-                self.in_flight.remove(&key);
-                Some((key, payload))
+        loop {
+            match self.done_rx.try_recv() {
+                Ok((key, payload)) => {
+                    self.in_flight.remove(&key);
+                    match payload {
+                        Some(payload) => return Some((key, payload)),
+                        None => self.failed.insert(key),
+                    };
+                }
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => {
+                    self.in_flight.clear();
+                    return None;
+                }
             }
-            Err(TryRecvError::Empty | TryRecvError::Disconnected) => None,
         }
+    }
+
+    /// Tiles were asked for and have not come: frames must go on, also when
+    /// nothing moves.
+    pub fn busy(&self) -> bool {
+        !self.in_flight.is_empty()
     }
 }
 

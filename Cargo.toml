@@ -1,6 +1,6 @@
 [package]
 name = "earth-native"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 rust-version = "1.82"
 build = "build.rs"
@@ -19,15 +19,18 @@ path = "src/bin/earthvt_pack.rs"
 astronomy-engine-bindings = "=2.1.19"
 ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
 calloop = "0.13"
-calloop-wayland-source = "0.3"
 jpeg-encoder = "0.6"
-libc = "0.2"
 memmap2 = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
 zstd = { version = "0.13", default-features = false }
+jiff = { version = "0.2.38", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+
+[target.'cfg(unix)'.dependencies]
+calloop-wayland-source = "0.3"
+libc = "0.2"
 # libwayland is opened at run time (as Vulkan and XCB are), so one binary runs
 # on Wayland and on Xorg-only systems, and building needs no Wayland files.
 wayland-client = { version = "0.31", features = ["system", "dlopen"] }
@@ -36,7 +39,15 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 # Xorg frontend: XCB connection (for VK_KHR_xcb_surface), RandR monitors,
 # and the SHAPE input region that makes the desktop window click-through.
 x11rb = { version = "0.13", features = ["allow-unsafe-code", "dl-libxcb", "randr", "shape"] }
-jiff = { version = "0.2.38", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+
+[target.'cfg(windows)'.dependencies]
+# Windows has no time zone files of its own.
+jiff = { version = "0.2.38", default-features = false, features = ["tzdb-bundle-always"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_LibraryLoader",
+    "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
 
 [build-dependencies]
 cc = "1"

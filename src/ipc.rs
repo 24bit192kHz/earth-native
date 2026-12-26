@@ -3,15 +3,17 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, BufRead, BufReader, Read, Write},
-    os::unix::{
-        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-        io::AsRawFd,
-        net::{UnixListener, UnixStream},
-    },
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
 };
+
+/// The socket, its private directory and the lock, as this system has them.
+#[cfg_attr(windows, path = "ipc/windows.rs")]
+#[cfg_attr(not(windows), path = "ipc/unix.rs")]
+mod platform;
+pub use platform::{runtime_dir, runtime_dir_path, BoundSocket, Listener, Stream};
+use platform::{bind_listener_at, connect, detached, lock_at, private_file};
 
 pub const SOCKET_NAME: &str = "earth-native.sock";
 const LOCK_NAME: &str = "earth-native.lock";
@@ -177,47 +179,6 @@ impl Request {
     }
 }
 
-/// `$XDG_RUNTIME_DIR`, else a per-user `/tmp/earth-native-$UID` (a shared
-/// `/tmp` name could be squatted by another user). Not created here.
-pub fn runtime_dir_path() -> PathBuf {
-    runtime_dir_for(env::var_os("XDG_RUNTIME_DIR"), unsafe { libc::getuid() }).0
-}
-
-/// The runtime dir and whether it is the /tmp fallback that must be checked.
-fn runtime_dir_for(xdg_runtime_dir: Option<OsString>, uid: u32) -> (PathBuf, bool) {
-    match xdg_runtime_dir.filter(|value| !value.is_empty()) {
-        Some(dir) => (PathBuf::from(dir), false),
-        None => (PathBuf::from(format!("/tmp/earth-native-{uid}")), true),
-    }
-}
-
-/// The runtime dir, creating the /tmp fallback with mode 0700 and refusing
-/// one that is not a real directory owned by this user and closed to others.
-pub fn runtime_dir() -> io::Result<PathBuf> {
-    let uid = unsafe { libc::getuid() };
-    let (path, fallback) = runtime_dir_for(env::var_os("XDG_RUNTIME_DIR"), uid);
-    if fallback {
-        ensure_private_dir(&path, uid)?;
-    }
-    Ok(path)
-}
-
-fn ensure_private_dir(path: &Path, uid: u32) -> io::Result<()> {
-    match fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
-    }
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("{} is not a private directory owned by uid {uid}", path.display()),
-        ));
-    }
-    Ok(())
-}
-
 pub fn socket_path() -> io::Result<PathBuf> {
     Ok(runtime_dir()?.join(SOCKET_NAME))
 }
@@ -225,9 +186,7 @@ pub fn socket_path() -> io::Result<PathBuf> {
 /// The daemon's single-instance lock, held until the process exits. It is
 /// taken before the slow renderer start, so a second `serve` fails at once
 /// and `start` can tell a daemon that is still loading from none at all.
-pub struct InstanceLock {
-    _file: fs::File,
-}
+pub use platform::InstanceLock;
 
 pub fn lock_instance() -> io::Result<InstanceLock> {
     lock_at(&runtime_dir()?.join(LOCK_NAME))?
@@ -239,68 +198,8 @@ pub fn instance_running() -> bool {
     runtime_dir().and_then(|dir| lock_at(&dir.join(LOCK_NAME))).is_ok_and(|lock| lock.is_none())
 }
 
-/// `None` while another open file holds the lock.
-fn lock_at(path: &Path) -> io::Result<Option<InstanceLock>> {
-    let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(path)?;
-    loop {
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(Some(InstanceLock { _file: file }));
-        }
-        let error = io::Error::last_os_error();
-        match error.raw_os_error() {
-            Some(libc::EWOULDBLOCK) => return Ok(None),
-            Some(libc::EINTR) => continue,
-            _ => return Err(error),
-        }
-    }
-}
-
-/// The socket file this daemon bound, removed at shutdown only while the
-/// path still names it (a newer daemon may have replaced it).
-pub struct BoundSocket {
-    path: PathBuf,
-    identity: (u64, u64, i64, i64),
-}
-
-/// The socket file: device, inode and creation time (ext4 gives a freed
-/// inode number to the very next file, so the number alone is not enough).
-fn socket_identity(path: &Path) -> io::Result<(u64, u64, i64, i64)> {
-    fs::symlink_metadata(path).map(|m| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
-}
-
-impl BoundSocket {
-    pub fn remove(&self) {
-        let ours = socket_identity(&self.path).is_ok_and(|identity| identity == self.identity);
-        if ours {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-pub fn bind_listener() -> io::Result<(UnixListener, BoundSocket)> {
+pub fn bind_listener() -> io::Result<(Listener, BoundSocket)> {
     bind_listener_at(socket_path()?)
-}
-
-fn bind_listener_at(path: PathBuf) -> io::Result<(UnixListener, BoundSocket)> {
-    let listener = match UnixListener::bind(&path) {
-        Ok(listener) => listener,
-        Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
-            // The instance lock is ours, but a daemon too old to take it
-            // could still be serving here.
-            if request_at(&path, "status").is_ok() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrInUse,
-                    "earth-native is already running",
-                ));
-            }
-            fs::remove_file(&path)?;
-            UnixListener::bind(&path)?
-        }
-        Err(error) => return Err(error),
-    };
-    listener.set_nonblocking(true)?;
-    let identity = socket_identity(&path)?;
-    Ok((listener, BoundSocket { path, identity }))
 }
 
 pub fn request(request: Request) -> io::Result<String> {
@@ -341,11 +240,17 @@ pub fn capture_frame() -> Result<serde_json::Value, Box<dyn std::error::Error>> 
 }
 
 fn request_raw(message: &str) -> io::Result<String> {
-    request_at(&socket_path()?, message)
+    request_at(&socket_path()?, message).map_err(|error| match error.kind() {
+        // No socket, or one left by a program that is gone.
+        kind @ (io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
+            io::Error::new(kind, "the wallpaper is not running (earth-native start)")
+        }
+        _ => error,
+    })
 }
 
 fn request_at(path: &Path, message: &str) -> io::Result<String> {
-    let mut stream = UnixStream::connect(path)?;
+    let mut stream = connect(path)?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.write_all(message.as_bytes())?;
     stream.shutdown(std::net::Shutdown::Write)?;
@@ -362,13 +267,13 @@ const MAX_REQUEST_BYTES: usize = 4096;
 /// must not hold it for longer than this in total.
 const REQUEST_DEADLINE: Duration = Duration::from_millis(250);
 
-pub fn read_request(stream: &UnixStream) -> io::Result<Request> {
+pub fn read_request(stream: &Stream) -> io::Result<Request> {
     let line = read_line_bounded(stream, MAX_REQUEST_BYTES, REQUEST_DEADLINE)?;
     Request::parse(&line).map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))
 }
 
 /// One line (up to `limit` bytes, newline excluded) or EOF, within `budget`.
-fn read_line_bounded(mut stream: &UnixStream, limit: usize, budget: Duration) -> io::Result<String> {
+fn read_line_bounded(mut stream: &Stream, limit: usize, budget: Duration) -> io::Result<String> {
     let deadline = Instant::now() + budget;
     let mut line = Vec::with_capacity(64);
     let mut buffer = [0_u8; 256];
@@ -399,12 +304,19 @@ fn read_line_bounded(mut stream: &UnixStream, limit: usize, budget: Duration) ->
     String::from_utf8(line).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "request is not UTF-8"))
 }
 
-pub fn reply(mut stream: UnixStream, response: &str) {
+pub fn reply(mut stream: Stream, response: &str) {
     // Likewise a client that never reads cannot block the event loop.
     let _ = stream.set_write_timeout(Some(REQUEST_DEADLINE));
     let _ = writeln!(stream, "{response}");
 }
 
+/// The monitor under the pointer (the wallpaper knows which that is).
+#[cfg(windows)]
+pub fn selected_monitor() -> io::Result<String> {
+    Ok("pointer".to_owned())
+}
+
+#[cfg(unix)]
 pub fn selected_monitor() -> io::Result<String> {
     let output = Command::new("hyprctl")
         .args(["activeworkspace", "-j"])
@@ -444,6 +356,10 @@ fn log_path_for(xdg_state_home: Option<OsString>, home: Option<OsString>) -> Opt
 }
 
 pub fn log_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(dir) = crate::data_dir::local_app_data() {
+        return Some(dir.join("earth-native.log"));
+    }
     log_path_for(env::var_os("XDG_STATE_HOME"), env::var_os("HOME"))
 }
 
@@ -458,7 +374,7 @@ fn open_log(path: &Path) -> io::Result<fs::File> {
         rotated.push(".1");
         fs::rename(path, rotated)?;
     }
-    fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path)
+    private_file(fs::OpenOptions::new().create(true).append(true)).open(path)
 }
 
 pub fn start_daemon(debug: bool) -> Result<String, Box<dyn std::error::Error>> {
@@ -483,6 +399,7 @@ pub fn start_daemon(debug: bool) -> Result<String, Box<dyn std::error::Error>> {
                 let executable = env::current_exe()?;
                 let mut command = Command::new(executable);
                 command.arg("serve");
+                detached(&mut command);
                 if debug {
                     command.arg("--debug");
                 }
@@ -510,9 +427,9 @@ pub fn start_daemon(debug: bool) -> Result<String, Box<dyn std::error::Error>> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
-    use super::Request;
+    use super::{platform::{ensure_private_dir, runtime_dir_for}, Request};
     use std::{ffi::OsString, fs, os::unix::fs::PermissionsExt, path::PathBuf};
 
     /// A fresh directory under the session scratch area for filesystem tests.
@@ -581,11 +498,11 @@ mod tests {
     #[test]
     fn runtime_dir_falls_back_to_a_per_user_directory() {
         assert_eq!(
-            super::runtime_dir_for(Some(OsString::from("/run/user/1000")), 1000),
+            runtime_dir_for(Some(OsString::from("/run/user/1000")), 1000),
             (PathBuf::from("/run/user/1000"), false)
         );
         for unset in [None, Some(OsString::new())] {
-            assert_eq!(super::runtime_dir_for(unset, 1234), (PathBuf::from("/tmp/earth-native-1234"), true));
+            assert_eq!(runtime_dir_for(unset, 1234), (PathBuf::from("/tmp/earth-native-1234"), true));
         }
     }
 
@@ -594,17 +511,17 @@ mod tests {
         let root = scratch("private");
         let uid = unsafe { libc::getuid() };
         let fresh = root.join("fresh");
-        super::ensure_private_dir(&fresh, uid).unwrap();
+        ensure_private_dir(&fresh, uid).unwrap();
         assert_eq!(fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o700);
-        super::ensure_private_dir(&fresh, uid).unwrap();
+        ensure_private_dir(&fresh, uid).unwrap();
         let open = root.join("open");
         fs::create_dir(&open).unwrap();
         fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(super::ensure_private_dir(&open, uid).is_err());
+        assert!(ensure_private_dir(&open, uid).is_err());
         let link = root.join("link");
         std::os::unix::fs::symlink(&fresh, &link).unwrap();
-        assert!(super::ensure_private_dir(&link, uid).is_err());
-        assert!(super::ensure_private_dir(&fresh, uid.wrapping_add(1)).is_err());
+        assert!(ensure_private_dir(&link, uid).is_err());
+        assert!(ensure_private_dir(&fresh, uid.wrapping_add(1)).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 

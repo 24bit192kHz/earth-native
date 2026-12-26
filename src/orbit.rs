@@ -251,6 +251,10 @@ impl IssTracker {
 }
 
 fn tle_cache_path() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(dir) = crate::data_dir::local_app_data() {
+        return dir.join("iss.tle");
+    }
     let base = env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
@@ -556,7 +560,8 @@ mod tests {
             Some((-1, 999_999))
         );
         assert_eq!(
-            unix_utc_timestamp(UNIX_EPOCH - Duration::from_nanos(1)),
+            // (The smallest step of the clock of Windows.)
+            unix_utc_timestamp(UNIX_EPOCH - Duration::from_nanos(100)),
             Some((-1, 999_999))
         );
     }

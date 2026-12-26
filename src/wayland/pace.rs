@@ -36,12 +36,15 @@ pub(super) struct Clock {
 
 impl Clock {
     pub fn new() -> Self {
+        #[cfg_attr(windows, allow(unused_mut))]
         let mut clock = Self { zero: Instant::now(), zero_presented: f64::NAN };
+        #[cfg(unix)]
         clock.presented_on(libc::CLOCK_MONOTONIC);
         clock
     }
 
     /// Presentation times count on this clock of the system's.
+    #[cfg(unix)]
     pub fn presented_on(&mut self, id: libc::clockid_t) {
         let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
         // SAFETY: `time` is a valid timespec to write to.
@@ -218,6 +221,7 @@ mod tests {
         }).collect()
     }
 
+    #[cfg(unix)]
     #[test]
     fn frames_are_timed_by_the_clock_the_compositor_names() {
         let mut clock = Clock::new();

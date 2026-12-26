@@ -48,6 +48,8 @@ fn candidates() -> Vec<PathBuf> {
     if let Some(dir) = env::var_os("EARTH_NATIVE_DATA_DIR") {
         paths.push(PathBuf::from(dir));
     }
+    #[cfg(windows)]
+    paths.extend(local_app_data());
     if let Some(dir) = env::var_os("XDG_DATA_HOME") {
         paths.push(PathBuf::from(dir).join("earth-native"));
     }
@@ -67,7 +69,18 @@ fn candidates() -> Vec<PathBuf> {
 /// The user's own data directory, whether it exists yet or not: the order of
 /// `DATA` in pipeline/data_pipeline.py (empty values are unset).
 pub fn user_data_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if env::var_os("EARTH_NATIVE_DATA_DIR").is_none_or(|dir| dir.is_empty()) {
+        return local_app_data();
+    }
     user_data_dir_from(|name| env::var_os(name))
+}
+
+/// `%LOCALAPPDATA%\earth-native`: textures, settings, log and lock. Windows
+/// lets no other user read there.
+#[cfg(windows)]
+pub fn local_app_data() -> Option<PathBuf> {
+    env::var_os("LOCALAPPDATA").filter(|dir| !dir.is_empty()).map(|dir| PathBuf::from(dir).join("earth-native"))
 }
 
 fn user_data_dir_from(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {

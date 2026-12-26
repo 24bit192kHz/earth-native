@@ -439,10 +439,10 @@ impl NativeApp {
                         self.pointer.last_position = Some((f64::from(press.event_x), f64::from(press.event_y)));
                         self.mark_interactive();
                     }
-                    button if button == u8::from(ButtonIndex::M4) && self.control_zoom(-NativeApp::input_zoom_step(ctrl)) => {
+                    button if button == u8::from(ButtonIndex::M4) && self.control_zoom(NativeApp::input_zoom_step(ctrl)) => {
                         self.mark_interactive();
                     }
-                    button if button == u8::from(ButtonIndex::M5) && self.control_zoom(NativeApp::input_zoom_step(ctrl)) => {
+                    button if button == u8::from(ButtonIndex::M5) && self.control_zoom(-NativeApp::input_zoom_step(ctrl)) => {
                         self.mark_interactive();
                     }
                     _ => {}

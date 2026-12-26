@@ -8,6 +8,9 @@ use std::{
 mod atmosphere;
 
 fn main() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        windows_resources();
+    }
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let shader_dir = manifest_dir.join("shaders");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
@@ -214,5 +217,42 @@ fn compile_sgp4(manifest_dir: &Path) {
         println!("cargo:rerun-if-changed={}", path.display());
         build.file(path);
     }
+    let windows = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+    if windows {
+        build.cpp_link_stdlib(None);
+    }
     build.compile("earth_sgp4");
+    if windows {
+        static_cpp_library();
+    }
+}
+
+/// The C++ library goes into the program: Windows has none of MinGW's.
+fn static_cpp_library() {
+    let compiler = cc::Build::new().cpp(true).get_compiler();
+    let library = compiler.to_command().arg("-print-file-name=libstdc++.a").output().expect("could not ask the C++ compiler for its library");
+    let library = PathBuf::from(String::from_utf8_lossy(&library.stdout).trim());
+    println!("cargo:rustc-link-search=native={}", library.parent().unwrap().display());
+    println!("cargo:rustc-link-lib=static:-bundle=stdc++");
+}
+
+/// The program's icon, name and manifest, through windres of the MinGW tools
+/// that link it anyway (EARTH_NATIVE_WINDRES names another).
+fn windows_resources() {
+    println!("cargo:rerun-if-changed=packaging/windows");
+    println!("cargo:rerun-if-env-changed=EARTH_NATIVE_WINDRES");
+    let windres = env::var("EARTH_NATIVE_WINDRES").unwrap_or_else(|_| "x86_64-w64-mingw32-windres".into());
+    let object = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("windows-resources.o");
+    let version = env::var("CARGO_PKG_VERSION").unwrap();
+    let status = Command::new(&windres)
+        .args(["--include-dir", "packaging/windows", "packaging/windows/earth-native.rc"])
+        .arg(format!("-DVERSION_TEXT=\\\"{version}\\\""))
+        .arg(format!("-DVERSION_NUMBERS={},0", version.replace('.', ",")))
+        .arg("-o")
+        .arg(&object)
+        .status();
+    if !status.as_ref().is_ok_and(|status| status.success()) {
+        panic!("{windres} could not make the program's resources: {status:?}");
+    }
+    println!("cargo:rustc-link-arg-bins={}", object.display());
 }

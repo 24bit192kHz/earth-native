@@ -114,7 +114,7 @@ impl Item {
     fn target(&self, data: &Path, textures: &Path) -> PathBuf {
         match self.path.strip_prefix("textures/") {
             Some(name) => textures.join(name),
-            None => data.join(&self.path),
+            None => data.join(self.path.replace('/', std::path::MAIN_SEPARATOR_STR)),
         }
     }
 }
@@ -254,6 +254,7 @@ pub fn run(args: Vec<String>) -> Result<(), Fail> {
             Ok(())
         }
         Some((&"get", names)) => get(&manifest, &chosen(names)?, &data, &textures, replace),
+        Some((&"check", [])) => check(&manifest, &installed(&manifest, &data, &textures), &data, &textures),
         Some((&"check", names)) => check(&manifest, &chosen(names)?, &data, &textures),
         Some((&"remove", names)) if !names.is_empty() => remove(&manifest, &chosen(names)?, &data, &textures),
         _ => Err(USAGE.into()),
@@ -262,15 +263,37 @@ pub fn run(args: Vec<String>) -> Result<(), Fail> {
 
 const USAGE: &str = "usage: earth-native data [get [SET...] [--replace] | check [SET...] | remove SET...]";
 
+/// How many files of a set are here.
+fn here(manifest: &Manifest, set: &Set, data: &Path, textures: &Path) -> usize {
+    set.files.iter().filter(|item| state(manifest, item, &item.target(data, textures)) != State::Missing).count()
+}
+
+/// The set that is here whole and takes the place of this one, which is not.
+fn in_place_of<'a>(manifest: &'a Manifest, set: &Set, data: &Path, textures: &Path) -> Option<&'a Set> {
+    let whole = |set: &Set| here(manifest, set, data, textures) == set.files.len();
+    let shared = |other: &Set| other.files.iter().any(|x| set.files.iter().any(|y| x.path == y.path));
+    if whole(set) {
+        return None;
+    }
+    manifest.sets.iter().find(|other| other.name != set.name && shared(other) && whole(other))
+}
+
+/// The sets to check when none are named: those that were fetched, whole or
+/// in part, or else all that belong here.
+fn installed<'a>(manifest: &'a Manifest, data: &Path, textures: &Path) -> Vec<&'a Set> {
+    let sets: Vec<&Set> = manifest
+        .sets
+        .iter()
+        .filter(|set| here(manifest, set, data, textures) > 0 && in_place_of(manifest, set, data, textures).is_none())
+        .collect();
+    if sets.is_empty() { manifest.complete() } else { sets }
+}
+
 fn list(manifest: &Manifest, data: &Path, textures: &Path) {
     println!("Texture sets in {}", data.display());
-    let whole = |set: &Set| set.files.iter().all(|item| state(manifest, item, &item.target(data, textures)) != State::Missing);
-    let shared = |a: &Set, b: &Set| a.files.iter().any(|x| b.files.iter().any(|y| x.path == y.path));
-    let replaced = |set: &Set| !whole(set) && manifest.sets.iter().any(|other| other.instead_of.is_some() && other.name != set.name && shared(other, set) && whole(other));
     for set in &manifest.sets {
-        let here = set.files.iter().filter(|item| state(manifest, item, &item.target(data, textures)) != State::Missing).count();
-        let status = match here {
-            _ if replaced(set) => "a lighter one".to_owned(),
+        let status = match here(manifest, set, data, textures) {
+            _ if in_place_of(manifest, set, data, textures).is_some() => if set.instead_of.is_some() { "not needed" } else { "a lighter one" }.to_owned(),
             0 => "not here".to_owned(),
             n if n == set.files.len() => "installed".to_owned(),
             n => format!("{n} of {} files", set.files.len()),
@@ -587,9 +610,16 @@ fn free_space(path: &Path) -> Option<u64> {
     (unsafe { libc::statvfs(path.as_ptr(), &mut stat) } == 0).then(|| stat.f_bavail as u64 * stat.f_frsize as u64)
 }
 
-#[cfg(not(unix))]
-fn free_space(_path: &Path) -> Option<u64> {
-    None
+#[cfg(windows)]
+fn free_space(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0;
+    // SAFETY: a NUL-terminated path and a number the call fills in.
+    let known = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(path.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut())
+    };
+    (known != 0).then_some(free)
 }
 
 #[cfg(test)]
@@ -661,6 +691,32 @@ mod tests {
         assert!(check(&released, &sets, &data, &textures).is_err());
         remove(&released, &sets, &data, &textures).unwrap();
         assert!(!data.join("vt/big").exists() && !textures.join("mars.bc1.json").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_check_without_names_is_of_what_was_fetched() {
+        let item = |path: &str, bytes| Item { path: path.into(), parts: vec![Part { asset: path.into(), bytes, sha256: String::new() }], text: None };
+        let set = |name: &str, instead_of: Option<&str>, files| Set { name: name.into(), about: String::new(), instead_of: instead_of.map(Into::into), files };
+        let manifest = Manifest { url: String::new(), sets: vec![
+            set("base", None, vec![item("textures/moon", 1)]),
+            set("earth", None, vec![item("textures/ground", 20), item("textures/relief", 10)]),
+            set("light", Some("earth"), vec![item("textures/ground", 2)]),
+        ] };
+        let root = env::temp_dir().join(format!("earth-native-packs-installed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let textures = root.join("textures");
+        fs::create_dir_all(&textures).unwrap();
+        let names = || installed(&manifest, &root, &textures).iter().map(|set| set.name.clone()).collect::<Vec<_>>().join(" ");
+        let write = |name: &str, bytes| fs::write(textures.join(name), vec![0u8; bytes]).unwrap();
+        assert_eq!(names(), "base earth", "nothing here: all that belongs here is missing");
+        write("moon", 1);
+        write("ground", 2);
+        assert_eq!(names(), "base light");
+        write("ground", 20);
+        assert_eq!(names(), "base earth", "an interrupted fetch is not whole");
+        write("relief", 10);
+        assert_eq!(names(), "base earth");
         fs::remove_dir_all(root).unwrap();
     }
 

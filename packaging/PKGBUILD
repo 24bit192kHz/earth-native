@@ -2,7 +2,7 @@
 # Builds the program and installs it for every user. The textures are not in
 # the package: each user fetches a set once with `earth-native data get`.
 pkgname=earth-native
-pkgver=2.0.0
+pkgver=2.1.0
 pkgrel=1
 pkgdesc="Physically based live Earth and planets desktop background for Wayland and Xorg (Vulkan)"
 arch=('x86_64' 'aarch64')

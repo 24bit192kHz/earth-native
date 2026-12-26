@@ -234,8 +234,10 @@ impl VirtualTextureStreamer {
     /// True while requested pages are queued, being read, or awaiting
     /// upload: the renderer keeps drawing frames until the view is resident
     /// (a static view is otherwise motion-gated and would stall streaming).
+    /// Feedback waits for the next frame, so that frame must come: a view
+    /// reached in one step stayed blurred until something moved.
     pub fn busy(&self) -> bool {
-        !self.pending.is_empty() || !self.in_flight.is_empty()
+        !self.pending.is_empty() || !self.in_flight.is_empty() || !self.feedback_frames.is_empty()
     }
 
     pub fn residency(&self) -> &ResidencyTracker {
@@ -685,6 +687,21 @@ mod tests {
         assert_eq!(streamer.dispatch_feedback(2).unwrap(), 1);
         assert_eq!(receiver.recv().unwrap().key, first);
     }
+    #[test]
+    fn a_view_reached_in_one_frame_asks_for_the_next() {
+        let (mut streamer, requests) = VirtualTextureStreamer::new_for_test(4);
+        assert!(!streamer.busy());
+        streamer.submit_feedback(0, vec![TileRequest::visible(TileKey::new(1, 0, 0, 0), 10, 0)], false);
+        assert!(streamer.busy(), "nothing is sent before the next frame");
+        streamer.dispatch_feedback(1).unwrap();
+        assert!(streamer.busy() && requests.try_recv().is_ok());
+        // A view that needs nothing comes to rest.
+        let (mut streamer, _requests) = VirtualTextureStreamer::new_for_test(4);
+        streamer.submit_feedback(0, Vec::new(), false);
+        streamer.dispatch_feedback(1).unwrap();
+        assert!(!streamer.busy());
+    }
+
     #[test]
     fn stale_unaffirmed_requests_expire_from_pending() {
         let (mut streamer, receiver) = VirtualTextureStreamer::new_for_test(1);

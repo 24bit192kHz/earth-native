@@ -193,6 +193,11 @@ impl UnrealCloudVt {
         Ok(())
     }
 
+    /// A batch is on its way; a later frame shows it.
+    pub fn uploading(&self) -> bool {
+        self.staging.as_ref().is_some_and(|staging| !staging.pending.is_empty())
+    }
+
     pub unsafe fn poll_upload(&mut self, device: &Device) -> RendererResult<bool> {
         let Some(staging) = self.staging.as_mut() else { return Ok(true); };
         if staging.pending.is_empty() {

@@ -15,7 +15,7 @@ renderer fills these in from the data directory unless already set),
 
 | Variable | Read in | Kind | What it does |
 |---|---|---|---|
-| `EARTH_NATIVE_BACKEND` | `src/main.rs` | setting | `wayland` or `x11` forces the display backend; otherwise Wayland when a Wayland display exists, then Xorg. |
+| `EARTH_NATIVE_BACKEND` | `src/main.rs` | setting | `wayland` or `x11` forces the display backend (not on Windows, which has one); otherwise Wayland when a Wayland display exists, then Xorg. |
 | `EARTH_NATIVE_DATA_DIR` | `src/data_dir.rs`, `src/wayland/control.rs`, `pipeline/data_pipeline.py` | setting | The data directory (textures, virtual textures, weather, places, climate) instead of `$XDG_DATA_HOME/earth-native`. |
 | `EARTH_NATIVE_DATA_URL` | `src/packs.rs` | setting | Where `earth-native data` fetches from instead of the release: another mirror, or a folder as `file:///path`. |
 | `EARTH_NATIVE_DATA_MANIFEST` | `src/packs.rs` | test hook | A list of texture sets to use instead of the one compiled in (`assets/data-manifest.json`). |
@@ -83,6 +83,8 @@ The unit tests set the five `NO_` switches so they stay offline.
 | Variable | Read in | Kind | What it does |
 |---|---|---|---|
 | `EARTH_NATIVE_GLSLC` | `build.rs` | build | The shader compiler to run instead of `glslc` on `PATH`. |
+| `EARTH_NATIVE_WINDRES` | `build.rs` | build | The resource compiler for the Windows program instead of `x86_64-w64-mingw32-windres`. |
+| `EARTH_NATIVE_RELEASES` | `install.sh`, `install.ps1` | test hook | Where the installers fetch the program instead of the latest release on GitHub. |
 | `EARTH_NATIVE_LIBSGP4_DIR` | `build.rs` | build | A libsgp4 source directory instead of the vendored one. |
 | `EARTH_NATIVE_CHECK_PYTHON` | `tools/check` | test hook | The Python that runs the pipeline tests. |
 | `EARTH_NATIVE_BIN` | `tools/earth-native-aim` | test hook | The renderer CLI the tool drives (default: `earth-native` on `PATH`). |

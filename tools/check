@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the checks CI runs, locally, in CI's order.
+# Run the checks CI runs, locally, in CI's order, and compile the Windows program.
 # usage: tools/check [--quick]
 #   --quick  skip the two release builds (the tests do not need them)
 # Environment: EARTH_NATIVE_CHECK_PYTHON picks the Python for the pipeline tests.
@@ -34,6 +34,13 @@ if [[ $quick -eq 1 ]]; then
 else
   echo "== texture baker build (tools/earth-bake)"
   cargo build --manifest-path tools/earth-bake/Cargo.toml --locked
+fi
+
+echo "== Windows program"
+if command -v x86_64-w64-mingw32-g++ >/dev/null 2>&1 && [[ -d "$(rustc --print sysroot)/lib/rustlib/x86_64-pc-windows-gnu" ]]; then
+  cargo check --release --locked --all-targets --target x86_64-pc-windows-gnu
+else
+  echo "skipped: needs MinGW-w64 and the Rust target x86_64-pc-windows-gnu"
 fi
 
 echo "== shellcheck"

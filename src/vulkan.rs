@@ -700,7 +700,11 @@ impl ShaderFrame {
 
 /// The native window a Vulkan output presents to.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(windows, allow(dead_code))]
 pub enum SurfaceSource {
+    /// A window of this process on Windows.
+    #[cfg(windows)]
+    Win32 { window: vk::HWND },
     /// A wlr-layer-shell background surface.
     Wayland { display: *mut vk::wl_display, surface: *mut vk::wl_surface },
     /// An Xorg desktop-type window on an XCB connection.
@@ -787,6 +791,8 @@ pub struct Renderer {
     surface_loader: ash::khr::surface::Instance,
     wayland_surface_loader: Option<ash::khr::wayland_surface::Instance>,
     xcb_surface_loader: Option<ash::khr::xcb_surface::Instance>,
+    #[cfg(windows)]
+    win32_surface_loader: ash::khr::win32_surface::Instance,
     device: Option<DeviceState>,
     outputs: HashMap<u32, OutputTarget>,
     suspended_outputs: HashSet<u32>,
@@ -2933,7 +2939,8 @@ impl Renderer {
         let moon_preview = load_optional_moon_preview()?;
         let planet_previews = load_optional_planet_previews()?;
         let saturn_ring_preview = load_optional_saturn_ring_preview()?;
-        let entry = unsafe { Entry::load()? };
+        let entry = unsafe { Entry::load() }
+            .map_err(|error| format!("Vulkan is missing, it comes with the graphics driver ({error})"))?;
         let application_name = CString::new("earth-native")?;
         let engine_name = CString::new("earth-native")?;
         let application_info = vk::ApplicationInfo::default()
@@ -2950,10 +2957,17 @@ impl Renderer {
         };
         let has_wayland = has_extension(vk::KHR_WAYLAND_SURFACE_NAME);
         let has_xcb = has_extension(vk::KHR_XCB_SURFACE_NAME);
+        #[cfg(windows)]
+        if !has_extension(vk::KHR_WIN32_SURFACE_NAME) {
+            return Err("the Vulkan driver does not draw into windows (no VK_KHR_win32_surface)".into());
+        }
+        #[cfg(unix)]
         if !has_wayland && !has_xcb {
             return Err("Vulkan loader offers neither VK_KHR_wayland_surface nor VK_KHR_xcb_surface".into());
         }
         let mut extensions = vec![vk::KHR_SURFACE_NAME.as_ptr()];
+        #[cfg(windows)]
+        extensions.push(vk::KHR_WIN32_SURFACE_NAME.as_ptr());
         if has_wayland {
             extensions.push(vk::KHR_WAYLAND_SURFACE_NAME.as_ptr());
         }
@@ -2969,6 +2983,8 @@ impl Renderer {
             has_wayland.then(|| ash::khr::wayland_surface::Instance::new(&entry, &instance));
         let xcb_surface_loader =
             has_xcb.then(|| ash::khr::xcb_surface::Instance::new(&entry, &instance));
+        #[cfg(windows)]
+        let win32_surface_loader = ash::khr::win32_surface::Instance::new(&entry, &instance);
 
         // Process-lifetime status labels, computed once: the bundle moves into
         // the struct below, and the env is fixed at startup.
@@ -2983,6 +2999,8 @@ impl Renderer {
             surface_loader,
             wayland_surface_loader,
             xcb_surface_loader,
+            #[cfg(windows)]
+            win32_surface_loader,
             device: None,
             outputs: HashMap::new(),
             suspended_outputs: HashSet::new(),
@@ -3112,6 +3130,13 @@ impl Renderer {
                     .display(display)
                     .surface(surface);
                 loader.create_wayland_surface(&create_info, None)?
+            }
+            #[cfg(windows)]
+            SurfaceSource::Win32 { window } => {
+                let create_info = vk::Win32SurfaceCreateInfoKHR::default()
+                    .hinstance(windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) as vk::HINSTANCE)
+                    .hwnd(window);
+                self.win32_surface_loader.create_win32_surface(&create_info, None)?
             }
             SurfaceSource::Xcb { connection, window } => {
                 let loader = self
@@ -4059,7 +4084,13 @@ impl Renderer {
             || !self.vt_pending_jobs.is_empty()
             || self.vt_streamer.as_ref().is_some_and(VirtualTextureStreamer::busy)
             || !self.static_pending_jobs.is_empty()
-            || self.static_streamer.as_ref().is_some_and(VirtualTextureStreamer::busy);
+            || self.static_streamer.as_ref().is_some_and(VirtualTextureStreamer::busy)
+            || self.device.as_ref().and_then(|device| device.unreal_cloud_vt.as_ref()).is_some_and(|clouds| {
+                clouds.is_active()
+                    && (clouds.uploading()
+                        || !self.unreal_cloud_ready.is_empty()
+                        || self.unreal_cloud_streamer.as_ref().is_some_and(UnrealCloudStreamer::busy))
+            });
         // Integer body id carried in `sun_direction.w` (0=Earth, 1=Jupiter,
         // 2=Mercury, 3=Mars, 4=Saturn) so the shared push-constant layout
         // stays identical across every pipeline.

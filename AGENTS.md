@@ -18,6 +18,9 @@ Run `tools/check` before you call a change done. It runs everything CI runs:
 5. `shellcheck` on the shell scripts (skipped with a message if shellcheck is missing)
 6. The pipeline unit tests, `python -m unittest` over the `test_*.py` modules in `pipeline/`
 
+It also compiles the Windows program and its tests (CI does not; skipped with a message without the Rust target
+`x86_64-pc-windows-gnu` and MinGW-w64). They run only on a Windows machine: copy the test `.exe` there.
+
 `tools/check --quick` skips the two release builds (steps 2 and 4). The tests
 do not need them. The script ends with `check: all passed` on success.
 
@@ -51,7 +54,8 @@ Run one with `cargo test --release <name> -- --ignored --nocapture`.
 
 # Layout
 
-- `src/`: Rust renderer (Vulkan; Wayland, or Xorg via `EARTH_NATIVE_BACKEND=x11`)
+- `src/`: Rust renderer (Vulkan; Wayland, Xorg via `EARTH_NATIVE_BACKEND=x11`, or Windows). `src/wayland.rs` is the
+  app itself on all three; `wayland/shell.rs`, `wayland/x11.rs` and `wayland/win32.rs` hold its windows
 - `shaders/`: GLSL, compiled by `build.rs` with `glslc`
 - `pipeline/`: Python weather service and asset builders
 - `tools/`: scripts without file extensions
@@ -62,5 +66,6 @@ Run one with `cargo test --release <name> -- --ignored --nocapture`.
 1. `tools/package-data DATA_DIR`: only when textures change. Makes the sets and rewrites
    `assets/data-manifest.json`, which is compiled into the program. Upload `dist/data/assets/*` to a new
    `data-N` release with `--latest=false`: older programs keep reading theirs.
-2. `tools/package-release` (needs `cargo-zigbuild` and `zig`): the portable programs for x86_64 and aarch64 and
-   the installer. Upload `dist/release/*` as `vX.Y.Z`; `install.sh` follows the latest release.
+2. `tools/package-release` (needs `cargo-zigbuild`, `zig` and MinGW-w64): the portable programs for Linux x86_64 and
+   aarch64 and Windows, and both installers. Upload `dist/release/*` as `vX.Y.Z`; `install.sh` and `install.ps1`
+   follow the latest release.

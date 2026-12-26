@@ -1,3 +1,6 @@
+// Much of what follows the compositor has nothing to do on Windows.
+#![cfg_attr(windows, allow(dead_code))]
+
 /// The log. The standard macro panics when stderr cannot be written (its reader
 /// gone, the disk full), and a panic here ends the wallpaper: such a line is
 /// dropped instead. (Tests keep the standard one, which captures their output.)
@@ -53,7 +56,9 @@ use calloop::{
     timer::{TimeoutAction, Timer},
     EventLoop, Interest, Mode, PostAction,
 };
+#[cfg(unix)]
 use calloop_wayland_source::WaylandSource;
+#[cfg(unix)]
 use wayland_client::Connection;
 
 use crate::{ipc::Request, vulkan::Renderer, wayland::NativeApp};
@@ -298,11 +303,13 @@ fn parse_debug_flag(
 }
 
 /// Which display server hosts the background.
+#[cfg(unix)]
 enum Backend {
     Wayland,
     X11,
 }
 
+#[cfg(unix)]
 impl Backend {
     /// `EARTH_NATIVE_BACKEND=wayland|x11` forces one; otherwise Wayland when
     /// a Wayland display is available, then Xorg.
@@ -348,13 +355,20 @@ fn serve(debug_screenshots: bool) -> Result<(), Box<dyn std::error::Error>> {
     let renderer = Renderer::new(debug_screenshots, quality, bundle)?;
     let mut event_loop: EventLoop<NativeApp> = EventLoop::try_new()?;
     let loop_handle = event_loop.handle();
+    #[cfg(windows)]
+    let mut app = {
+        let mut app = NativeApp::new(renderer, debug_screenshots)?;
+        wayland::win32::attach(&mut app, &loop_handle)?;
+        app
+    };
+    #[cfg(unix)]
     let mut app = match Backend::from_environment()? {
         Backend::Wayland => {
             let connection = Connection::connect_to_env()?;
             let mut queue = connection.new_event_queue();
             let queue_handle = queue.handle();
             let display = connection.display();
-            let mut app = NativeApp::new(display.clone(), queue_handle.clone(), renderer, debug_screenshots)?;
+            let mut app = NativeApp::new_wayland(display.clone(), queue_handle.clone(), renderer, debug_screenshots)?;
             display.get_registry(&queue_handle, ());
             queue.roundtrip(&mut app)?;
             WaylandSource::new(connection, queue).insert(loop_handle.clone())?;
@@ -362,7 +376,7 @@ fn serve(debug_screenshots: bool) -> Result<(), Box<dyn std::error::Error>> {
             app
         }
         Backend::X11 => {
-            let mut app = NativeApp::new_x11(renderer, debug_screenshots)?;
+            let mut app = NativeApp::new(renderer, debug_screenshots)?;
             wayland::x11::attach(&mut app, &loop_handle)?;
             eprintln!("earth-native: backend=x11 (EWMH desktop windows)");
             app
@@ -373,7 +387,8 @@ fn serve(debug_screenshots: bool) -> Result<(), Box<dyn std::error::Error>> {
     let socket = std::rc::Rc::new(socket);
     let sub_handle = loop_handle.clone();
     loop_handle.insert_source(
-        Generic::new(listener, Interest::READ, Mode::Edge),
+        // (Windows knows no edges, and the loop below empties the queue.)
+        Generic::new(listener, Interest::READ, if cfg!(windows) { Mode::Level } else { Mode::Edge }),
         move |_, listener, app| {
             loop {
                 match listener.accept() {
@@ -411,6 +426,7 @@ fn serve(debug_screenshots: bool) -> Result<(), Box<dyn std::error::Error>> {
                     // with the next client instead of spinning on the backlog.
                     Err(error) => {
                         eprintln!("earth-native: IPC accept failed: {error}");
+                        #[cfg(unix)]
                         if matches!(error.raw_os_error(), Some(libc::ECONNABORTED | libc::EPROTO)) {
                             continue;
                         }
@@ -455,6 +471,8 @@ fn serve(debug_screenshots: bool) -> Result<(), Box<dyn std::error::Error>> {
         let mut due = Instant::now();
         while !app.stopping() {
             event_loop.dispatch(Some(due.saturating_duration_since(Instant::now())), &mut app)?;
+            #[cfg(windows)]
+            app.win32_dispatch();
             // A window that just uncovered the wallpaper wants a current
             // frame at once, and what else happened may want the next one
             // sooner than was planned before it.
@@ -462,6 +480,7 @@ fn serve(debug_screenshots: bool) -> Result<(), Box<dyn std::error::Error>> {
             let now = Instant::now();
             due = due.min(now + app.next_frame_interval());
             if woken || now >= due {
+                #[cfg(unix)]
                 app.x11_dispatch_events();
                 render(&mut app, &socket);
                 due = Instant::now() + app.next_frame_interval();

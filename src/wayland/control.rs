@@ -11,7 +11,6 @@ use serde_json::{json, Value};
 use std::{
     io::{ErrorKind, Read, Write},
     sync::Arc,
-    os::unix::net::UnixStream,
     path::PathBuf,
 };
 
@@ -265,6 +264,10 @@ pub(super) fn user_data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("EARTH_NATIVE_DATA_DIR") {
         return PathBuf::from(dir);
     }
+    #[cfg(windows)]
+    if let Some(dir) = crate::data_dir::local_app_data() {
+        return dir;
+    }
     if let Some(dir) = std::env::var_os("XDG_DATA_HOME") {
         return PathBuf::from(dir).join("earth-native");
     }
@@ -274,6 +277,10 @@ pub(super) fn user_data_dir() -> PathBuf {
 /// Fallback data dir for read-only Unreal assets when `EARTH_NATIVE_DATA_DIR`
 /// points to an isolated scratch or override directory.
 fn default_unreal_fallback_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(dir) = crate::data_dir::local_app_data() {
+        return Some(dir);
+    }
     if let Some(dir) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(dir).join("earth-native"));
     }
@@ -725,7 +732,7 @@ fn analog_clouds(source: &AnalogSource, months: &[u8], grid: (usize, usize), now
 
 /// One panel (or script) listening on the socket.
 pub(super) struct Subscriber {
-    stream: UnixStream,
+    stream: ipc::Stream,
     inbox: Vec<u8>,
     /// Lines not yet taken by a slow reader (written as it drains).
     outbox: Vec<u8>,
@@ -1630,7 +1637,7 @@ impl NativeApp {
 
     // ----- subscribers
 
-    pub fn add_subscriber(&mut self, mut stream: UnixStream, hz: f64) {
+    pub fn add_subscriber(&mut self, mut stream: ipc::Stream, hz: f64) {
         let hz = if hz.is_finite() { hz.clamp(0.5, 20.0) } else { 10.0 };
         let first = self.state_json();
         if writeln!(stream, "{first}").is_err() || stream.set_nonblocking(true).is_err() {

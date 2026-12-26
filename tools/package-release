@@ -3,31 +3,52 @@
 #   install.sh                            the one-line installer
 #   earth-native-linux-x86_64.tar.gz      program, live feed, panel, installer
 #   earth-native-linux-aarch64.tar.gz
+#   install.ps1, earth-native-windows-x86_64.zip   the same for Windows
 #   SHA256SUMS
 # The textures are a release of their own (tools/package-data).
 #
-# usage: tools/package-release [ARCH...]
+# usage: tools/package-release [x86_64 | aarch64 | windows]...
 # Needs cargo-zigbuild and zig on the PATH (python -m venv v; v/bin/pip install
 # cargo-zigbuild ziglang; PATH=$PWD/v/bin:$PATH): zig links against an old
-# glibc, so one program runs on every distribution since 2018.
+# glibc, so one program runs on every distribution since 2018. The Windows
+# program needs the MinGW-w64 compiler (x86_64-w64-mingw32-gcc) and zip.
 # Then: gh release create vX.Y.Z --title "earth-native X.Y.Z" dist/release/*
 set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 glibc=2.28
-if [[ $# -eq 0 ]]; then set -- x86_64 aarch64; fi
+if [[ $# -eq 0 ]]; then set -- x86_64 aarch64 windows; fi
 command -v cargo-zigbuild >/dev/null || { echo "cargo-zigbuild is not on the PATH (see the top of this script)" >&2; exit 1; }
 rm -rf dist/release
 mkdir -p dist/release
 export CARGO_TARGET_DIR="$root/target/portable"
 # The builder's home directory stays out of the program's messages.
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry/src= --remap-path-prefix=$root=earth-native"
+export CXXFLAGS="${CXXFLAGS:-} -ffile-prefix-map=$root=earth-native"
+no_private_paths() {
+    if LC_ALL=C grep -aqF -- "$HOME/" "$1"; then echo "$1 contains paths of $HOME" >&2; exit 1; fi
+}
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 for machine in "$@"; do
+    if [[ "$machine" == windows ]]; then
+        target=x86_64-pc-windows-gnu
+        rustup target add "$target" >/dev/null 2>&1 || true
+        cargo build --release --locked --bin earth-native --target "$target"
+        no_private_paths "target/portable/$target/release/earth-native.exe"
+        bundle="$stage/earth-native"
+        mkdir -p "$bundle"
+        cp "target/portable/$target/release/earth-native.exe" README.md LICENSE CREDITS.md "$bundle/"
+        (cd "$stage" && zip -9 -q -r -X "$root/dist/release/earth-native-windows-x86_64.zip" earth-native)
+        # Windows PowerShell reads a script without a mark as another encoding.
+        LC_ALL=C grep -q '[^ -~]' install.ps1 && { echo "install.ps1 must be plain ASCII" >&2; exit 1; }
+        cp install.ps1 dist/release/
+        continue
+    fi
     target="$machine-unknown-linux-gnu"
     rustup target add "$target" >/dev/null 2>&1 || true
     cargo zigbuild --release --locked --bin earth-native --target "$target.$glibc"
+    no_private_paths "target/portable/$target/release/earth-native"
     bundle="$stage/earth-native-linux-$machine"
     mkdir -p "$bundle/bin" "$bundle/pipeline" "$bundle/packaging" "$bundle/tools"
     install -m755 "target/portable/$target/release/earth-native" "$bundle/bin/"
@@ -42,6 +63,6 @@ for machine in "$@"; do
         | gzip -9n >"dist/release/earth-native-linux-$machine.tar.gz"
 done
 cp install.sh dist/release/
-(cd dist/release && sha256sum -- install.sh ./*.tar.gz | sed 's| \./| |' >SHA256SUMS)
+(cd dist/release && sha256sum -- * >"$stage/SHA256SUMS" && mv "$stage/SHA256SUMS" .)
 ls -l dist/release
 cat dist/release/SHA256SUMS
