@@ -97,6 +97,41 @@ pub fn gone_green_on(unix_day: i64, width: usize, height: usize) -> Option<Vec<u
     gone_green(&months, unix_day, width, height)
 }
 
+/// The day in the middle of each month of a year (`month_of` is whole then).
+#[cfg(target_family = "wasm")]
+fn middle_of_month(month: usize) -> i64 {
+    10957 + (14.7 + 30.436_875 * month as f64).round() as i64
+}
+
+/// `gone_green` in the middle of each month, one after the other: what the
+/// web page carries instead of the climate (tools/web-build).
+#[cfg(target_family = "wasm")]
+pub fn seasons(months: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
+    Some((0..12).map(|month| gone_green(months, middle_of_month(month), width, height)).collect::<Option<Vec<_>>>()?.concat())
+}
+
+/// `gone_green` on `unix_day` out of `seasons`.
+#[cfg(target_family = "wasm")]
+pub fn gone_green_of(seasons: &[u8], unix_day: i64) -> Option<Vec<u8>> {
+    let cells = seasons.len() / 12;
+    let month = month_of(unix_day);
+    let (first, share) = (month as usize % 12, month.fract());
+    let (from, to) = (seasons.get(first * cells..(first + 1) * cells)?, seasons.get((first + 1) % 12 * cells..)?);
+    Some(from.iter().zip(to).map(|(from, to)| (f32::from(*from) * (1.0 - share) + f32::from(*to) * share).round() as u8).collect())
+}
+
+/// The web page's maps of the snow: the year in this many, each from the chart
+/// of its middle day (tools/web-pack).
+#[cfg(target_family = "wasm")]
+const SNOW_MAPS: usize = 24;
+
+/// Which of them is `unix_day`'s.
+#[cfg(target_family = "wasm")]
+pub fn snow_map_of(unix_day: i64) -> usize {
+    let of_year = ((unix_day - 10957) as f64).rem_euclid(365.2425);
+    ((of_year * SNOW_MAPS as f64 / 365.2425) as usize).min(SNOW_MAPS - 1)
+}
+
 /// Whether today's snow lies on the ground shown at `scene_unix`: within two
 /// weeks of now. The clock may be set to any other day, July among them.
 pub fn snow_is_of(scene_unix: i64, now_unix: i64) -> bool {

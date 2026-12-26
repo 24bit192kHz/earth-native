@@ -41,12 +41,14 @@ use crate::{
 
 #[cfg(windows)]
 pub mod win32;
+#[cfg(target_family = "wasm")]
+pub mod web;
 #[cfg(unix)]
 pub mod x11;
 mod control;
 mod glide;
 mod ground;
-#[cfg_attr(windows, path = "wayland/hypr_ipc_none.rs")]
+#[cfg_attr(not(unix), path = "wayland/hypr_ipc_none.rs")]
 mod hypr_ipc;
 mod layer_fade;
 mod low_orbit;
@@ -407,6 +409,8 @@ pub struct NativeApp {
     x11: Option<x11::X11Parts>,
     #[cfg(windows)]
     win32: Option<win32::Win32Parts>,
+    #[cfg(target_family = "wasm")]
+    web: web::WebParts,
     // Wayland frontend (None under Xorg).
     #[cfg(unix)]
     display: Option<WlDisplay>,
@@ -593,6 +597,8 @@ impl NativeApp {
             x11: None,
             #[cfg(windows)]
             win32: None,
+            #[cfg(target_family = "wasm")]
+            web: web::WebParts::default(),
             #[cfg(unix)]
             display: None,
             #[cfg(unix)]
@@ -729,7 +735,7 @@ impl NativeApp {
     fn window_count(&self) -> usize {
         #[cfg(unix)]
         return self.x11.as_ref().map_or(self.layers.len(), x11::X11Parts::window_count);
-        #[cfg(windows)]
+        #[cfg(not(unix))]
         self.outputs.len()
     }
 
@@ -737,7 +743,7 @@ impl NativeApp {
     fn on_wayland(&self) -> bool {
         #[cfg(unix)]
         return self.display.is_some();
-        #[cfg(windows)]
+        #[cfg(not(unix))]
         false
     }
 
@@ -746,6 +752,12 @@ impl NativeApp {
     #[cfg(windows)]
     pub fn visibility_tick(&mut self) -> Duration {
         self.win32_check_windows();
+        Duration::from_secs(1)
+    }
+
+    /// Wallpaper Engine pauses the page when nothing of it shows.
+    #[cfg(target_family = "wasm")]
+    pub fn visibility_tick(&mut self) -> Duration {
         Duration::from_secs(1)
     }
 
@@ -1153,6 +1165,8 @@ impl NativeApp {
                 }
             }
         }
+        #[cfg(target_family = "wasm")]
+        outputs.extend(self.outputs.keys().map(|id| (*id, visibility::Seen::WHOLE)));
         if !outputs.is_empty() && outputs.iter().all(|(_, seen)| seen.to_draw() == OutputView::Hidden) {
             // Nothing shows anywhere: like outputs asleep, leave streaming,
             // metering and animation alone until something does.

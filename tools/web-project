@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Fill in the project.json Wallpaper Engine made for the web wallpaper.
+
+    tools/web-project PROJECT_JSON
+
+Sets the title, the description, the genre, the age rating and the settings
+that web/workshop.json holds, with their Arabic (web/arabic.json), and nothing
+else: Wallpaper Engine writes the rest, and bans accounts for entries it does
+not know. Its editor must be
+closed. The upload is the editor's (web/README.md).
+"""
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+GENRES = """Abstract Animal Anime Cartoon CGI Cyberpunk Fantasy Game Girls Guys Landscape Medieval Memes MMD Music Nature
+Relaxing Retro Sci-Fi Sports Technology Television Vehicle Unspecified""".split() + ["Pixel art"]
+
+
+def named(properties, arabic):
+    """The settings with a name in place of every text that has a translation, and what the names say in each language."""
+    said = {"en-us": {}, "ar-sa": {}}
+
+    def name(text, *where):
+        if text not in arabic:
+            return text
+        token = "user_" + re.sub(r"[^a-z0-9]+", "_", "_".join(where).lower())
+        said["en-us"][token], said["ar-sa"][token] = text, arabic[text]
+        return token
+
+    ours = {}
+    for place, (key, entry) in enumerate(properties.items()):
+        ours[key] = entry = dict(entry)
+        if entry["type"] == "groupend":  # Nothing but its kind and its place.
+            entry["order"] = 100 + place
+            continue
+        entry.update(order=100 + place, text=name(entry["text"], key), value=entry.get("value", ""))
+        if "options" in entry:
+            entry["options"] = [{"label": name(option["label"], key, option["value"]), "value": option["value"]} for option in entry["options"]]
+    return ours, said
+
+
+def filled(project, texts, arabic):
+    """`project` with the entries of `texts` (web/workshop.json) and their translation."""
+    if project.get("type", "web").lower() != "web" or not str(project.get("file", "")).endswith(".html"):
+        raise ValueError("this is not a web wallpaper that Wallpaper Engine has imported")
+    description = "\n".join(texts["description"])
+    if len(texts["title"]) > 128 or len(description.encode()) > 8000:
+        raise ValueError("the title or the description is too long")
+    if len(texts["tags"]) != 1 or texts["tags"][0] not in GENRES:
+        raise ValueError("tags is one genre, spelled as Wallpaper Engine spells it")
+    project = dict(project, title=texts["title"], description=description, tags=texts["tags"],
+                   **{key: texts[key] for key in ("contentrating", "ratingsex", "ratingviolence")})
+    general = project["general"] = dict(project.get("general", {}))
+    own = {key: entry for key, entry in general.get("properties", {}).items() if key == "schemecolor"}
+    ours, general["localization"] = named(texts["properties"], arabic)
+    general["properties"] = {**own, **ours}
+    return project
+
+
+def main():
+    if len(sys.argv) != 2:
+        raise SystemExit(__doc__)
+    path = Path(sys.argv[1])
+    texts, arabic = (json.loads((Path(__file__).resolve().parent.parent / "web" / name).read_text(encoding="utf-8")) for name in ("workshop.json", "arabic.json"))
+    project = filled(json.loads(path.read_text(encoding="utf-8-sig")), texts, arabic)
+    partial = path.with_name(path.name + ".part")
+    partial.write_text(json.dumps(project, indent="\t", ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(partial, path)
+
+
+if __name__ == "__main__":
+    main()

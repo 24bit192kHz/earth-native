@@ -1,5 +1,7 @@
 // Much of what follows the compositor has nothing to do on Windows.
 #![cfg_attr(windows, allow(dead_code))]
+// The web page (web/) starts the app itself and knows no command line.
+#![cfg_attr(target_family = "wasm", allow(dead_code))]
 
 /// The log. The standard macro panics when stderr cannot be written (its reader
 /// gone, the disk full), and a panic here ends the wallpaper: such a line is
@@ -26,6 +28,7 @@ mod debug_capture;
 mod debug_scenes;
 mod ephemeris;
 mod events;
+mod frame;
 mod ground_today;
 mod earthvt;
 mod ipc;
@@ -36,6 +39,7 @@ mod packs;
 mod pck;
 mod photometry;
 mod places;
+#[cfg_attr(target_family = "wasm", path = "sgp4_web.rs")]
 mod sgp4;
 mod sky;
 mod solar_system;
@@ -46,12 +50,18 @@ mod unreal_profile;
 mod vt_feedback;
 #[allow(dead_code)]
 mod vt_streamer;
+#[cfg_attr(target_family = "wasm", path = "webgl.rs")]
 mod vulkan;
 mod wayland;
 mod weather;
 
-use std::{env, io, time::{Duration, Instant}};
+#[cfg(not(target_family = "wasm"))]
+use std::io;
+#[cfg(not(target_family = "wasm"))]
+use std::time::Instant;
+use std::{env, time::Duration};
 
+#[cfg(not(target_family = "wasm"))]
 use calloop::{
     generic::Generic,
     timer::{TimeoutAction, Timer},
@@ -62,7 +72,9 @@ use calloop_wayland_source::WaylandSource;
 #[cfg(unix)]
 use wayland_client::Connection;
 
-use crate::{ipc::Request, vulkan::Renderer, wayland::NativeApp};
+use crate::ipc::Request;
+#[cfg(not(target_family = "wasm"))]
+use crate::{vulkan::Renderer, wayland::NativeApp};
 
 fn main() {
     if let Err(error) = run() {
@@ -334,6 +346,13 @@ impl Backend {
     }
 }
 
+/// The page draws (wayland/web.rs): there is nothing to serve.
+#[cfg(target_family = "wasm")]
+fn serve(_: bool) -> Result<(), Box<dyn std::error::Error>> {
+    Err("not on the web".into())
+}
+
+#[cfg(not(target_family = "wasm"))]
 fn serve(debug_screenshots: bool) -> Result<(), Box<dyn std::error::Error>> {
     // Before the slow start: a second instance fails here at once.
     let _instance = ipc::lock_instance()?;

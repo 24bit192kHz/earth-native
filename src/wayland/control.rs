@@ -380,12 +380,20 @@ pub(super) fn load_gazetteer_in_background() -> std::sync::mpsc::Receiver<crate:
     let (tx, rx) = std::sync::mpsc::channel();
     let dir = std::env::var_os("EARTH_NATIVE_PLACES_DIR").map(PathBuf::from)
         .unwrap_or_else(|| user_data_dir().join("places"));
-    let spawned = std::thread::Builder::new().name("gazetteer".into()).spawn(move || {
+    let load = move || {
         match crate::places::Gazetteer::load(&dir) {
             Ok(gazetteer) => { let _ = tx.send(gazetteer); }
             Err(error) => eprintln!("earth-native: no gazetteer in {} ({error}); place search is off", dir.display()),
         }
-    });
+    };
+    // (The web has one thread.)
+    #[cfg(target_family = "wasm")]
+    let spawned: std::io::Result<()> = {
+        load();
+        Ok(())
+    };
+    #[cfg(not(target_family = "wasm"))]
+    let spawned = std::thread::Builder::new().name("gazetteer".into()).spawn(load);
     if let Err(error) = spawned {
         eprintln!("earth-native: gazetteer thread failed: {error}");
     }
@@ -1565,6 +1573,9 @@ impl NativeApp {
 
     /// Apply the persisted (or env-overridden) cloud look on startup.
     pub(super) fn init_cloud_look(&mut self) {
+        if cfg!(target_family = "wasm") {
+            return; // It has the one look (webgl.rs).
+        }
         let data_dir = user_data_dir();
         let fallback = default_unreal_fallback_dir();
         let look = crate::cloud_look::load_look(

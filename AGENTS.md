@@ -18,6 +18,8 @@ Run `tools/check` before you call a change done. It runs everything CI runs:
 5. `shellcheck` on the shell scripts (skipped with a message if shellcheck is missing)
 6. The pipeline unit tests, `python -m unittest` over the `test_*.py` modules in `pipeline/`
 
+It runs the tests of the web page's clock too (`node --test web/test/`; skipped with a message without node).
+
 It also compiles the Windows program and its tests (CI does not; skipped with a message without the Rust target
 `x86_64-pc-windows-gnu` and MinGW-w64). They run only on a Windows machine: copy the test `.exe` there.
 
@@ -59,6 +61,7 @@ Run one with `cargo test --release <name> -- --ignored --nocapture`.
 - `shaders/`: GLSL, compiled by `build.rs` with `glslc`
 - `pipeline/`: Python weather service and asset builders
 - `tools/`: scripts without file extensions
+- `web/`: the same app as a page for Wallpaper Engine (WebAssembly and WebGL 2); see `web/README.md`
 - `fuzz/`: cargo-fuzz targets (nightly toolchain)
 
 # Releasing

@@ -600,6 +600,9 @@ pub fn irradiance_uv(r: f64, mu_s: f64) -> (f64, f64) {
 /// independent); the same values as a serial map, in order.
 pub(crate) fn parallel_map<T: Send + Default + Clone, F: Fn(usize) -> T + Sync>(count: usize, f: F) -> Vec<T> {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(count.max(1));
+    if threads == 1 {
+        return (0..count).map(f).collect();
+    }
     let chunk = count.div_ceil(threads);
     let mut out = vec![T::default(); count];
     std::thread::scope(|scope| {

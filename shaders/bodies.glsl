@@ -25,9 +25,28 @@ struct DrawnBody {
 };
 layout(set = 3, binding = 0, std140) uniform BodyPoints {
     uvec4 count;
+#ifdef WEB
+    vec4 shape, look, colour, occluders[4], shine, shine_colour, haze, limb;
+} bodies;
+#define DRAWN bodies
+// The points come as a texture, three texels each: Direct3D takes seconds to
+// compile a long array in a block, and its software driver crashes on it.
+layout(set = 3, binding = 1) uniform sampler2D body_points;
+#else
     BodyPoint points[64];
     DrawnBody drawn;
 } bodies;
+#define DRAWN bodies.drawn
+#endif
+#ifdef WEB
+#define POINT_DIRECTION(i) texelFetch(body_points, ivec2(0, int(i)), 0)
+#define POINT_SUN(i) texelFetch(body_points, ivec2(1, int(i)), 0)
+#define POINT_LIGHT(i) texelFetch(body_points, ivec2(2, int(i)), 0)
+#else
+#define POINT_DIRECTION(i) bodies.points[i].direction_radius
+#define POINT_SUN(i) bodies.points[i].sun_direction
+#define POINT_LIGHT(i) bodies.points[i].radiance_flux
+#endif
 
 // Disk-resolved photometry, in albedo-times-cosine units like Lambert.
 // Airless regoliths barely limb-darken: Lunar-Lambert with McEwen's (1996)
@@ -169,14 +188,14 @@ vec4 ring_layer(sampler2D ring, vec3 origin, vec3 direction, vec3 sun, float sca
 vec3 bodies_in_front(vec3 colour, vec3 ray, float pixel_angle, float hit_distance) {
     uint listed = min(bodies.count.x, 64u);
     for (uint i = 0u; i < listed; ++i) {
-        if (bodies.points[i].sun_direction.w >= hit_distance) continue;
-        vec3 direction = bodies.points[i].direction_radius.xyz;
-        float radius = bodies.points[i].direction_radius.w;
+        if (POINT_SUN(i).w >= hit_distance) continue;
+        vec3 direction = POINT_DIRECTION(i).xyz;
+        float radius = POINT_DIRECTION(i).w;
         float along = dot(ray, direction);
         if (along <= 0.0) continue;
         float angle = length(cross(ray, direction));
         if (angle > radius + 6.0 * pixel_angle) continue;
-        vec3 radiance = bodies.points[i].radiance_flux.rgb;
+        vec3 radiance = POINT_LIGHT(i).rgb;
         if (radius > 0.75 * pixel_angle) {
             float coverage = clamp(0.5 - (angle - radius) / pixel_angle, 0.0, 1.0);
             float rho = clamp(angle / radius, 0.0, 1.0);
@@ -184,13 +203,13 @@ vec3 bodies_in_front(vec3 colour, vec3 ray, float pixel_angle, float hit_distanc
             float tangent_length = length(tangent);
             vec3 outward = tangent_length > 1.0e-9 ? tangent / tangent_length : vec3(0.0, 0.0, 1.0);
             vec3 normal = normalize(-direction * sqrt(max(1.0 - rho * rho, 0.0)) + outward * rho);
-            float incidence = max(dot(normal, bodies.points[i].sun_direction.xyz), 0.0);
+            float incidence = max(dot(normal, POINT_SUN(i).xyz), 0.0);
             colour = mix(colour, radiance * incidence, coverage);
         } else {
             float sigma = 0.7 * pixel_angle;
             float luminance = max(dot(radiance, vec3(0.2126, 0.7152, 0.0722)), 1.0e-12);
             float spread = 2.0 * sigma * sigma;
-            colour += radiance / luminance * (bodies.points[i].radiance_flux.w / spread * exp(-angle * angle / spread));
+            colour += radiance / luminance * (POINT_LIGHT(i).w / spread * exp(-angle * angle / spread));
         }
     }
     return colour;

@@ -143,14 +143,14 @@ float celestial_disc(float cosine_angle, float angular_radius, float edge) {
 // `ray` is where the sky behind the pixel is (refracted at the Earth's
 // limb), `through` the line the camera looks along, which crosses the air.
 vec3 draw_point(vec3 colour, uint i, vec3 ray, vec3 through, vec3 camera, float pixel_angle, float exposure, int body) {
-    vec3 direction = bodies.points[i].direction_radius.xyz;
-    float radius = bodies.points[i].direction_radius.w;
+    vec3 direction = POINT_DIRECTION(i).xyz;
+    float radius = POINT_DIRECTION(i).w;
     float along = dot(ray, direction);
     if (along <= 0.0) return colour;
     float angle = length(cross(ray, direction));
     float sigma = 0.7 * pixel_angle;
     if (angle > radius + 6.0 * pixel_angle) return colour;
-    vec3 radiance = bodies.points[i].radiance_flux.rgb;
+    vec3 radiance = POINT_LIGHT(i).rgb;
     vec3 through_air = body == 0 ? limb_transmission(camera, through) : vec3(1.0);
     if (radius > 0.75 * pixel_angle) {
         float coverage = clamp(0.5 - (angle - radius) / pixel_angle, 0.0, 1.0);
@@ -159,13 +159,13 @@ vec3 draw_point(vec3 colour, uint i, vec3 ray, vec3 through, vec3 camera, float 
         float tangent_length = length(tangent);
         vec3 outward = tangent_length > 1.0e-9 ? tangent / tangent_length : stable_perpendicular(direction);
         vec3 normal = normalize(-direction * sqrt(max(1.0 - rho * rho, 0.0)) + outward * rho);
-        float incidence = max(dot(normal, bodies.points[i].sun_direction.xyz), 0.0);
+        float incidence = max(dot(normal, POINT_SUN(i).xyz), 0.0);
         return mix(colour, radiance * incidence * through_air * exposure, coverage);
     }
     float luminance = max(dot(radiance, vec3(0.2126, 0.7152, 0.0722)), 1.0e-12);
     float spread = 2.0 * sigma * sigma;
     return colour + radiance / luminance * through_air
-        * (bodies.points[i].radiance_flux.w / spread * exp(-angle * angle / spread) * exposure);
+        * (POINT_LIGHT(i).w / spread * exp(-angle * angle / spread) * exposure);
 }
 
 void main() {
@@ -199,7 +199,7 @@ void main() {
         : frame.sun_direction.w == 4.0 ? 0.78 * (54364.0 / 60268.0)
         : frame.sun_direction.w == 6.0 ? 0.78 * (24973.0 / 25559.0)
         : frame.sun_direction.w == 7.0 ? 0.78 * (24341.0 / 24764.0)
-        : frame.sun_direction.w >= 9.0 ? 0.78 * min(1.0, min(bodies.drawn.shape.x, bodies.drawn.shape.y)) : 0.78;
+        : frame.sun_direction.w >= 9.0 ? 0.78 * min(1.0, min(DRAWN.shape.x, DRAWN.shape.y)) : 0.78;
     opaque_radius -= 0.001;
     float hidden = closest * closest - dot(camera, camera) + opaque_radius * opaque_radius;
     // Panorama UV: U=0.5-atan(Y,X)/(2*pi), V=0.5-asin(Z)/pi.

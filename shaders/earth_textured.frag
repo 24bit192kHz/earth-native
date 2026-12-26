@@ -20,7 +20,13 @@ layout(location = 0, index = 1) out vec4 out_transmittance;
 // Production EarthVT atlases replace this stage-three bridge.
 layout(set = 0, binding = 0) uniform sampler2D tiling_noise;
 layout(set = 0, binding = 1) uniform sampler2D day_color_east;
+#ifdef WEB
+#define day_color_west day_color_east
+#define dFdxFine dFdx
+#define dFdyFine dFdy
+#else
 layout(set = 0, binding = 2) uniform sampler2D day_color_west;
+#endif
 layout(set = 0, binding = 3) uniform sampler2D night_emission;
 layout(set = 0, binding = 4) uniform sampler2D clouds_a;
 // Observed sub-8 km cloud structure (pipeline/cloud_detail.py) when bit 128
@@ -40,9 +46,24 @@ layout(set = 0, binding = 13) uniform sampler2D lamp_mix;
 // (pipeline/snow_cover.py), read only when live_snow().
 layout(set = 0, binding = 14) uniform sampler2D snow_cover;
 // Atmosphere tables baked by src/sky.rs (keep the constants below in sync).
+#ifdef WEB
+// WebGL lets a shader read 16 textures. The web wallpaper (web/) lays the
+// three tables side by side (src/webgl.rs SKY_PLACES), the two halves of the
+// day map and the two layers of the aurora in one texture each, and the page
+// tables of the three virtual textures in the layers of one.
+layout(set = 0, binding = 17) uniform sampler2D sky_tables;
+const vec2 SKY_TABLES = vec2(356.0, 130.0);
+vec4 sky_table(vec2 uv, vec3 place) { return textureLod(sky_tables, (uv * place.yz + vec2(place.x, 0.0)) / SKY_TABLES, 0.0); }
+#define sky_transmittance vec3(0.0, 256.0, 130.0)
+#define sky_multiscatter vec3(257.0, 32.0, 66.0)
+#define sky_irradiance vec3(290.0, 64.0, 34.0)
+#define sky_lookup(table, uv) sky_table(uv, table)
+#else
 layout(set = 0, binding = 17) uniform sampler2D sky_transmittance;
 layout(set = 0, binding = 18) uniform sampler2D sky_multiscatter;
 layout(set = 0, binding = 19) uniform sampler2D sky_irradiance;
+#define sky_lookup(table, uv) textureLod(table, uv, 0.0)
+#endif
 // GEBCO 2026 relief as unit-normal east/north components (0.5 + 0.5 n),
 // flat over water; a 1x1 flat texture when not installed.
 layout(set = 0, binding = 20) uniform sampler2D relief_normals;
@@ -58,7 +79,16 @@ layout(set = 1, binding = 2, std140) uniform VtParams {
 // finest levels through one page table; the rest (and anything not yet
 // resident) comes from the resident tails bound as night_emission,
 // clouds_a and relief_normals.
+#ifdef WEB
+const int STATIC_PAGES = 12;
+const int CLOUD_PAGES = 20;
+#define static_page_table vt_page_table
+#define unreal_cloud_page_table vt_page_table
+#else
+const int STATIC_PAGES = 0;
+const int CLOUD_PAGES = 0;
 layout(set = 1, binding = 3) uniform usampler2DArray static_page_table;
+#endif
 layout(set = 1, binding = 4, std140) uniform StaticVtParams {
     uvec4 base_dimensions_mip_count_enabled;
     uvec4 page_table_dimensions_slots_tile_size;
@@ -68,7 +98,9 @@ layout(set = 1, binding = 6) uniform sampler2D static_clouds_atlas;
 layout(set = 1, binding = 7) uniform sampler2D static_relief_atlas;
 // Dedicated packed 2D BC4 tile cache + page table for 32K/16K IncredibleEarth80K clouds.
 layout(set = 1, binding = 8) uniform sampler2D unreal_cloud_atlas;
+#ifndef WEB
 layout(set = 1, binding = 9) uniform usampler2DArray unreal_cloud_page_table;
+#endif
 
 layout(push_constant) uniform FrameData {
     vec4 camera_position_distance;  // xyz camera, w pre-exposure
@@ -168,6 +200,18 @@ layout(set = 2, binding = 4) uniform sampler2D aurora_behind;
 // Standalone IncredibleEarth80K max-realism look specialized at pipeline creation
 // (constant_id = 2) so unreachable Live/Unreal code is completely dead-code-eliminated.
 layout(constant_id = 2) const int CLOUD_LOOK = 0;
+#ifdef WEB
+// The web wallpaper has the max look alone, without the live weather. As
+// constants, not functions, so that the compiler drops all that hangs on them.
+#define unreal_clouds() true
+#define cloud_layer_valid() false
+#define live_aerosol() false
+#define live_sea_ice() false
+#define live_cloud_props() false
+#define live_cloud_detail() false
+#define live_clouds() false
+#define clouds_off() false
+#else
 bool unreal_clouds() {
     return CLOUD_LOOK != 0;
 }
@@ -175,6 +219,7 @@ bool unreal_clouds() {
 bool cloud_layer_valid() {
     return METER_MODE == 0 && !unreal_clouds();
 }
+#endif
 
 // Pre-exposure of the night series, EV 16 (post.rs holds the same number for
 // the meter, and a test keeps the two equal).
@@ -301,13 +346,13 @@ vec3 light_transmittance(float r, float mu, float angular_radius) {
     float cos_horizon = -sqrt(max(1.0 - sin_horizon * sin_horizon, 0.0));
     float visible = smoothstep(-angular_radius, angular_radius, mu - cos_horizon);
     if (visible <= 0.0) return vec3(0.0);
-    return textureLod(sky_transmittance, transmittance_uv(r, max(mu, cos_horizon + 2.0e-4)), 0.0).rgb * visible;
+    return sky_lookup(sky_transmittance, transmittance_uv(r, max(mu, cos_horizon + 2.0e-4))).rgb * visible;
 }
 
 vec3 multiscatter(float r, float mu) {
     vec2 uv = vec2(0.5 / 32.0 + (0.5 + 0.5 * mu) * (31.0 / 32.0),
         lut_v(0.5 / 32.0 + clamp((r - R_GROUND) / (r_top() - R_GROUND), 0.0, 1.0) * (31.0 / 32.0), 32.0));
-    return textureLod(sky_multiscatter, uv, 0.0).rgb;
+    return sky_lookup(sky_multiscatter, uv).rgb;
 }
 
 // Clear-sky diffuse irradiance on a horizontal surface, relative to unit
@@ -315,7 +360,7 @@ vec3 multiscatter(float r, float mu) {
 vec3 sky_irradiance_at(float r, float mu) {
     vec2 uv = vec2(0.5 / 64.0 + (0.5 + 0.5 * mu) * (63.0 / 64.0),
         lut_v(0.5 / 16.0 + clamp((r - R_GROUND) / 16.0, 0.0, 1.0) * (15.0 / 16.0), 16.0));
-    return textureLod(sky_irradiance, uv, 0.0).rgb;
+    return sky_lookup(sky_irradiance, uv).rgb;
 }
 
 float rayleigh_phase(float c) {
@@ -338,6 +383,7 @@ struct Light {
 
 vec2 sphere_uv(vec3 normal);
 
+#ifndef WEB
 // Live NOAA GEFS-Aerosols analysis packed with the observed clouds.
 bool live_aerosol() {
     return (uint(frame.material_state.x) & 8u) != 0u;
@@ -356,6 +402,7 @@ bool live_cloud_props() {
 bool live_cloud_detail() {
     return (uint(frame.material_state.x) & 128u) != 0u;
 }
+#endif
 
 bool live_snow() {
     return (uint(frame.material_state.x) & 256u) != 0u;
@@ -366,9 +413,11 @@ bool night_log_radiance() {
 }
 
 // Texture review (EARTH_NATIVE_NO_CLOUDS): no cloud layer, no cloud shadows.
+#ifndef WEB
 bool clouds_off() {
     return (uint(frame.material_state.x) & 32u) != 0u;
 }
+#endif
 
 // Aerosol extinction at the ground (km^-1 at 650/550/450 nm) below `unit`:
 // the analysed 550 nm optical depth over the aerosol scale height, spread
@@ -418,13 +467,13 @@ void march(vec3 origin, vec3 direction, float t0, float t1, float dense, int ste
                 // closest approach up (the chord cannot see the Sun between
                 // two ends 12 degrees under its horizon).
                 vec3 p_c = origin + direction * dense - UNREAL_ATM_CENTER_KM;
-                vec3 half_way = textureLod(sky_transmittance, transmittance_uv(length(p_c), 0.0), 0.0).rgb;
+                vec3 half_way = sky_lookup(sky_transmittance, transmittance_uv(length(p_c), 0.0)).rgb;
                 transmittance *= half_way * half_way;
                 return;
             }
             if (mu_a >= 0.0 && mu_b >= 0.0) {
-                vec3 ta = textureLod(sky_transmittance, transmittance_uv(ra, mu_a), 0.0).rgb;
-                vec3 tb = textureLod(sky_transmittance, transmittance_uv(rb, mu_b), 0.0).rgb;
+                vec3 ta = sky_lookup(sky_transmittance, transmittance_uv(ra, mu_a)).rgb;
+                vec3 tb = sky_lookup(sky_transmittance, transmittance_uv(rb, mu_b)).rgb;
                 transmittance *= clamp(tb / max(ta, vec3(1.0e-4)), vec3(0.0), vec3(1.0));
                 return;
             }
@@ -627,6 +676,11 @@ vec2 half_map_uv(vec2 uv, vec2 size, vec2 dx, vec2 dy) {
     return vec2(clamp(uv.x, inset, 1.0 - inset), uv.y);
 }
 
+#ifdef WEB
+const vec2 DAY_HALF = vec2(0.5, 1.0);
+#else
+const vec2 DAY_HALF = vec2(1.0);
+#endif
 vec4 sample_day_preview(vec2 mesh_uv0, vec2 dx, vec2 dy) {
     dx.x -= round(dx.x);
     dy.x -= round(dy.x);
@@ -635,7 +689,14 @@ vec4 sample_day_preview(vec2 mesh_uv0, vec2 dx, vec2 dy) {
     vec2 preview_uv = mesh_uv0.x > 0.5
         ? vec2(mesh_uv0.x * 2.0 - 1.0, mesh_uv0.y)
         : vec2(mesh_uv0.x * 2.0, mesh_uv0.y);
-    preview_uv = half_map_uv(preview_uv, vec2(textureSize(day_color_west, 0)), dx, dy);
+    preview_uv = half_map_uv(preview_uv, vec2(textureSize(day_color_west, 0)) * DAY_HALF, dx, dy);
+#ifdef WEB
+    // (The halves in one texture, the west's on the left; half_map_uv keeps
+    // each read inside its own.)
+    dx.x *= 0.5;
+    dy.x *= 0.5;
+    preview_uv.x = 0.5 * preview_uv.x + (mesh_uv0.x > 0.5 ? 0.5 : 0.0);
+#endif
     // MF_MakeMask returns one precisely when its U gradient exceeds 0.5.
     if (mesh_uv0.x > 0.5) {
         return textureGrad(day_color_east, preview_uv, dx, dy);
@@ -879,7 +940,7 @@ bool static_page(vec2 uv, int mip, out uint slot, out vec2 local) {
     for (int level = mip; level < mips; ++level) {
         uvec2 dims = max(svt.page_table_dimensions_slots_tile_size.xy >> uint(level), uvec2(1));
         uvec2 page = min(uvec2(wrapped_uv * vec2(dims)), dims - 1u);
-        slot = texelFetch(static_page_table, ivec3(ivec2(page), level), 0).r;
+        slot = texelFetch(static_page_table, ivec3(ivec2(page), STATIC_PAGES + level), 0).r;
         if (slot != 0xffffffffu && slot < svt.page_table_dimensions_slots_tile_size.z) {
             local = fract(wrapped_uv * vec2(dims));
             return true;
@@ -914,6 +975,16 @@ vec4 sample_static(sampler2D atlas, sampler2D tail, vec2 uv, vec2 dx, vec2 dy) {
     return mix(fine, coarse, blend);
 }
 
+// The mip of the relief's resident tail that a footprint asks for.
+float relief_tail_lod(vec2 uv, vec2 dx, vec2 dy) {
+#ifdef WEB
+    vec2 size = vec2(textureSize(relief_normals, 0));
+    return 0.5 * log2(max(max(dot(dx * size, dx * size), dot(dy * size, dy * size)), 1.0e-12));
+#else
+    return textureQueryLod(relief_normals, uv).y;
+#endif
+}
+
 // Terrain normal from the GEBCO slopes, in the renderer's frame (east =
 // n x z is geographic east in the longitude-mirrored scene).
 vec3 relief_normal(vec3 n, vec2 map_uv, vec2 dx, vec2 dy) {
@@ -933,7 +1004,7 @@ vec3 relief_normal(vec3 n, vec2 map_uv, vec2 dx, vec2 dy) {
     // finest relief level upsampled).
     float lod = max(static_vt()
         ? static_lod(dx, dy) - log2(float(svt.base_dimensions_mip_count_enabled.x) / 32768.0)
-        : textureQueryLod(relief_normals, map_uv).y, 0.0);
+        : relief_tail_lod(map_uv, dx, dy), 0.0);
     float exaggeration = 2.5 * pow(1.3, lod);
     vec2 gradient = stored / max(sqrt(max(1.0 - dot(stored, stored), 0.0)), 0.2) * exaggeration;
     return normalize(east * gradient.x + north * gradient.y + n);
@@ -942,6 +1013,9 @@ vec3 relief_normal(vec3 n, vec2 map_uv, vec2 dx, vec2 dy) {
 // The NASA cloud map (static VT or its tail). Derivatives are taken before
 // any wrap, with the sphere's longitude discontinuity repaired.
 vec4 sample_nasa_clouds(vec2 map_uv) {
+#ifdef WEB
+    return vec4(0.0);
+#endif
     return sample_static(static_clouds_atlas, clouds_a, map_uv, dFdx(map_uv), dFdy(map_uv));
 }
 
@@ -965,9 +1039,11 @@ float nasa_cloud_albedo(vec2 map_uv) {
 
 // Observed clouds (NOAA GMGSI visible by day, 10.7 um infrared by night,
 // GFS low cloud and polar fill), ~10 km cover in R of binding 12.
+#ifndef WEB
 bool live_clouds() {
     return (uint(frame.material_state.x) & 4u) != 0u;
 }
+#endif
 
 #include "cloud_model.glsl"
 #include "moon_body.glsl"
@@ -1536,6 +1612,9 @@ float flash_lumps(vec3 normal, float pixel_km) {
 // Light the storms add to the cloud tops at map position `uv` (`normal` is the
 // same point as a direction); `pixel_km` is the ground size of a pixel.
 vec3 lightning_light(vec2 uv, vec3 normal, float pixel_km, float time) {
+#ifdef WEB
+    return vec3(0.0);
+#endif
     if (!weather_valid()) return vec3(0.0);
     ivec2 size = textureSize(weather_fields, 0) / 4;
     vec2 grid = vec2(size);

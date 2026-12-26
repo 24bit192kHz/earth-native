@@ -36,7 +36,7 @@ pub(super) struct Clock {
 
 impl Clock {
     pub fn new() -> Self {
-        #[cfg_attr(windows, allow(unused_mut))]
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut clock = Self { zero: Instant::now(), zero_presented: f64::NAN };
         #[cfg(unix)]
         clock.presented_on(libc::CLOCK_MONOTONIC);

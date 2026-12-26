@@ -1,0 +1,600 @@
+{
+    "title": "Earth, live: from the ISS across the Solar System, with clock, weather and prayer times",
+    "description": [
+        "The Earth as the crew of the International Space Station sees it, drawn in real time on your graphics card. This is not a video: the station's true position, the Sun, the Moon, the stars and the city lights follow your clock, so day and night on the wallpaper are day and night outside.",
+        "",
+        "It is interactive:",
+        "- Drag the desktop to look around.",
+        "- Click the desktop for the controls: fly to 20 places on Earth, to the Sun, the Moon, every planet, Pluto and the large moons, in low orbit or as a whole.",
+        "- Move the clock: drag the two-day ribbon of daylight, or run time 60, 600 or 3600 times faster.",
+        "- Watch the next solar or lunar eclipse from where it is seen.",
+        "",
+        "A clock over the picture, in a pixel Thuluth script drawn for it:",
+        "- Time, day, date and Hijri date, the weather of your city and the prayer times, compact as on a lock screen or full.",
+        "- For Saudi Arabia the weather and the warnings are those of the National Center for Meteorology.",
+        "- Arabic, English, German, Spanish, French, Portuguese, Turkish or Indonesian; Arabic at first. Everything about it is a setting: what it shows, where, how large, 14 color themes or your own colors, units, the method of the prayer times. Or switch it off.",
+        "",
+        "What is real:",
+        "- Land from Sentinel-2 satellite pictures at 0.3 km, the sea floor and mountains from GEBCO.",
+        "- City lights as satellites measured them, in the colours of each country's street lamps.",
+        "- Snow, sea ice and green fields of the season shown.",
+        "- The air is computed: blue sky at the edge, red sunsets, the green line of the airglow and the aurora.",
+        "- The planets have the colours that the Hubble telescope and space probes measured.",
+        "- The clouds are one real cloud map by NASA, not today's weather.",
+        "",
+        "Light on your computer: between pictures the view moves smoothly with very little work, and it stops when Wallpaper Engine pauses it. If your graphics card is old, choose a lower detail in the settings. It works offline. With the internet it fetches two things, and you can switch off both: the station's newest orbit once a day (CelesTrak), and about once an hour the weather of the city you chose (National Center for Meteorology in Saudi Arabia, Open-Meteo elsewhere). Nothing about you is collected.",
+        "",
+        "It needs about 1 GB of disk space and a graphics card from about 2012 or newer.",
+        "",
+        "الأرض كما يراها رواد محطة الفضاء الدولية، مرسومة لحظة بلحظة وليست مقطع فيديو، ومعها ساعة عربية بخط الثلث والتاريخ الهجري وطقس مدينتك وإنذارات المركز الوطني للأرصاد ومواقيت الصلاة، وكل ذلك قابل للتعديل من الإعدادات.",
+        "",
+        "Open source (MIT): github.com/24bit192kHz/earth-native",
+        "",
+        "Credits. None of those named endorses this wallpaper; the maps were reprojected, joined and colour-corrected.",
+        "Earth: EOxCloudless (cloudless.eox.at) by EOX IT Services GmbH, contains modified Copernicus Sentinel data 2016, CC BY 4.0. NASA Earth Observatory Blue Marble and Black Marble. GEBCO 2026 Grid. Night lights: Global NPP-VIIRS-like nighttime light (Chen et al.); GHS-BUILT-S R2023A, European Union 2023, CC BY 4.0. Snow and ice: US National Ice Center and NSIDC (IMS), NASA GIBS.",
+        "Sky: NASA/Goddard Scientific Visualization Studio (CGI Moon Kit, Deep Star Maps 2020), ESA/Gaia/DPAC (CC BY-SA 3.0 IGO), ESA Hipparcos.",
+        "Planets: NASA/ESA Hubble, OPAL programme (Simon et al.); Bjorn Jonsson, The Planetary Society, NASA/JPL/SwRI/MSSS (CC BY 3.0); Solar System Scope (CC BY 4.0); USGS Astrogeology; NASA/JPL-Caltech; NASA/JHUAPL/SwRI.",
+        "Places: GeoNames (CC BY 4.0), Natural Earth, IAU/USGS Gazetteer. Positions: JPL Horizons, CelesTrak. Weather: Open-Meteo.com (CC BY 4.0), National Center for Meteorology (ncm.gov.sa). Type: B612, Amiri and Vazirmatn (SIL Open Font License), the last two redrawn on a pixel grid.",
+        "The full list is in CREDITS.txt in the wallpaper's folder."
+    ],
+    "tags": ["Landscape"],
+    "contentrating": "Everyone",
+    "ratingsex": "none",
+    "ratingviolence": "none",
+    "properties": {
+        "world": {
+            "type": "combo",
+            "text": "World",
+            "value": "earth",
+            "options": [
+                { "label": "Earth", "value": "earth" },
+                { "label": "Sun", "value": "sun" },
+                { "label": "Mercury", "value": "mercury" },
+                { "label": "Venus", "value": "venus" },
+                { "label": "Moon", "value": "moon" },
+                { "label": "Mars", "value": "mars" },
+                { "label": "Jupiter", "value": "jupiter" },
+                { "label": "Io", "value": "io" },
+                { "label": "Europa", "value": "europa" },
+                { "label": "Ganymede", "value": "ganymede" },
+                { "label": "Callisto", "value": "callisto" },
+                { "label": "Saturn", "value": "saturn" },
+                { "label": "Titan", "value": "titan" },
+                { "label": "Uranus", "value": "uranus" },
+                { "label": "Neptune", "value": "neptune" },
+                { "label": "Triton", "value": "triton" },
+                { "label": "Pluto", "value": "pluto" }
+            ]
+        },
+        "view": {
+            "type": "combo",
+            "text": "Seen from",
+            "value": "low",
+            "condition": "world.value != 'sun'",
+            "options": [
+                { "label": "ISS, low orbit", "value": "low" },
+                { "label": "The whole globe", "value": "globe" }
+            ]
+        },
+        "lens": {
+            "type": "slider",
+            "text": "Lens: field of view in degrees",
+            "value": 78,
+            "min": 20,
+            "max": 100,
+            "fraction": false,
+            "condition": "world.value == 'earth' && view.value == 'low'"
+        },
+        "speed": {
+            "type": "combo",
+            "text": "How fast time runs",
+            "value": "1",
+            "options": [
+                { "label": "Now, as it is", "value": "1" },
+                { "label": "60 times faster", "value": "60" },
+                { "label": "600 times faster", "value": "600" },
+                { "label": "3600 times faster", "value": "3600" }
+            ]
+        },
+        "clocktitle": {
+            "type": "title",
+            "text": "Clock, weather and prayer times"
+        },
+        "clock": {
+            "type": "bool",
+            "text": "Show them on the picture",
+            "value": true
+        },
+        "clocklanguage": {
+            "type": "combo",
+            "text": "Language",
+            "value": "ar",
+            "condition": "clock.value == true",
+            "options": [
+                { "label": "As Wallpaper Engine", "value": "auto" },
+                { "label": "العربية", "value": "ar" },
+                { "label": "English", "value": "en" },
+                { "label": "Deutsch", "value": "de" },
+                { "label": "Español", "value": "es" },
+                { "label": "Français", "value": "fr" },
+                { "label": "Português", "value": "pt" },
+                { "label": "Türkçe", "value": "tr" },
+                { "label": "Bahasa Indonesia", "value": "id" }
+            ]
+        },
+        "clocklayout": {
+            "type": "combo",
+            "text": "Layout",
+            "value": "compact",
+            "condition": "clock.value == true",
+            "options": [
+                { "label": "Compact", "value": "compact" },
+                { "label": "Every detail", "value": "full" }
+            ]
+        },
+        "clockposition": {
+            "type": "combo",
+            "text": "Position",
+            "value": "topright",
+            "condition": "clock.value == true",
+            "options": [
+                { "label": "Top left", "value": "topleft" },
+                { "label": "Top", "value": "top" },
+                { "label": "Top right", "value": "topright" },
+                { "label": "Left", "value": "left" },
+                { "label": "Center", "value": "center" },
+                { "label": "Right", "value": "right" },
+                { "label": "Bottom left", "value": "bottomleft" },
+                { "label": "Bottom", "value": "bottom" },
+                { "label": "Bottom right", "value": "bottomright" }
+            ]
+        },
+        "clocksize": {
+            "type": "slider",
+            "text": "Size, in percent",
+            "value": 100,
+            "min": 30,
+            "max": 300,
+            "fraction": false,
+            "condition": "clock.value == true"
+        },
+        "place": {
+            "type": "combo",
+            "text": "City",
+            "value": "zone",
+            "condition": "clock.value == true",
+            "options": [
+                { "label": "By time zone", "value": "zone" },
+                { "label": "By name", "value": "name" },
+                { "label": "By coordinates", "value": "coordinates" },
+                { "label": "Riyadh", "value": "riyadh" },
+                { "label": "Jeddah", "value": "jeddah" },
+                { "label": "Makkah", "value": "makkah" },
+                { "label": "Madinah", "value": "madinah" },
+                { "label": "Dammam", "value": "dammam" },
+                { "label": "Khobar", "value": "khobar" },
+                { "label": "Dhahran", "value": "dhahran" },
+                { "label": "Al Ahsa", "value": "ahsa" },
+                { "label": "Jubail", "value": "jubail" },
+                { "label": "Qatif", "value": "qatif" },
+                { "label": "Taif", "value": "taif" },
+                { "label": "Buraydah", "value": "buraydah" },
+                { "label": "Unaizah", "value": "unaizah" },
+                { "label": "Tabuk", "value": "tabuk" },
+                { "label": "Hail", "value": "hail" },
+                { "label": "Abha", "value": "abha" },
+                { "label": "Khamis Mushait", "value": "khamis" },
+                { "label": "Jazan", "value": "jazan" },
+                { "label": "Najran", "value": "najran" },
+                { "label": "Al Bahah", "value": "bahah" },
+                { "label": "Arar", "value": "arar" },
+                { "label": "Sakaka", "value": "sakaka" },
+                { "label": "Yanbu", "value": "yanbu" },
+                { "label": "Al Kharj", "value": "kharj" },
+                { "label": "Hafar Al-Batin", "value": "hafar" }
+            ]
+        },
+        "placename": {
+            "type": "textinput",
+            "text": "City name, in English or Arabic",
+            "value": "",
+            "condition": "clock.value == true && place.value == 'name'"
+        },
+        "placecoordinates": {
+            "type": "textinput",
+            "text": "Latitude, longitude (such as 26.33, 43.97)",
+            "value": "",
+            "condition": "clock.value == true && place.value == 'coordinates'"
+        },
+        "showgroup": {
+            "type": "group",
+            "text": "What to show",
+            "condition": "clock.value == true"
+        },
+        "showtime": {
+            "type": "bool",
+            "text": "Time",
+            "value": true
+        },
+        "showday": {
+            "type": "bool",
+            "text": "Day of the week",
+            "value": true
+        },
+        "showdate": {
+            "type": "bool",
+            "text": "Date",
+            "value": true
+        },
+        "showhijri": {
+            "type": "combo",
+            "text": "Hijri date",
+            "value": "arabic",
+            "options": [
+                { "label": "Only with Arabic", "value": "arabic" },
+                { "label": "Yes", "value": "yes" },
+                { "label": "No", "value": "no" }
+            ]
+        },
+        "showweather": {
+            "type": "bool",
+            "text": "Weather",
+            "value": true
+        },
+        "showdetails": {
+            "type": "bool",
+            "text": "High and low, humidity and wind (full layout)",
+            "value": true,
+            "condition": "showweather.value == true"
+        },
+        "showwarnings": {
+            "type": "bool",
+            "text": "Weather warnings (Saudi Arabia)",
+            "value": true,
+            "condition": "showweather.value == true"
+        },
+        "showprayers": {
+            "type": "combo",
+            "text": "Prayer times",
+            "value": "arabic",
+            "options": [
+                { "label": "Only with Arabic", "value": "arabic" },
+                { "label": "Yes", "value": "yes" },
+                { "label": "No", "value": "no" }
+            ]
+        },
+        "showcity": {
+            "type": "bool",
+            "text": "City name",
+            "value": true
+        },
+        "timegroup": {
+            "type": "group",
+            "text": "Time and date",
+            "condition": "clock.value == true"
+        },
+        "hourstyle": {
+            "type": "combo",
+            "text": "Hours",
+            "value": "auto",
+            "options": [
+                { "label": "As usual in the language", "value": "auto" },
+                { "label": "12 hours, with AM and PM", "value": "12" },
+                { "label": "12 hours, without AM and PM", "value": "12plain" },
+                { "label": "24 hours", "value": "24" }
+            ]
+        },
+        "showseconds": {
+            "type": "bool",
+            "text": "Seconds",
+            "value": false
+        },
+        "twodigithour": {
+            "type": "bool",
+            "text": "Hour always with two digits",
+            "value": true
+        },
+        "blinkcolon": {
+            "type": "bool",
+            "text": "Blinking colon",
+            "value": false
+        },
+        "digits": {
+            "type": "combo",
+            "text": "Digits",
+            "value": "auto",
+            "options": [
+                { "label": "As usual in the language", "value": "auto" },
+                { "label": "0 1 2 3 4 5 6 7 8 9", "value": "latin" },
+                { "label": "٠ ١ ٢ ٣ ٤ ٥ ٦ ٧ ٨ ٩", "value": "arabic" }
+            ]
+        },
+        "dateformat": {
+            "type": "combo",
+            "text": "Date",
+            "value": "dayfirst",
+            "options": [
+                { "label": "26 December 2026", "value": "dayfirst" },
+                { "label": "December 26, 2026", "value": "monthfirst" },
+                { "label": "26/12/2026", "value": "dmy" },
+                { "label": "12/26/2026", "value": "mdy" },
+                { "label": "2026-12-26", "value": "iso" }
+            ]
+        },
+        "hijrishift": {
+            "type": "slider",
+            "text": "Move the Hijri date by days",
+            "value": 0,
+            "min": -2,
+            "max": 2,
+            "fraction": false,
+            "condition": "showhijri.value != 'no'"
+        },
+        "lookgroup": {
+            "type": "group",
+            "text": "Colors and place on the screen",
+            "condition": "clock.value == true"
+        },
+        "colors": {
+            "type": "combo",
+            "text": "Colors",
+            "value": "blue",
+            "options": [
+                { "label": "Pale blue", "value": "blue" },
+                { "label": "White", "value": "white" },
+                { "label": "Nord", "value": "nord" },
+                { "label": "Tokyo Night", "value": "tokyonight" },
+                { "label": "Catppuccin", "value": "catppuccin" },
+                { "label": "Dracula", "value": "dracula" },
+                { "label": "Gruvbox", "value": "gruvbox" },
+                { "label": "Everforest", "value": "everforest" },
+                { "label": "Rosé Pine", "value": "rosepine" },
+                { "label": "Kanagawa", "value": "kanagawa" },
+                { "label": "One Dark", "value": "onedark" },
+                { "label": "Solarized", "value": "solarized" },
+                { "label": "Monokai", "value": "monokai" },
+                { "label": "Ayu", "value": "ayu" },
+                { "label": "My own colors", "value": "own" }
+            ]
+        },
+        "timecolor": {
+            "type": "color",
+            "text": "Time",
+            "value": "0.54 0.64 0.78",
+            "condition": "colors.value == 'own'"
+        },
+        "daycolor": {
+            "type": "color",
+            "text": "Day of the week",
+            "value": "0.62 0.70 0.81",
+            "condition": "colors.value == 'own'"
+        },
+        "datecolor": {
+            "type": "color",
+            "text": "Dates",
+            "value": "0.71 0.74 0.80",
+            "condition": "colors.value == 'own'"
+        },
+        "textcolor": {
+            "type": "color",
+            "text": "Weather and other text",
+            "value": "0.71 0.74 0.80",
+            "condition": "colors.value == 'own'"
+        },
+        "nextcolor": {
+            "type": "color",
+            "text": "Next prayer",
+            "value": "0.53 0.75 0.82",
+            "condition": "colors.value == 'own'"
+        },
+        "clockopacity": {
+            "type": "slider",
+            "text": "Opacity, in percent",
+            "value": 100,
+            "min": 10,
+            "max": 100,
+            "fraction": false
+        },
+        "clockadapts": {
+            "type": "bool",
+            "text": "Lighter where the picture is bright",
+            "value": true
+        },
+        "clockshadow": {
+            "type": "bool",
+            "text": "Shadow",
+            "value": true
+        },
+        "clockbackdrop": {
+            "type": "slider",
+            "text": "Darken the picture behind, in percent",
+            "value": 0,
+            "min": 0,
+            "max": 90,
+            "fraction": false
+        },
+        "clockalign": {
+            "type": "combo",
+            "text": "Lines",
+            "value": "center",
+            "options": [
+                { "label": "Centered", "value": "center" },
+                { "label": "To the screen's edge", "value": "edge" },
+                { "label": "Left", "value": "left" },
+                { "label": "Right", "value": "right" }
+            ]
+        },
+        "clockside": {
+            "type": "slider",
+            "text": "Distance from the side, in percent",
+            "value": 3,
+            "min": 0,
+            "max": 45,
+            "fraction": false
+        },
+        "clockedge": {
+            "type": "slider",
+            "text": "Distance from the top or bottom, in percent",
+            "value": 4,
+            "min": 0,
+            "max": 45,
+            "fraction": false
+        },
+        "weathergroup": {
+            "type": "group",
+            "text": "Weather",
+            "condition": "clock.value == true && showweather.value == true"
+        },
+        "units": {
+            "type": "combo",
+            "text": "Units",
+            "value": "auto",
+            "options": [
+                { "label": "As usual in that country", "value": "auto" },
+                { "label": "°C and km/h", "value": "metric" },
+                { "label": "°F and mph", "value": "imperial" },
+                { "label": "°C and mph", "value": "british" },
+                { "label": "°C and m/s", "value": "seconds" }
+            ]
+        },
+        "weathersource": {
+            "type": "combo",
+            "text": "Source",
+            "value": "auto",
+            "options": [
+                { "label": "Automatic", "value": "auto" },
+                { "label": "Open-Meteo", "value": "openmeteo" }
+            ]
+        },
+        "weathernote": {
+            "type": "text",
+            "alerttype": "none",
+            "text": "The weather needs the internet: about once an hour the wallpaper asks for the weather of the city chosen above, and for nothing else. In Saudi Arabia it asks the National Center for Meteorology, elsewhere Open-Meteo. Weather data by [Open-Meteo.com](https://open-meteo.com) and the [National Center for Meteorology](https://www.ncm.gov.sa)."
+        },
+        "prayergroup": {
+            "type": "group",
+            "text": "Prayer times",
+            "condition": "clock.value == true && showprayers.value != 'no'"
+        },
+        "prayermethod": {
+            "type": "combo",
+            "text": "Method",
+            "value": "auto",
+            "options": [
+                { "label": "As usual in that country", "value": "auto" },
+                { "label": "Umm al-Qura, Makkah", "value": "ummalqura" },
+                { "label": "Muslim World League", "value": "mwl" },
+                { "label": "Egyptian General Authority of Survey", "value": "egypt" },
+                { "label": "University of Islamic Sciences, Karachi", "value": "karachi" },
+                { "label": "Islamic Society of North America", "value": "isna" },
+                { "label": "Diyanet, Turkey", "value": "diyanet" },
+                { "label": "Indonesia, Malaysia, Singapore", "value": "kemenag" },
+                { "label": "Kuwait", "value": "kuwait" },
+                { "label": "Qatar", "value": "qatar" },
+                { "label": "Emirates and Oman", "value": "gulf" },
+                { "label": "University of Tehran", "value": "tehran" },
+                { "label": "Muslims of France", "value": "france" }
+            ]
+        },
+        "asrmethod": {
+            "type": "combo",
+            "text": "Asr",
+            "value": "auto",
+            "options": [
+                { "label": "As usual in that country", "value": "auto" },
+                { "label": "Shafi'i, Maliki, Hanbali", "value": "standard" },
+                { "label": "Hanafi", "value": "hanafi" }
+            ]
+        },
+        "showsunrise": {
+            "type": "bool",
+            "text": "Sunrise (full layout)",
+            "value": true
+        },
+        "fajrshift": {
+            "type": "slider",
+            "text": "Fajr: minutes later or earlier",
+            "value": 0,
+            "min": -30,
+            "max": 30,
+            "fraction": false
+        },
+        "dhuhrshift": {
+            "type": "slider",
+            "text": "Dhuhr: minutes later or earlier",
+            "value": 0,
+            "min": -30,
+            "max": 30,
+            "fraction": false
+        },
+        "asrshift": {
+            "type": "slider",
+            "text": "Asr: minutes later or earlier",
+            "value": 0,
+            "min": -30,
+            "max": 30,
+            "fraction": false
+        },
+        "maghribshift": {
+            "type": "slider",
+            "text": "Maghrib: minutes later or earlier",
+            "value": 0,
+            "min": -30,
+            "max": 30,
+            "fraction": false
+        },
+        "ishashift": {
+            "type": "slider",
+            "text": "Isha: minutes later or earlier",
+            "value": 0,
+            "min": -30,
+            "max": 30,
+            "fraction": false
+        },
+        "picturegroup": {
+            "type": "group",
+            "text": "Picture and controls"
+        },
+        "quality": {
+            "type": "combo",
+            "text": "Detail",
+            "value": "1",
+            "options": [
+                { "label": "Full", "value": "1" },
+                { "label": "Three quarters", "value": "0.75" },
+                { "label": "Half, for older graphics cards", "value": "0.5" }
+            ]
+        },
+        "panel": {
+            "type": "combo",
+            "text": "Controls on the picture",
+            "value": "click",
+            "options": [
+                { "label": "When I click the desktop", "value": "click" },
+                { "label": "Always", "value": "always" },
+                { "label": "Never", "value": "never" }
+            ]
+        },
+        "panelbottom": {
+            "type": "slider",
+            "text": "Space for the taskbar, in percent",
+            "value": 5,
+            "min": 0,
+            "max": 30,
+            "fraction": false
+        },
+        "drag": {
+            "type": "bool",
+            "text": "Drag the desktop to look around",
+            "value": true
+        },
+        "online": {
+            "type": "bool",
+            "text": "Fetch the space station's newest orbit once a day",
+            "value": true
+        },
+        "pictureend": {
+            "type": "groupend"
+        }
+    }
+}

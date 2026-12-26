@@ -1,0 +1,6 @@
+[package]
+name = "ash"
+version = "0.38.0"
+edition = "2021"
+publish = false
+description = "The three plain rectangles src/frame.rs shares with the Vulkan renderer, for the web build"

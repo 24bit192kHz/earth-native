@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Builds the web wallpaper's page into OUT_DIR (web/README.md):
+#
+#     tools/web-build OUT_DIR
+#
+# index.html, page/ and the credits; tools/web-pack fills OUT_DIR/data. Needs the Rust
+# target wasm32-wasip1, clang with wasm-ld, a WASI sysroot (wasi-libc; its
+# folder in WASI_SYSROOT), glslc, spirv-tools and spirv-cross.
+set -euo pipefail
+root=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+out=${1:?where to?}
+sysroot=${WASI_SYSROOT:-/usr/share/wasi-sysroot}
+target=${CARGO_TARGET_DIR:-$root/target/web}
+[ -d "$sysroot/include" ] || { echo "web-build: no WASI sysroot at $sysroot (WASI_SYSROOT)" >&2; exit 1; }
+
+export CARGO_TARGET_DIR="$target" CC_wasm32_wasip1=clang AR_wasm32_wasip1=llvm-ar WASI_SDK_PATH=
+# (astronomy.c asks for gettimeofday or for whole seconds; the app tells it the time itself.)
+export CFLAGS_wasm32_wasip1="--sysroot=$sysroot -DASTRONOMY_ENGINE_WHOLE_SECOND"
+export BINDGEN_EXTRA_CLANG_ARGS_wasm32_wasip1="--sysroot=$sysroot -fvisibility=default"
+# (The names of this computer's folders stay out of the program.)
+export RUSTFLAGS="-C target-feature=+simd128,+bulk-memory -C link-arg=-zstack-size=4194304 --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry/src= --remap-path-prefix=$root=earth-native"
+for crate in web web/unpack; do
+    (cd "$root/$crate" && cargo build --release --locked --target wasm32-wasip1)
+done
+
+mkdir -p "$out/page"
+cp "$root/web/index.html" "$out/"
+cp "$root/CREDITS.md" "$out/CREDITS.txt"
+cp "$root/LICENSE" "$out/LICENSE.txt"
+cp "$root"/web/page/*.{js,css} "$out/page/"
+cp "$target/wasm32-wasip1/release/"{earth,unpack}.wasm "$out/page/"
+# What the panel says is the desktop panel's: its QML library, as a script.
+{
+    echo "'use strict';"
+    echo "const Fmt = (() => {"
+    grep -v '^\.pragma library$' "$root/tools/earth-control/Fmt.js"
+    echo "return { $(grep -oP '^function \K\w+' "$root/tools/earth-control/Fmt.js" | paste -sd, | sed 's/,/, /g') };"
+    echo "})();"
+} > "$out/page/fmt.js"
+# The settings as they are at first.
+python3 - "$root/web/workshop.json" > "$out/page/defaults.js" <<'PY'
+import json, sys
+properties = json.load(open(sys.argv[1]))["properties"]
+values = {key: entry["value"] for key, entry in properties.items() if "value" in entry}
+print("'use strict';\n\nconst DEFAULTS = " + json.dumps(values, ensure_ascii=False, indent=2) + ";")
+PY
+mkdir -p "$out/page/fonts"
+cp "$root"/tools/earth-control/fonts/* "$root"/web/fonts/* "$out/page/fonts/"
+# The station's orbit of today; the page fetches newer ones.
+curl -fsS -m 20 'https://celestrak.org/NORAD/elements/gp.php?CATNR=25544&FORMAT=TLE' -o "$out/page/iss.tle" ||
+    cp "$root/assets/iss.tle" "$out/page/iss.tle"
+python3 "$root/web/shaders.py" "$out/page/shaders.js"

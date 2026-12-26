@@ -10,7 +10,8 @@ use std::{
 
 /// The socket, its private directory and the lock, as this system has them.
 #[cfg_attr(windows, path = "ipc/windows.rs")]
-#[cfg_attr(not(windows), path = "ipc/unix.rs")]
+#[cfg_attr(unix, path = "ipc/unix.rs")]
+#[cfg_attr(target_family = "wasm", path = "ipc/none.rs")]
 mod platform;
 pub use platform::{runtime_dir, runtime_dir_path, BoundSocket, Listener, Stream};
 use platform::{bind_listener_at, connect, detached, lock_at, private_file};
@@ -327,7 +328,7 @@ pub fn reply(mut stream: Stream, response: &str) {
 }
 
 /// The monitor under the pointer (the wallpaper knows which that is).
-#[cfg(windows)]
+#[cfg(not(unix))]
 pub fn selected_monitor() -> io::Result<String> {
     Ok("pointer".to_owned())
 }

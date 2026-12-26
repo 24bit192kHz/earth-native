@@ -1,0 +1,461 @@
+#!/usr/bin/env python3
+"""Pack a data directory for the web version (web/README.md).
+
+    tools/web-pack DATA_DIR OUT_DIR --app earth.wasm [--jobs 16] [--fine-worlds mars,jupiter,...]
+
+DATA_DIR is one the renderer runs from (vt/, textures/, places/) whose
+unreal/ holds the public maps of pipeline/unreal_pack.py. OUT_DIR gets the
+data/ folder of the page. What is already there is taken as it is.
+
+    data/tiles/<layer>/<level>/<row>_<column>.bin
+        The maps read piece by piece. A file holds 2 x 2 groups of 4 x 4 tiles:
+        four little-endian lengths, then the four groups. A group is a picture
+        of 1032 x 1032 (AVIF): the tiles share its inside, each reads its own
+        4 pixels of border from it. `relief` holds the two halves of a normal
+        side by side, `night` its 16 tiles as packed BC4 blocks.
+    data/maps/<name>.bin, data/maps.json
+        The maps held whole: zstd pieces of whole block rows, coarse levels
+        first. maps.json has the place of each piece.
+    data/app/*, data/app.json
+        Files the app itself reads (zstd), and where it looks for them.
+
+The tables the app would otherwise work out at every start (the sky's, the
+fine cloud tile, the seasons) it makes here once: earth.wasm, run by node.
+
+The snow and the sea ice of the north, which the desktop program gets from
+NOAA every day, are here 24 maps: the last year's, one for each half month.
+
+Needs avifenc and node, and texture2ddecoder, zstandard, numpy and pillow for Python.
+"""
+import argparse
+from concurrent.futures import ProcessPoolExecutor
+from datetime import date, timedelta
+import json
+import multiprocessing
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from urllib.request import Request, urlopen
+
+import numpy as np
+from PIL import Image
+import texture2ddecoder
+import zstandard
+
+TILE, INSIDE, GROUP = 264, 256, 4
+PICTURE = INSIDE * GROUP + 8
+FILE_GROUPS = 2
+PIECE_BYTES = 4 << 20
+# Of the sky's tables side by side (src/wayland/web.rs `bake_tables`).
+SKY_WIDTH = 356
+ENTRY = np.dtype([("layer", "<u2"), ("mip", "<u2"), ("x", "<u4"), ("y", "<u4"), ("flags", "<u4"), ("at", "<u8"),
+                  ("bytes", "<u8"), ("hash", "<u4"), ("pad", "V12")])
+NIGHT, RELIEF, DAY = 3, 2, 1
+# Pictures at these settings are off by 0.8 steps of 255 on average (the
+# ground's water mask and the relief) and 1.9 (the clouds).
+DAY_AVIF = ["-q", "60", "--qalpha", "35"]
+GREY_AVIF = ["-q", "70", "--yuv", "400"]
+SPEED = ["-j", "1", "-s", "7"]
+# Every world's map, at 8192 pixels unless --fine-worlds asks for all of it.
+WORLDS = """mercury venus mars phobos deimos jupiter io europa ganymede callisto saturn mimas enceladus tethys dione rhea
+iapetus phoebe uranus miranda ariel umbriel titania oberon neptune triton pluto charon ceres vesta""".split()
+# The year in this many maps of snow (src/ground_today.rs SNOW_MAPS), each
+# from the chart of its middle day.
+SNOW_MAPS = 24
+BLOCK_BYTES = {"bc1": 8, "bc4": 8, "bc3": 16, "bc5": 16}
+
+containers = {}
+raw_maps = {}
+
+
+def read_container(path):
+    """The layers by channel, and where each tile is."""
+    with open(path, "rb") as handle:
+        header = handle.read(96)
+        count = struct.unpack("<H", header[20:22])[0]
+        index_at = struct.unpack("<Q", header[40:48])[0]
+        layers, tiles = {}, {}
+        table = handle.read(48 * count)
+        for i in range(count):
+            _, channel, _, mips, width, height, first, entries = struct.unpack("<HHHHIIII", table[48 * i:48 * i + 24])
+            layers[channel] = {"mips": mips, "width": width, "height": height}
+            handle.seek(index_at + first * 48)
+            for entry in np.frombuffer(handle.read(entries * 48), ENTRY):
+                tiles[channel, int(entry["mip"]), int(entry["x"]), int(entry["y"])] = (int(entry["at"]), int(entry["bytes"]), int(entry["flags"]))
+    return {"path": str(path), "layers": layers, "tiles": tiles}
+
+
+def tile_bytes(container, key):
+    at, size, flags = container["tiles"][key]
+    with open(container["path"], "rb") as handle:
+        handle.seek(at)
+        data = handle.read(size)
+    return zstandard.ZstdDecompressor().decompress(data, max_output_size=1 << 20) if flags & 1 else data
+
+
+def picture(container, channel, level, column, row, decode, channels):
+    """The tiles of a group joined, with the outer border of its edge tiles."""
+    across = max(container["layers"][channel]["width"] // INSIDE >> level, 1)
+    down = max(container["layers"][channel]["height"] // INSIDE >> level, 1)
+    if column * GROUP >= across or row * GROUP >= down:
+        return None
+    columns, rows = min(GROUP, across - column * GROUP), min(GROUP, down - row * GROUP)
+    joined = np.zeros((rows * INSIDE + 8, columns * INSIDE + 8, channels), np.uint8)
+    for y in range(rows):
+        for x in range(columns):
+            blocks = tile_bytes(container, (channel, level, column * GROUP + x, row * GROUP + y))
+            joined[y * INSIDE:y * INSIDE + TILE, x * INSIDE:x * INSIDE + TILE] = decode(blocks)
+    return joined
+
+
+def texels(decoder, order):
+    return lambda blocks: np.frombuffer(decoder(blocks, TILE, TILE), np.uint8).reshape(TILE, TILE, 4)[..., order]
+
+
+def avif(image, options):
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as folder:
+        source, target = f"{folder}/a.png", f"{folder}/a.avif"
+        Image.fromarray(image).save(source, compress_level=1)
+        subprocess.run(["avifenc", *SPEED, *options, source, target], check=True, stdout=subprocess.DEVNULL)
+        return Path(target).read_bytes()
+
+
+def day_group(level, column, row):
+    image = picture(containers["day"], DAY, level, column, row, texels(texture2ddecoder.decode_bc7, [2, 1, 0, 3]), 4)
+    return b"" if image is None else avif(image, DAY_AVIF)
+
+
+def relief_group(level, column, row):
+    image = picture(containers["static"], RELIEF, level, column, row, texels(texture2ddecoder.decode_bc5, [2, 1]), 2)
+    return b"" if image is None else avif(np.concatenate([image[..., 0], image[..., 1]], 1), GREY_AVIF)
+
+
+def night_group(level, column, row):
+    layer = containers["static"]["layers"][NIGHT]
+    across, down = layer["width"] // INSIDE >> level, layer["height"] // INSIDE >> level
+    if column * GROUP >= across or row * GROUP >= down:
+        return b""
+    tiles = b"".join(tile_bytes(containers["static"], (NIGHT, level, column * GROUP + x, row * GROUP + y))
+                     for y in range(GROUP) for x in range(GROUP))
+    return zstandard.ZstdCompressor(level=19).compress(tiles)
+
+
+def cloud_group(level, column, row):
+    path, mips = raw_maps["clouds"]
+    at, width, height = mips[level]
+    across, down = width // INSIDE, height // INSIDE
+    if column * GROUP >= across or row * GROUP >= down:
+        return b""
+    # One block of the neighbours on each side, round the world.
+    side = INSIDE * GROUP // 4
+    blocks = np.memmap(path, "V8", "r", at, (height // 4, width // 4))
+    rows = np.arange(row * side - 1, row * side + side + 1) % (height // 4)
+    columns = np.arange(column * side - 1, column * side + side + 1) % (width // 4)
+    picked = blocks[rows][:, columns].tobytes()
+    image = np.frombuffer(texture2ddecoder.decode_bc4(picked, PICTURE, PICTURE), np.uint8).reshape(PICTURE, PICTURE, 4)[..., 2]
+    return avif(image, GREY_AVIF)
+
+
+GROUPS = {"day": day_group, "relief": relief_group, "night": night_group, "clouds": cloud_group}
+
+
+def write_file(job):
+    layer, level, column, row, target = job
+    parts = [GROUPS[layer](level, column * FILE_GROUPS + x, row * FILE_GROUPS + y)
+             for y in range(FILE_GROUPS) for x in range(FILE_GROUPS)]
+    data = struct.pack("<4I", *map(len, parts)) + b"".join(parts)
+    partial = target + ".part"
+    Path(partial).write_bytes(data)
+    os.replace(partial, target)
+    return layer, level, len(data)
+
+
+def tile_jobs(out):
+    sizes = {"day": (512, 256, range(12)), "night": (256, 128, range(4)), "relief": (256, 128, range(1, 4)), "clouds": (128, 64, range(2))}
+    for layer, (across, down, levels) in sizes.items():
+        for level in levels:
+            folder = out / "tiles" / layer / str(level)
+            folder.mkdir(parents=True, exist_ok=True)
+            span = GROUP * FILE_GROUPS
+            for row in range(-(-max(down >> level, 1) // span)):
+                for column in range(-(-max(across >> level, 1) // span)):
+                    target = folder / f"{row}_{column}.bin"
+                    if not target.exists():
+                        yield layer, level, column, row, str(target)
+
+
+def unpacked(path, scratch):
+    """A flat map's bytes: the file itself, or its packed form unpacked."""
+    if path.exists():
+        return path
+    target = scratch / path.name
+    packed = path.with_name(path.name + ".zst")
+    if not target.exists() or target.stat().st_mtime < packed.stat().st_mtime:
+        subprocess.run(["zstd", "-dqf", str(packed), "-o", str(target)], check=True)
+    return target
+
+
+def block_levels(path, sidecar):
+    """[(width, height, bytes)] of a block-compressed map."""
+    size = BLOCK_BYTES[sidecar["pixel_format"]]
+    at = path.stat().st_size - sidecar["payload_bytes"]
+    if sidecar["asset"] == "star_panorama":
+        at = 0
+    data = np.memmap(path, np.uint8, "r")
+    levels, width, height = [], sidecar["width"], sidecar["height"]
+    while width >= 4 and height >= 4 and at + width * height // 16 * size <= len(data):
+        length = width * height // 16 * size
+        levels.append((width, height, data[at:at + length]))
+        at += length
+        width, height = width // 2, height // 2
+    return levels
+
+
+def compress(piece):
+    return zstandard.ZstdCompressor(level=19).compress(piece)
+
+
+def write_map(pool, out, name, form, levels, unit, row_height):
+    """The pieces of one map, coarse levels first; `unit` bytes a row."""
+    target = out / "maps" / f"{name}.bin"
+    jobs, places = [], []
+    for level, (width, height, data) in reversed(list(enumerate(levels))):
+        row = unit(width)
+        rows = height // row_height
+        step = max(PIECE_BYTES // row, 1)
+        for first in range(0, rows, step):
+            count = min(step, rows - first)
+            jobs.append(bytes(data[first * row:(first + count) * row]))
+            places.append([level, first * row_height, count * row_height, len(jobs[-1])])
+    pieces, at = [], 0
+    with open(target, "wb") as handle:
+        for place, packed in zip(places, pool.map(compress, jobs)):
+            handle.write(packed)
+            pieces.append([*place, at, len(packed)])
+            at += len(packed)
+    return {"format": form, "width": levels[0][0], "height": levels[0][1], "levels": len(levels), "pieces": pieces, "bytes": at}
+
+
+def flat_maps(pool, data, out, scratch, fine):
+    index_path = out / "maps.json"
+    index = json.loads(index_path.read_text()) if index_path.exists() else {}
+    textures = data / "textures"
+
+    def keep(name, entry):
+        index[name] = entry
+        index_path.write_text(json.dumps(index, separators=(",", ":")))
+        print(f"  {name}: {entry['width']} x {entry['height']} {entry['format']}, {entry['bytes'] / 1e6:.1f} MB", flush=True)
+
+    def wanted(name, width=None):
+        have = index.get(name)
+        return not have or (width and have["width"] != width) or not (out / "maps" / f"{name}.bin").exists()
+
+    def blocks(name, stem, form, widest=1 << 20, color="srgb"):
+        path = next(iter(textures.glob(f"{stem}.{form}.json"))).with_suffix("")
+        sidecar = json.loads(Path(f"{path}.json").read_text())
+        if not wanted(name, min(widest, sidecar["width"])):
+            return
+        levels = [level for level in block_levels(unpacked(path, scratch), sidecar) if level[0] <= widest]
+        size = BLOCK_BYTES[form]
+        keep(name, write_map(pool, out, name, f"{form}-{color}", levels, lambda width: width // 4 * size, 4))
+
+    def pixels(name, image, form):
+        height, width = image.shape[:2]
+        keep(name, write_map(pool, out, name, form, [(width, height, image.tobytes())], lambda width: width * 4, 1))
+
+    # The two halves of the coarse day map in one, the west's on the left.
+    if wanted("day"):
+        halves = []
+        for stem in ("day-west", "day-east"):
+            path = textures / f"{stem}.bc3"
+            halves.append(block_levels(unpacked(path, scratch), json.loads(Path(f"{path}.json").read_text())))
+        levels = []
+        for (width, height, west), (_, _, east) in zip(*halves):
+            rows = [np.asarray(half).reshape(height // 4, width // 4 * 16) for half in (west, east)]
+            levels.append((width * 2, height, np.concatenate(rows, 1).tobytes()))
+        keep("day", write_map(pool, out, "day", "bc3-srgb", levels, lambda width: width // 4 * 16, 4))
+    blocks("night", "night-tail", "bc4", color="linear")
+    blocks("relief", "relief-tail", "bc5", color="linear")
+    blocks("stars", "stars", "bc1")
+    blocks("moon", "moon", "bc1")
+    blocks("moon-small", "moon", "bc1", 256)
+    blocks("moon-relief", "moon-relief", "bc5", color="linear")
+    blocks("moon-height", "moon-height", "bc4", color="linear")
+    if wanted("clouds"):
+        path, mips = raw_maps["clouds"]
+        whole = np.memmap(path, np.uint8, "r")
+        levels = [(width, height, whole[at:at + width * height // 2]) for at, width, height in mips[2:]]
+        keep("clouds", write_map(pool, out, "clouds", "bc4-linear", levels, lambda width: width // 4 * 8, 4))
+    if wanted("masks"):
+        side = 4096
+        source = np.fromfile(unpacked(data / "unreal/unreal-aux.bgra", scratch), np.uint8).reshape(side, side, 4)
+        # As PreviewTexture::read_downsampled_bgra_2x does.
+        halved = source.reshape(side // 2, 2, side // 2, 2, 4).astype(np.uint16).sum((1, 3))
+        pixels("masks", ((halved + 2) >> 2).astype(np.uint8)[..., [2, 1, 0, 3]], "rgba-linear")
+    for world in WORLDS:
+        if (textures / f"{world}.bc1.json").exists():
+            blocks(world, world, "bc1", 16384 if world in fine else 8192)
+        elif wanted(world):
+            path = textures / f"{world}.bgra"
+            sidecar = json.loads(Path(f"{path}.json").read_text())
+            image = np.fromfile(unpacked(path, scratch), np.uint8).reshape(sidecar["height"], sidecar["width"], 4)
+            pixels(world, image[..., [2, 1, 0, 3]], "rgba-srgb")
+    blocks("mars-relief", "mars-relief", "bc5", color="linear")
+    if wanted("saturn-ring"):
+        path = textures / "saturn-ring.bgra"
+        sidecar = json.loads(Path(f"{path}.json").read_text())
+        image = np.fromfile(unpacked(path, scratch), np.uint8).reshape(sidecar["height"], sidecar["width"], 4)
+        pixels("saturn-ring", image[..., [2, 1, 0, 3]], "rgba-srgb")
+
+    if wanted("sky") or wanted("cloud-detail"):
+        raw = np.fromfile(scratch / "sky.rgba16f", np.uint8)
+        width = SKY_WIDTH
+        height = len(raw) // (width * 8)
+        assert len(raw) == width * height * 8, "the size of the sky's tables has changed"
+        keep("sky", write_map(pool, out, "sky", "rgba16f-linear", [(width, height, raw.tobytes())], lambda width: width * 8, 1))
+        raw, levels, side = np.fromfile(scratch / "cloud-detail.rgba", np.uint8), [], 1024
+        while side:
+            levels.append((side, side, raw[:side * side * 4].tobytes()))
+            raw, side = raw[side * side * 4:], side // 2
+        assert not len(raw), "the size of the cloud tile has changed"
+        keep("cloud-detail", write_map(pool, out, "cloud-detail", "rgba-linear", levels, lambda width: width * 4, 1))
+
+
+def fetch(url, limit=100_000_000, deadline_seconds=300):
+    with urlopen(Request(url, headers={"User-Agent": "earth-native-web-pack/1.0"}), timeout=60) as response:
+        content = response.read(limit + 1)
+    if len(content) > limit:
+        raise ValueError("download exceeds size limit")
+    return content
+
+
+def snow_map(job):
+    """The map of pipeline/snow_cover.py for the newest year's half month `part`."""
+    part, folder = job
+    target = folder / f"white-{part:02}.u8"
+    if not target.exists():
+        import snow_cover
+        middle = round((part + 0.5) * 365.25 / SNOW_MAPS)
+        newest = date.today() - timedelta(days=2)
+        day = date(newest.year, 1, 1) + timedelta(days=middle)
+        if day > newest + timedelta(days=7):
+            day = date(newest.year - 1, 1, 1) + timedelta(days=middle)
+        day = min(day, newest)
+        cache = folder / f"seen-{part:02}"
+        cache.mkdir(exist_ok=True)
+        for later in range(4):
+            try:
+                chart = snow_cover._chart(day - timedelta(days=later), fetch)
+                break
+            except OSError:             # no chart that day
+                if later == 3:
+                    raise
+        day -= timedelta(days=later)
+        white = snow_cover.white_map(chart, snow_cover.last_seen(chart, day, fetch, cache, print))
+        white.tofile(f"{target}.part")
+        os.replace(f"{target}.part", target)
+        shutil.rmtree(cache)
+        print(f"  snow {part}: {day}, {white.mean() / 255:.3f} of the map is white", flush=True)
+    return target
+
+
+def snow_maps(pool, out, scratch):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "pipeline"))
+    import bcn
+    import snow_cover
+    index_path = out / "maps.json"
+    index = json.loads(index_path.read_text())
+    folder = scratch / "snow"
+    folder.mkdir(exist_ok=True)
+    wanted = [part for part in range(SNOW_MAPS) if f"snow-{part}" not in index]
+    # (Each holds a chart of 600 MB.)
+    with ProcessPoolExecutor(3, mp_context=multiprocessing.get_context("fork")) as few:
+        for part, made in zip(wanted, few.map(snow_map, [(part, folder) for part in wanted])):
+            side = snow_cover.WHITE_SIZE
+            data, mips = bcn.encode_mipped(np.fromfile(made, np.uint8).reshape(side, side), "bc4", [])
+            levels = [(mip["width"], mip["height"], data[mip["byte_offset"]:][:mip["width"] * mip["height"] // 2])
+                      for mip in mips if mip["width"] % 4 == 0]
+            entry = write_map(pool, out, f"snow-{part}", "bc4-linear", levels, lambda width: width // 4 * 8, 4)
+            index[f"snow-{part}"] = entry
+            index_path.write_text(json.dumps(index, separators=(",", ":")))
+            print(f"  snow-{part}: {entry['bytes'] / 1e6:.1f} MB", flush=True)
+
+
+def bake(app, data, scratch):
+    """The app's own tables (web/bake.mjs)."""
+    path, mips = raw_maps["clouds"]
+    whole = np.memmap(path, np.uint8, "r")
+    # (From 8192 pixels down.)
+    np.concatenate([whole[at:at + width * height // 2] for at, width, height in mips[2:]]).tofile(scratch / "clouds-8k.bc4")
+    subprocess.run(["node", Path(__file__).parent.parent / "web/bake.mjs", app, scratch / "clouds-8k.bc4",
+                    unpacked(data / "climate/ndvi-monthly.u8", scratch), scratch], check=True)
+
+
+def app_files(data, out, scratch):
+    folder = out / "app"
+    folder.mkdir(exist_ok=True)
+    places = {}
+    for name in ("textures/ephemeris.bin", "places/places.tsv", "places/regions.tsv", "places/regions.u16", "seasons.u8"):
+        source = scratch / name if name == "seasons.u8" else unpacked(data / name, scratch)
+        target = folder / f"{Path(name).name}.zst"
+        if not target.exists():
+            target.write_bytes(compress(source.read_bytes()))
+        places[f"/data/{name}"] = {"file": target.name, "bytes": source.stat().st_size}
+        print(f"  {target.name}: {target.stat().st_size / 1e6:.1f} MB")
+    (out / "app.json").write_text(json.dumps(places, separators=(",", ":")))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("data", type=Path)
+    parser.add_argument("out", type=Path)
+    parser.add_argument("--app", type=Path, required=True)
+    parser.add_argument("--jobs", type=int, default=16)
+    parser.add_argument("--fine-worlds", default="")
+    parser.add_argument("--only", choices=("maps", "tiles", "snow"))
+    options = parser.parse_args()
+    out = options.out / "data"
+    (out / "maps").mkdir(parents=True, exist_ok=True)
+    scratch = options.out / "scratch"
+    scratch.mkdir(exist_ok=True)
+    sidecar = json.loads((options.data / "unreal/unreal-clouds.bc4.json").read_text())
+    # Someone's commercial cloud map may lie at this name.
+    if not sidecar["source_object_path"].startswith("NASA/"):
+        raise SystemExit("unreal/unreal-clouds.bc4 is not the public map (pipeline/unreal_pack.py)")
+    clouds = unpacked(options.data / "unreal/unreal-clouds.bc4", scratch)
+    raw_maps["clouds"] = (str(clouds), [(mip["byte_offset"], mip["width"], mip["height"]) for mip in sidecar["mips"]])
+    containers["day"] = read_container(options.data / "vt/earth-day.earthvt")
+    containers["static"] = read_container(options.data / "textures/earth-static.earthvt")
+    fork = multiprocessing.get_context("fork")
+    with ProcessPoolExecutor(options.jobs, mp_context=fork) as pool:
+        if options.only == "snow":
+            snow_maps(pool, out, scratch)
+            return
+        if options.only != "tiles":
+            bake(options.app.resolve(), options.data, scratch)
+            flat_maps(pool, options.data, out, scratch, set(options.fine_worlds.split(",")))
+            snow_maps(pool, out, scratch)
+            app_files(options.data, out, scratch)
+        if options.only != "maps":
+            jobs = list(tile_jobs(out))
+            done, size = 0, 0
+            for _, _, length in pool.map(write_file, jobs, chunksize=1):
+                done, size = done + 1, size + length
+                if done % 100 == 0 or done == len(jobs):
+                    print(f"  tiles: {done} of {len(jobs)} files, {size / 1e6:.0f} MB", flush=True)
+    total = 0
+    for folder in sorted([*(out / "tiles").glob("*/*"), out / "maps", out / "app"]):
+        size = sum(file.stat().st_size for file in folder.iterdir() if file.is_file())
+        total += size
+        print(f"{folder.relative_to(out)}: {size / 1e6:.1f} MB")
+    print(f"together {total / 1e6:.0f} MB")
+    if not options.only:
+        shutil.rmtree(scratch)
+
+
+if __name__ == "__main__":
+    main()

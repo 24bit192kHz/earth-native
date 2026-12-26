@@ -87,7 +87,7 @@ bool unreal_cloud_tile_coords(vec2 uv, int mip, uint cols, out vec2 origin_px, o
     vec2 wuv = fract(uv);
     vec2 grid = wuv * vec2(dims);
     uvec2 page = min(uvec2(grid), dims - 1u);
-    uint slot = texelFetch(unreal_cloud_page_table, ivec3(ivec2(page), mip), 0).r;
+    uint slot = texelFetch(unreal_cloud_page_table, ivec3(ivec2(page), CLOUD_PAGES + mip), 0).r;
     if (slot == 0xffffffffu) return false;
     origin_px = vec2(float(slot % cols), float(slot / cols)) * 264.0;
     local_px = fract(grid) * 256.0 + 4.0;
@@ -447,7 +447,13 @@ float unreal_lamp_level(vec2 uv, int mip) {
     uint cols = max(uint(size.x) / 264u, 1u);
     vec2 at = vec2(float(slot % cols), float(slot / cols)) * 264.0 + local * 256.0 + 3.5;
     vec2 f = fract(at);
+#ifdef WEB
+    ivec2 corner = ivec2(floor(at));
+    vec4 s = vec4(texelFetch(static_night_atlas, corner + ivec2(0, 1), 0).r, texelFetch(static_night_atlas, corner + ivec2(1, 1), 0).r,
+        texelFetch(static_night_atlas, corner + ivec2(1, 0), 0).r, texelFetch(static_night_atlas, corner, 0).r);
+#else
     vec4 s = textureGather(static_night_atlas, (floor(at) + 1.0) / size);
+#endif
     return mix(mix(nasa_lights(s.w), nasa_lights(s.z), f.x), mix(nasa_lights(s.x), nasa_lights(s.y), f.x), f.y);
 }
 

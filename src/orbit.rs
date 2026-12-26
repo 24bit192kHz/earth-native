@@ -210,8 +210,15 @@ impl IssTracker {
         }
     }
 
+    /// Newer elements, fetched by the page (the web has no `curl`).
+    #[cfg(target_family = "wasm")]
+    pub fn take_tle(&mut self, content: &str) -> bool {
+        let epoch = parse_tle(content).map(|tle| tle.epoch_unix_seconds);
+        epoch > self.tle_epoch_unix_seconds && self.load_tle_content(content)
+    }
+
     fn request_refresh_if_due(&mut self) {
-        if self.refresh_receiver.is_some()
+        if cfg!(target_family = "wasm") || self.refresh_receiver.is_some()
             || self.last_refresh_attempt.elapsed() < TLE_REFRESH_INTERVAL
         {
             return;

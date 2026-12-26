@@ -165,7 +165,7 @@ function worldSentence(here, view) {
         return groundSentence(here);
     if (!isNum(here.sun_au))
         return "";
-    var out = (here.description || "World") + (isNum(here.radius_km) ? ", " + grouped(2 * here.radius_km) + " km across" : "")
+    var out = capitalise(here.description || "World") + (isNum(here.radius_km) ? ", " + grouped(2 * here.radius_km) + " km across" : "")
         + (here.sun_au > 0.01 ? ", " + num(here.sun_au, here.sun_au < 10 ? 2 : 1) + " AU from the Sun." : ".");
     if (here.body !== "sun" && isNum(here.sunlight) && isNum(here.light_hours)) {
         var share = here.sunlight >= 0.995 ? grouped(here.sunlight, 1) + " times Earth's"

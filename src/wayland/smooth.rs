@@ -196,6 +196,15 @@ impl Smooth {
         }
     }
 
+    /// The page's display refreshed at `at`, and the frame drawn at the
+    /// refresh before was seen. The next one is due just before a refresh is
+    /// told, never just after.
+    #[cfg(target_family = "wasm")]
+    pub fn refreshed(&mut self, at: Instant, refresh: f64) {
+        let at = self.clock.seconds(at) - 0.25 * refresh;
+        self.flows.values_mut().for_each(|flow| flow.pace.appeared(at, Some(refresh)));
+    }
+
     pub fn frame_lost(&mut self, token: FrameToken) {
         if let Some(flow) = self.flows.get_mut(&token.output_id) {
             flow.pace.missed += 1;
@@ -208,7 +217,7 @@ impl NativeApp {
     /// nothing else moves it or waits for a frame drawn in full.
     pub(super) fn smooth_applies(&self, now: Instant) -> bool {
         self.smooth.allowed
-            && self.on_wayland()
+            && (self.on_wayland() || cfg!(target_family = "wasm"))
             && self.riding_iss()
             && self.iss.tle_epoch_unix_seconds().is_some()
             && (self.time.is_live() || (self.time.is_running() && self.time.rate == 1.0))
@@ -231,7 +240,7 @@ impl NativeApp {
     }
 
     /// Asks the compositor to say when the next frame of an output is seen.
-    #[cfg(windows)]
+    #[cfg(not(unix))]
     pub(super) fn ask_when_seen(&mut self, _output_id: u32) {}
 
     /// Asks the compositor to say when the next frame of an output is seen.

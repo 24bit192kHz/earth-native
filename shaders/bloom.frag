@@ -44,7 +44,7 @@ vec3 smooth_level(float level, vec2 uv) {
 
 // Push constants (the camera stage's block): tone.x selects the pass.
 layout(push_constant) uniform BloomPass {
-    vec4 tone; // x: 0 fine pass (levels 1-2 + coarse), 1 coarse pass (levels 3+)
+    vec4 tone; // x: 0 fine pass (levels 1-2 + coarse), 1 coarse pass (levels 3+); y: WEB: the scene's mip count
 } pass_info;
 
 // Levels 1-2 (2-4 px blurs) at half resolution; levels 3+ (8 px and wider)
@@ -64,7 +64,11 @@ void main() {
     // for it and the night side and stars went black.
     const float BLOOM_KNEE = 16.0;
     bool coarse_pass = pass_info.tone.x > 0.5;
+#ifdef WEB
+    int top = min(int(pass_info.tone.y) - 1, 9);
+#else
     int top = min(textureQueryLevels(scene) - 1, 9);
+#endif
     int first = coarse_pass ? FINE_LEVELS + 1 : 1;
     int last = coarse_pass ? top : min(FINE_LEVELS, top);
     vec3 blur = vec3(0.0);

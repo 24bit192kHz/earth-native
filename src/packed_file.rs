@@ -48,6 +48,14 @@ pub fn read_exact_at(file: &File, mut into: &mut [u8], mut offset: u64) -> io::R
     Ok(())
 }
 
+/// (The page's file system is memory, and nothing else reads this file.)
+#[cfg(target_family = "wasm")]
+pub fn read_exact_at(mut file: &File, into: &mut [u8], offset: u64) -> io::Result<()> {
+    use io::{Read, Seek};
+    file.seek(io::SeekFrom::Start(offset))?;
+    file.read_exact(into)
+}
+
 /// `path.zst`.
 pub fn compressed_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
@@ -151,6 +159,10 @@ impl PackedFile {
         if self.file.metadata()?.len() != expected {
             return Err(invalid("the file changed length"));
         }
+        if cfg!(target_family = "wasm") {
+            // Nothing can be mapped there.
+            return self.read_all().map(Contents::Decoded);
+        }
         let length = usize::try_from(expected).map_err(|_| invalid("too large for memory"))?;
         unsafe { MmapOptions::new().len(length).map(&self.file) }.map(Contents::Mapped)
     }
@@ -218,6 +230,10 @@ impl PackedFile {
             return Ok(bytes);
         };
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(6);
+        if threads == 1 {
+            bytes.chunks_mut(FRAME_BYTES).enumerate().try_for_each(|(index, chunk)| self.decode_frame(frames, index, chunk))?;
+            return Ok(bytes);
+        }
         let mut lanes: Vec<Vec<(usize, &mut [u8])>> = (0..threads).map(|_| Vec::new()).collect();
         for (index, chunk) in bytes.chunks_mut(FRAME_BYTES).enumerate() {
             lanes[index % threads].push((index, chunk));

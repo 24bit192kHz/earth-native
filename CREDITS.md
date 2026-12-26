@@ -47,5 +47,8 @@ Software and type included or linked:
 
 - `third_party/libsgp4` — SGP4 propagator by Daniel Warner, Apache-2.0 (license in that directory).
 - Astronomy Engine by Don Cross (via `astronomy-engine-bindings`), MIT.
+- The web version's clock (`web/fonts`, made by `web/font.py`): letters of Amiri, © 2010-2022 The Amiri Project Authors,
+  and Vazirmatn, © 2015 The Vazirmatn Project Authors, redrawn on a pixel grid; its large digits are our own. SIL Open
+  Font License 1.1.
 - B612 typeface (`tools/earth-control/fonts`), © 2012 The B612 Project Authors, SIL Open Font License 1.1.
 - Rust crates listed in `Cargo.lock`, under their respective licenses.

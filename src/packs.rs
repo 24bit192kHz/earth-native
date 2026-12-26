@@ -610,6 +610,11 @@ fn free_space(path: &Path) -> Option<u64> {
     (unsafe { libc::statvfs(path.as_ptr(), &mut stat) } == 0).then(|| stat.f_bavail as u64 * stat.f_frsize as u64)
 }
 
+#[cfg(target_family = "wasm")]
+fn free_space(_: &Path) -> Option<u64> {
+    None
+}
+
 #[cfg(windows)]
 fn free_space(path: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;

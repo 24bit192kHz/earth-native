@@ -1,0 +1,22 @@
+[package]
+name = "earth-unpack"
+version = "2.2.0"
+edition = "2021"
+publish = false
+description = "Zstandard for the web wallpaper's worker (web/page/worker.js)"
+license = "MIT"
+
+[lib]
+name = "unpack"
+crate-type = ["cdylib"]
+
+[dependencies]
+zstd = { version = "0.13", default-features = false }
+
+[workspace]
+
+[profile.release]
+strip = true
+lto = "fat"
+codegen-units = 1
+panic = "abort"

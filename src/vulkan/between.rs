@@ -23,158 +23,13 @@ use std::{io::Cursor, mem::size_of};
 
 use ash::{util::read_spv, vk, Device};
 
-use super::{find_memory_type, FrameUniforms, LogicalRect, RendererResult};
-use crate::camera::SCENE_EARTH_RADIUS;
+use crate::frame::*;
+use super::{find_memory_type, RendererResult};
 
 /// Stills keep the display encoding in 10 bits: finer than either swapchain
 /// needs after two of them are resampled and blended, at 4 bytes a pixel.
 pub(super) const STILL_FORMAT: vk::Format = vk::Format::A2B10G10R10_UNORM_PACK32;
-/// The three stills a moment is made of, and the next one being drawn.
-pub(super) const STILLS: usize = 4;
 const MAX_OUTPUTS: u32 = 32;
-
-/// The sphere the ground and the clouds are moved on: between sea level and
-/// the cloud tops (km). Both are then at most ~1.5 % off in distance from
-/// the ISS, a tenth of a pixel where stills are six pixels apart.
-const MIDDLE_HEIGHT_KM: f64 = 4.0;
-/// Past the limb the depth fades to infinity between these heights (km):
-/// the airglow's layer (~90 km) stays put, the stars above it only turn.
-const SKY_FROM_KM: f64 = 110.0;
-const SKY_AT_KM: f64 = 220.0;
-const KM: f64 = SCENE_EARTH_RADIUS as f64 / 6378.137;
-/// The resampling kernel's a (cubic convolution; -0.5 is Catmull-Rom), and
-/// how much the stills are sharpened for it (post.frag `sharpened`: the share
-/// of each neighbour taken away). Read between its pixels a still loses a
-/// tenth of its detail at 0.34 cycles a pixel and a quarter at 0.42, on
-/// average over the pixel grid; together the two keep it as sharp as a frame
-/// drawn in full up to there.
-const KERNEL_A: f64 = -0.62;
-pub(super) const SHARPEN: f32 = 0.0417;
-
-/// The camera of a still or of a shown frame.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Shot {
-    /// The moment shown, in seconds on the caller's clock.
-    pub at: f64,
-    pub position: [f64; 3],
-    pub forward: [f64; 3],
-    pub right: [f64; 3],
-    pub up: [f64; 3],
-    pub tan_half_fov: [f64; 2],
-    pub focus: [f64; 2],
-    pub canvas: [f64; 2],
-    /// How far right and down of its pixels' centres it sampled the scene.
-    pub aside: [f64; 2],
-}
-
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-impl Shot {
-    pub fn new(at: f64, uniforms: &FrameUniforms) -> Self {
-        let wide = |v: [f32; 3]| v.map(f64::from);
-        Self {
-            at,
-            position: wide(uniforms.camera_position),
-            forward: wide(uniforms.forward),
-            right: wide(uniforms.right),
-            up: wide(uniforms.up),
-            tan_half_fov: [f64::from(uniforms.tan_half_fov_x), f64::from(uniforms.tan_half_fov_y)],
-            focus: [f64::from(uniforms.focus_x), f64::from(uniforms.focus_y)],
-            canvas: [f64::from(uniforms.canvas.width), f64::from(uniforms.canvas.height)],
-            aside: [0.0; 2],
-        }
-    }
-
-    /// The rectangle an output's picture covers when it is sampled `aside`.
-    pub(super) fn viewport(&self, viewport: LogicalRect, extent: vk::Extent2D) -> LogicalRect {
-        LogicalRect {
-            x: viewport.x + self.aside[0] as f32 * viewport.width / extent.width.max(1) as f32,
-            y: viewport.y + self.aside[1] as f32 * viewport.height / extent.height.max(1) as f32,
-            ..viewport
-        }
-    }
-
-    /// Pixel (x, y) of an output looks along (`[0] + x [2]`, `[1] + y [3]`, 1).
-    fn rays(&self, viewport: LogicalRect, extent: vk::Extent2D) -> [f64; 4] {
-        let axis = |tangent: f64, canvas: f64| 2.0 * tangent / canvas.max(1.0e-6);
-        let x = axis(self.tan_half_fov[0], self.canvas[0]);
-        let y = axis(self.tan_half_fov[1], self.canvas[1]);
-        [
-            x * (f64::from(viewport.x) - self.focus[0]),
-            y * (self.focus[1] - f64::from(viewport.y)),
-            x * f64::from(viewport.width) / f64::from(extent.width.max(1)),
-            -y * f64::from(viewport.height) / f64::from(extent.height.max(1)),
-        ]
-    }
-
-    /// The other way: (x/z, y/z) in this camera is pixel `[0] + v [2]`, ...
-    fn image(&self, viewport: LogicalRect, extent: vk::Extent2D) -> [f64; 4] {
-        let [x, y, dx, dy] = self.rays(viewport, extent);
-        [-x / dx - self.aside[0], -y / dy - self.aside[1], 1.0 / dx, 1.0 / dy]
-    }
-
-    /// Takes a direction in `from`'s camera, with one over its distance, to
-    /// the pixel this picture has it at (rows of homogeneous x, y, w).
-    fn pixel_of(&self, from: &Self, viewport: LogicalRect, extent: vk::Extent2D) -> [[f64; 4]; 3] {
-        let travelled = [0, 1, 2].map(|c| from.position[c] - self.position[c]);
-        let [x, y, z] = [self.right, self.up, self.forward]
-            .map(|axis| [dot(axis, from.right), dot(axis, from.up), dot(axis, from.forward), dot(axis, travelled)]);
-        let image = self.image(viewport, extent);
-        let row = |v: [f64; 4], start: f64, scale: f64| [0, 1, 2, 3].map(|c| v[c] * scale + z[c] * start);
-        [row(x, image[0], image[2]), row(y, image[1], image[3]), z]
-    }
-}
-
-/// Where still number `n` samples the scene: a sequence whose neighbours,
-/// taken two, three or four at a time, spread evenly over a pixel (the
-/// plastic number's additive recurrence).
-pub(super) fn aside(n: u32) -> [f64; 2] {
-    [0.754_877_666_246_692_7, 0.569_840_290_998_053_3].map(|step: f64| (0.5 + step * f64::from(n)).fract() - 0.5)
-}
-
-/// Push constants of `between.frag`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(super) struct BetweenFrame {
-    rays: [f32; 4],
-    centre: [f32; 4],
-    shell: [f32; 4],
-    to_still: [[[f32; 4]; 3]; 3],
-    share: [f32; 4],
-    finish: [f32; 4],
-}
-
-/// How a swapchain wants its pixels.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Finish {
-    /// The image stores display-encoded values (not an sRGB format).
-    pub encoded: bool,
-    /// One step of the display (1/255 or 1/1023): what the dither spreads.
-    pub step: f32,
-    /// Strength of the sensor noise at mid-grey: it belongs to the frame
-    /// shown, not to the ground a still is moved with.
-    pub grain: f32,
-}
-
-impl BetweenFrame {
-    /// The frame `shown`, made of three stills by their shares.
-    pub fn new(shown: &Shot, stills: [&Shot; 3], share: [f64; 3], viewport: LogicalRect, extent: vk::Extent2D, finish: Finish, seed: f32) -> Self {
-        let narrow = |v: [f64; 4]| v.map(|c| c as f32);
-        let radius = f64::from(SCENE_EARTH_RADIUS) + MIDDLE_HEIGHT_KM * KM;
-        let centre = [shown.right, shown.up, shown.forward].map(|axis| -dot(axis, shown.position));
-        let outside = (dot(shown.position, shown.position) - radius * radius).max(1.0e-9);
-        Self {
-            rays: narrow(shown.rays(viewport, extent)),
-            centre: narrow([centre[0], centre[1], centre[2], outside]),
-            shell: narrow([radius, (SKY_FROM_KM - MIDDLE_HEIGHT_KM) * KM, (SKY_AT_KM - MIDDLE_HEIGHT_KM) * KM, f64::from(seed)]),
-            to_still: stills.map(|still| still.pixel_of(shown, viewport, extent).map(narrow)),
-            share: narrow([share[0], share[1], share[2], KERNEL_A]),
-            finish: [if finish.encoded { 1.0 } else { 0.0 }, finish.step, finish.grain, 0.0],
-        }
-    }
-}
 
 pub(super) struct BetweenPipeline {
     set_layout: vk::DescriptorSetLayout,
@@ -273,33 +128,14 @@ struct Still {
     memory: vk::DeviceMemory,
     view: vk::ImageView,
     set: vk::DescriptorSet,
-    /// What it shows; None before it is drawn or after `forget`.
-    shot: Option<Shot>,
-    /// Drawn whole, not only where windows left it visible.
-    whole: bool,
-    /// Its pixels were written at least once (they may then be kept).
-    written: bool,
 }
 
 /// An output's stills, reused in turn.
 pub(super) struct Stills {
     pub extent: vk::Extent2D,
+    pub held: HeldStills,
     pool: vk::DescriptorPool,
     stills: [Still; STILLS],
-}
-
-/// What a moment is made of: three stills, in time, and what each weighs
-/// (a still with nothing beside it stands in for its neighbours at 0).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Around {
-    stills: [usize; 3],
-    share: [f64; 3],
-}
-
-impl Around {
-    fn uses(&self, still: usize) -> bool {
-        (0..3).any(|i| self.stills[i] == still && self.share[i] > 0.0)
-    }
 }
 
 impl Stills {
@@ -314,12 +150,10 @@ impl Stills {
             memory: vk::DeviceMemory::null(),
             view: vk::ImageView::null(),
             set: vk::DescriptorSet::null(),
-            shot: None,
-            whole: false,
-            written: false,
         };
         let mut made = Self {
             extent,
+            held: HeldStills::default(),
             pool: pipeline.pool,
             stills: [empty; STILLS],
         };
@@ -362,91 +196,14 @@ impl Stills {
         }
     }
 
-    /// The pictures are stale (another view, another time): draw new ones.
-    pub fn forget(&mut self) {
-        self.stills.iter_mut().for_each(|still| still.shot = None);
-    }
-
-    /// The first and the last moment the stills hold.
-    pub fn span(&self) -> Option<(f64, f64)> {
-        let times = || self.stills.iter().filter_map(|still| still.shot.map(|shot| shot.at));
-        Some((times().reduce(f64::min)?, times().reduce(f64::max)?))
-    }
-
-    /// A still may be drawn without taking one that `at` or a later moment
-    /// needs.
-    pub fn has_room(&self, at: f64) -> bool {
-        self.around(at, f64::INFINITY).is_none_or(|around| (0..STILLS).any(|i| !around.uses(i)
-            && self.stills[i].shot.is_none_or(|shot| shot.at < at)))
-    }
-
-    /// The still to draw next: an unused one, else the oldest.
-    pub fn next(&self) -> usize {
-        (0..STILLS)
-            .min_by(|&a, &b| {
-                let at = |i: usize| self.stills[i].shot.map_or(f64::NEG_INFINITY, |shot| shot.at);
-                at(a).total_cmp(&at(b))
-            })
-            .unwrap_or(0)
-    }
-
     pub fn view(&self, index: usize) -> vk::ImageView {
         self.stills[index].view
-    }
-
-    pub fn drawn(&mut self, index: usize, shot: Shot, whole: bool) {
-        let still = &mut self.stills[index];
-        still.shot = Some(shot);
-        still.whole = whole;
-        still.written = true;
-    }
-
-    /// The stills a moment is made of. Past the last one it is that one
-    /// alone, up to `past` seconds after it. None: a new still is needed
-    /// first.
-    pub fn around(&self, at: f64, past: f64) -> Option<Around> {
-        let mut shots: Vec<(usize, f64)> = self.stills.iter().enumerate()
-            .filter_map(|(i, still)| still.shot.map(|shot| (i, shot.at))).collect();
-        shots.sort_by(|x, y| x.1.total_cmp(&y.1));
-        // A hair of slack: a still made for exactly this moment counts.
-        let slack = 1.0e-4;
-        let (first, last) = (shots.first()?.1, shots.last()?.1);
-        if at < first - slack || at > last + past.max(slack) {
-            return None;
-        }
-        let nearest = (0..shots.len()).min_by(|&x, &y| (shots[x].1 - at).abs().total_cmp(&(shots[y].1 - at).abs()))?;
-        let before = nearest.checked_sub(1).map(|i| shots[i]);
-        let after = shots.get(nearest + 1).copied();
-        let (still, time) = shots[nearest];
-        // Where the moment lies between the points halfway to the still
-        // before (-0.5) and to the one after (0.5).
-        let step = if at >= time { after.map(|(_, then)| then - time) } else { before.map(|(_, then)| time - then) }
-            .or_else(|| before.map(|(_, then)| time - then));
-        let x = step.map_or(0.0, |step| ((at - time) / step.max(1.0e-6)).clamp(-0.5, 0.5));
-        let (earlier, later) = (0.5 * (0.5 - x) * (0.5 - x), 0.5 * (0.5 + x) * (0.5 + x));
-        let share = [if before.is_some() { earlier } else { 0.0 }, 0.0, if after.is_some() { later } else { 0.0 }];
-        Some(Around {
-            stills: [before.map_or(still, |(i, _)| i), still, after.map_or(still, |(i, _)| i)],
-            share: [share[0], 1.0 - share[0] - share[2], share[2]],
-        })
-    }
-
-    /// Every still in it was drawn whole.
-    pub fn is_whole(&self, around: &Around) -> bool {
-        (0..STILLS).all(|i| !around.uses(i) || self.stills[i].whole)
-    }
-
-    /// The last still drawn whole, alone.
-    pub fn whole(&self) -> Option<Around> {
-        let whole = self.stills.iter().enumerate().filter(|(_, still)| still.whole);
-        let (last, _) = whole.filter_map(|(i, still)| still.shot.map(|shot| (i, shot.at))).max_by(|x, y| x.1.total_cmp(&y.1))?;
-        Some(Around { stills: [last; 3], share: [0.0, 1.0, 0.0] })
     }
 
     /// Opens a still for the camera stage; `keep` leaves what is not drawn
     /// this time as it was. Returns whether the attachment may be loaded.
     pub unsafe fn record_begin(&self, device: &Device, command_buffer: vk::CommandBuffer, index: usize, keep: bool) -> bool {
-        let keep = keep && self.stills[index].written;
+        let keep = keep && self.held.0[index].written;
         let barrier = vk::ImageMemoryBarrier::default()
             .src_access_mask(if keep { vk::AccessFlags::SHADER_READ } else { vk::AccessFlags::empty() })
             .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::COLOR_ATTACHMENT_READ)
@@ -478,7 +235,7 @@ impl Stills {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn record_between(&self, device: &Device, command_buffer: vk::CommandBuffer, pipeline: &BetweenPipeline,
         shown: &Shot, around: &Around, viewport: LogicalRect, finish: Finish, seed: f32, scissors: &[vk::Rect2D]) {
-        let [Some(a), Some(b), Some(c)] = around.stills.map(|i| self.stills[i].shot) else { return };
+        let [Some(a), Some(b), Some(c)] = around.stills.map(|i| self.held.0[i].shot) else { return };
         let frame = BetweenFrame::new(shown, [&a, &b, &c], around.share, viewport, self.extent, finish, seed);
         device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipeline.pipeline);
         device.cmd_bind_descriptor_sets(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipeline.layout, 0,
@@ -539,6 +296,7 @@ impl Still {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::camera::SCENE_EARTH_RADIUS;
 
     const EXTENT: vk::Extent2D = vk::Extent2D { width: 3440, height: 1440 };
     const VIEWPORT: LogicalRect = LogicalRect { x: 1080.0, y: 807.0, width: 3440.0, height: 1440.0 };
@@ -703,25 +461,16 @@ mod tests {
         assert!((p[0] - then[0]).hypot(p[1] - then[1]) < 0.02, "star {then:?} looked up at {p:?}");
     }
 
-    fn stills(times: &[Option<f64>; STILLS]) -> Stills {
-        let still = |at: Option<f64>| Still {
-            image: vk::Image::null(),
-            memory: vk::DeviceMemory::null(),
-            view: vk::ImageView::null(),
-            set: vk::DescriptorSet::null(),
+    fn stills(times: &[Option<f64>; STILLS]) -> HeldStills {
+        HeldStills(times.map(|at| HeldStill {
             shot: at.map(|at| flown(at, at * 7.66, 25.0)),
             whole: true,
             written: at.is_some(),
-        };
-        Stills {
-            extent: EXTENT,
-            pool: vk::DescriptorPool::null(),
-            stills: times.map(still),
-        }
+        }))
     }
 
     /// What each of the held stills weighs at a moment.
-    fn weights(held: &Stills, at: f64) -> [f64; STILLS] {
+    fn weights(held: &HeldStills, at: f64) -> [f64; STILLS] {
         let around = held.around(at, 0.1).unwrap();
         let mut weights = [0.0; STILLS];
         (0..3).for_each(|i| weights[around.stills[i]] += around.share[i]);

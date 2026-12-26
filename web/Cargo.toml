@@ -1,0 +1,38 @@
+[package]
+name = "earth-web"
+version = "2.2.0"
+edition = "2021"
+publish = false
+build = "build.rs"
+description = "The same wallpaper for the web and Wallpaper Engine: the app of ../src with a WebGL 2 renderer"
+license = "MIT"
+
+# The app itself, compiled as a library a page loads (tools/web-build).
+[lib]
+name = "earth"
+path = "../src/main.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+ash = { path = "ash" }
+astronomy-engine-bindings = "=2.1.19"
+jpeg-encoder = "0.6"
+memmap2 = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sgp4 = { version = "2.4.0", default-features = false, features = ["std"] }
+sha2 = "0.10"
+thiserror = "2"
+zstd = { version = "0.13", default-features = false }
+jiff = { version = "0.2.38", default-features = false, features = ["std", "tzdb-bundle-always"] }
+
+[workspace]
+
+[profile.release]
+strip = true
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[profile.release.build-override]
+opt-level = 0
